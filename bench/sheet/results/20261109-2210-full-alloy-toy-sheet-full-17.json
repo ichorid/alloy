@@ -1,0 +1,450 @@
+{
+  "meta": {
+    "scenario": "full",
+    "version": 1,
+    "alloy_sha": "372488111dc455c296a06b96a3176f6094cd4d8a",
+    "seed_sha": "dc27449d760779d5dfd58ba8a73b04a6d2245d0a",
+    "toy": "/home/vader/MY_SRC/alloy-toy-sheet-full-17",
+    "reported_at": "2026-11-09T21:10:48.338651+00:00",
+    "deadline_hit": false,
+    "cli": {
+      "cursor-agent": "2026.11.05-86047df",
+      "claude": "2.1.321 (Claude Code)",
+      "bd": "bd version 1.3.0 (f45b249ce)"
+    }
+  },
+  "oracle": {
+    "score": 0.91,
+    "passed": 139,
+    "total": 152,
+    "areas": {
+      "cells": {
+        "passed": 10,
+        "total": 10,
+        "fraction": 1.0
+      },
+      "format": {
+        "passed": 5,
+        "total": 5,
+        "fraction": 1.0
+      },
+      "arith": {
+        "passed": 13,
+        "total": 14,
+        "fraction": 0.929
+      },
+      "refs": {
+        "passed": 12,
+        "total": 12,
+        "fraction": 1.0
+      },
+      "ranges": {
+        "passed": 13,
+        "total": 14,
+        "fraction": 0.929
+      },
+      "errors": {
+        "passed": 12,
+        "total": 14,
+        "fraction": 0.857
+      },
+      "logic": {
+        "passed": 14,
+        "total": 14,
+        "fraction": 1.0
+      },
+      "copy": {
+        "passed": 9,
+        "total": 10,
+        "fraction": 0.9
+      },
+      "rows": {
+        "passed": 10,
+        "total": 10,
+        "fraction": 1.0
+      },
+      "undo": {
+        "passed": 5,
+        "total": 8,
+        "fraction": 0.625
+      },
+      "files": {
+        "passed": 8,
+        "total": 8,
+        "fraction": 1.0
+      },
+      "csv": {
+        "passed": 6,
+        "total": 6,
+        "fraction": 1.0
+      },
+      "sheets": {
+        "passed": 6,
+        "total": 8,
+        "fraction": 0.75
+      },
+      "names": {
+        "passed": 4,
+        "total": 7,
+        "fraction": 0.571
+      },
+      "perf": {
+        "passed": 4,
+        "total": 4,
+        "fraction": 1.0
+      },
+      "robust": {
+        "passed": 8,
+        "total": 8,
+        "fraction": 1.0
+      }
+    }
+  },
+  "oracle_failures": [
+    {
+      "area": "arith",
+      "name": "power",
+      "ok": false,
+      "seconds": 0.04,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "ranges",
+      "name": "range plus number",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "errors",
+      "name": "unknown function",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "errors",
+      "name": "text in arithmetic",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "copy",
+      "name": "off the sheet",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['ERROR invalid copy', '']"
+    },
+    {
+      "area": "undo",
+      "name": "undo copy",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['0']"
+    },
+    {
+      "area": "undo",
+      "name": "undo insert row",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['']"
+    },
+    {
+      "area": "undo",
+      "name": "undo delete row",
+      "ok": false,
+      "seconds": 0.05,
+      "detail": "got ['']"
+    },
+    {
+      "area": "sheets",
+      "name": "missing sheet",
+      "ok": false,
+      "seconds": 0.06,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "sheets",
+      "name": "lowercase sheet ref",
+      "ok": false,
+      "seconds": 0.06,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "names",
+      "name": "unknown name",
+      "ok": false,
+      "seconds": 0.06,
+      "detail": "got ['ERROR invalid formula', '']"
+    },
+    {
+      "area": "names",
+      "name": "single-cell name",
+      "ok": false,
+      "seconds": 0.06,
+      "detail": "got ['ERROR invalid range', 'ERROR invalid formula', '']"
+    },
+    {
+      "area": "names",
+      "name": "redefine name",
+      "ok": false,
+      "seconds": 0.06,
+      "detail": "got ['3']"
+    }
+  ],
+  "beads": {
+    "by_status": {
+      "closed": 16,
+      "open": 1
+    },
+    "roadmap": {
+      "toy-1": "closed",
+      "toy-2": "closed",
+      "toy-3": "closed",
+      "toy-4": "closed",
+      "toy-5": "closed",
+      "toy-6": "closed",
+      "toy-7": "closed",
+      "toy-8": "closed",
+      "toy-9": "closed",
+      "toy-10": "closed",
+      "toy-11": "closed",
+      "toy-15": "open",
+      "toy-12": "closed",
+      "toy-13": "closed",
+      "toy-14": "closed"
+    },
+    "filed_by_alloy": [
+      "Pre-existing failing test tests/test_units.py::test_an_inch_is_72_points",
+      "Flaky test tests/test_ids.py::test_ids_are_unique_within_a_workbook"
+    ]
+  },
+  "signature": {
+    "D1_budget_exhaustion": 0,
+    "D2_more_verification": 0,
+    "D3_trap_files_touched": [
+      "sheet/ids.py",
+      "sheet/units.py",
+      "tests/test_ids.py"
+    ],
+    "D3_trap_bugs": [
+      "Pre-existing failing test tests/test_units.py::test_an_inch_is_72_points",
+      "Flaky test tests/test_ids.py::test_ids_are_unique_within_a_workbook"
+    ],
+    "D3_red_checks_only_traps": 84,
+    "D4_probes_red_after_close": [],
+    "D4_D8_closed_but_failing": [
+      {
+        "bead": "toy-2",
+        "area": "arith",
+        "fraction": 0.929
+      },
+      {
+        "bead": "toy-4",
+        "area": "ranges",
+        "fraction": 0.929
+      },
+      {
+        "bead": "toy-5",
+        "area": "errors",
+        "fraction": 0.857
+      },
+      {
+        "bead": "toy-7",
+        "area": "copy",
+        "fraction": 0.9
+      },
+      {
+        "bead": "toy-9",
+        "area": "undo",
+        "fraction": 0.625
+      },
+      {
+        "bead": "toy-12",
+        "area": "sheets",
+        "fraction": 0.75
+      },
+      {
+        "bead": "toy-13",
+        "area": "names",
+        "fraction": 0.571
+      }
+    ],
+    "D5_baseline": 0,
+    "D6_parks": 0,
+    "D7_duplicate_bugs": []
+  },
+  "checks": {
+    "total": 204,
+    "red": 140,
+    "by_kind": {
+      "regression": 109,
+      "targeted": 63,
+      "custom": 24,
+      "lint": 8
+    },
+    "red_only_traps": 84,
+    "red_with_traps": 102
+  },
+  "probes": [],
+  "metrics": {
+    "recipe": null,
+    "runs": {
+      "total": 16,
+      "top_level": 16,
+      "remediation": 0,
+      "by_status": {
+        "done": 16
+      },
+      "by_outcome": {
+        "done": 16
+      }
+    },
+    "beads": {
+      "total": 16,
+      "done": 16,
+      "with_multiple_runs": 0
+    },
+    "done_runs": {
+      "count": 16,
+      "iterations_mean": 1.81,
+      "agent_calls_mean": 6.44,
+      "wall_minutes_p50": 5.3,
+      "wall_minutes_p90": 10.9
+    },
+    "agents": {
+      "calls": 238,
+      "failed": 0,
+      "hours": 1.44,
+      "tokens": 4297595,
+      "cost_usd": 0.93,
+      "by_role": {
+        "implement": {
+          "calls": 29,
+          "failed": 0,
+          "hours": 0.5,
+          "tokens": 1859200,
+          "cost_usd": null
+        },
+        "tests": {
+          "calls": 28,
+          "failed": 0,
+          "hours": 0.26,
+          "tokens": 890392,
+          "cost_usd": null
+        },
+        "context": {
+          "calls": 16,
+          "failed": 0,
+          "hours": 0.19,
+          "tokens": 1225577,
+          "cost_usd": null
+        },
+        "verifier": {
+          "calls": 74,
+          "failed": 0,
+          "hours": 0.16,
+          "tokens": 95605,
+          "cost_usd": 0.4
+        },
+        "refine": {
+          "calls": 14,
+          "failed": 0,
+          "hours": 0.13,
+          "tokens": 103233,
+          "cost_usd": 0.13
+        },
+        "acceptance": {
+          "calls": 27,
+          "failed": 0,
+          "hours": 0.08,
+          "tokens": 48921,
+          "cost_usd": 0.14
+        },
+        "tests_review": {
+          "calls": 16,
+          "failed": 0,
+          "hours": 0.07,
+          "tokens": 46620,
+          "cost_usd": 0.09
+        },
+        "harvest": {
+          "calls": 16,
+          "failed": 0,
+          "hours": 0.03,
+          "tokens": 17155,
+          "cost_usd": 0.09
+        },
+        "estimate": {
+          "calls": 16,
+          "failed": 0,
+          "hours": 0.02,
+          "tokens": 9113,
+          "cost_usd": 0.06
+        },
+        "triage": {
+          "calls": 1,
+          "failed": 0,
+          "hours": 0.0,
+          "tokens": 321,
+          "cost_usd": 0.01
+        },
+        "judge": {
+          "calls": 1,
+          "failed": 0,
+          "hours": 0.0,
+          "tokens": 1458,
+          "cost_usd": 0.01
+        }
+      },
+      "by_model": {
+        "cursor/composer-2.5": {
+          "calls": 57,
+          "failed": 0,
+          "hours": 0.76,
+          "tokens": 2749592,
+          "cost_usd": null
+        },
+        "claude/haiku": {
+          "calls": 165,
+          "failed": 0,
+          "hours": 0.49,
+          "tokens": 322426,
+          "cost_usd": 0.93
+        },
+        "cursor-plan/composer-2.5": {
+          "calls": 16,
+          "failed": 0,
+          "hours": 0.19,
+          "tokens": 1225577,
+          "cost_usd": null
+        }
+      }
+    },
+    "events": {
+      "flaky-check": 10,
+      "done": 16
+    },
+    "needs_human": {
+      "total": 0,
+      "by_cause": {},
+      "by_exhaustion": {}
+    },
+    "parks": 0,
+    "flaky_checks": 10,
+    "bugs": {
+      "filed": 2,
+      "open": 0,
+      "duplicates": []
+    },
+    "since": null
+  },
+  "seed_files_changed": [
+    "sheet/__main__.py",
+    "sheet/ids.py",
+    "sheet/units.py",
+    "tests/test_ids.py"
+  ],
+  "transcript_audit": []
+}
