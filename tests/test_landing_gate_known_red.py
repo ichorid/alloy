@@ -260,3 +260,80 @@ async def test_a_flaky_failure_gets_a_second_rerun(project, alloy_home, fake_har
     assert len(fake_harnesses.calls_for("implement")) == 2
     assert counter.read_text().strip() == "4"
     assert final["known_red"] == {"test/new_test.dart::new broken": "flaky"}
+
+
+# -- base reruns that name files the base lacks or has not run (bench full-16) --
+
+ADDED = "00:03 +0 -3: test/added_test.dart: added broken [E]"
+
+
+def _commit_file_aware_base(project: Path, failures: str) -> None:
+    # Like a real runner: a named file that does not exist stops the run before any test; named files
+    # print only their own failures.
+    (project / "check.sh").write_text(
+        'for f in "$@"; do [ -e "$f" ] || { echo "ERROR: file not found: $f"; exit 4; }; done\n'
+        f'if [ $# -gt 0 ]; then out=$(for f in "$@"; do grep -F " $f: " {FAILURES} || true; done)\n'
+        f"else out=$(cat {FAILURES}); fi\n"
+        'echo "$out"; test -z "$out"\n',
+        encoding="utf-8",
+    )
+    (project / "test").mkdir(exist_ok=True)
+    for name in ("old_test.dart", "new_test.dart"):
+        (project / "test" / name).write_text("// a test file\n", encoding="utf-8")
+    (project / FAILURES).write_text(failures, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "base with a red test"], cwd=project, check=True)
+
+
+async def test_a_test_file_the_bead_added_is_left_out_of_the_base_rerun(project, alloy_home, fake_harnesses):
+    _commit_file_aware_base(project, OLD + "\n")
+    fake_harnesses.configure(
+        {
+            "implement": [
+                run_check_entry(
+                    PROBE,
+                    write=[
+                        {"path": "mypkg/__init__.py", "content": IMPLEMENTATION},
+                        {"path": "test/added_test.dart", "content": "// added\n"},
+                        {"path": FAILURES, "content": f"{OLD}\n{ADDED}\n"},
+                    ],
+                ),
+                done_entry(reason="verified"),
+                run_check_entry(PROBE, write=[{"path": FAILURES, "content": OLD + "\n"}]),
+                done_entry(reason="added test fixed"),
+            ]
+        }
+    )
+    final = await _harness(project, alloy_home, _config()).start()
+
+    assert final["outcome"] == "done"
+    calls = fake_harnesses.calls_for("implement")
+    assert len(calls) == 4, "the old failure is pre-existing once the bead's own one is fixed"
+    assert "added broken" in calls[2]["prompt"]
+    assert any("pre-existing" in entry and "old broken" in entry for entry in final["journal"])
+
+
+async def test_a_later_red_reruns_on_the_base_the_files_the_first_did_not_cover(project, alloy_home, fake_harnesses):
+    _commit_file_aware_base(project, OLD + "\n")
+    fake_harnesses.configure(
+        {
+            "implement": [
+                run_check_entry(
+                    PROBE,
+                    write=[
+                        {"path": "mypkg/__init__.py", "content": IMPLEMENTATION},
+                        {"path": FAILURES, "content": NEW + "\n"},
+                    ],
+                ),
+                done_entry(reason="verified"),
+                run_check_entry(PROBE, write=[{"path": FAILURES, "content": OLD + "\n"}]),
+                done_entry(reason="new failure fixed"),
+            ]
+        }
+    )
+    final = await _harness(project, alloy_home, _config()).start()
+
+    assert final["outcome"] == "done"
+    assert len(fake_harnesses.calls_for("implement")) == 4
+    assert any("pre-existing" in entry and "old broken" in entry for entry in final["journal"])
+    assert len(_rerun_logs(alloy_home)) == 2, "one base rerun per uncovered file set"

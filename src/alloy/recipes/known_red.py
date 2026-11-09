@@ -120,6 +120,22 @@ def _rerun_command(template: str, files: list[str]) -> str:
     return template.replace("{files}", " ".join(shlex.quote(f) for f in files))
 
 
+def _added_files(tree: Path, base_commit: str) -> set[str]:
+    """Paths the bead added since `base_commit`: committed, staged or untracked."""
+    def lines(*args: str) -> set[str]:
+        proc = subprocess.run(["git", *args], cwd=str(tree), capture_output=True, text=True, timeout=120)
+        return {line for line in proc.stdout.splitlines() if line} if proc.returncode == 0 else set()
+
+    return lines("diff", "--name-only", "--diff-filter=A", base_commit) | lines(
+        "ls-files", "--others", "--exclude-standard"
+    )
+
+
+def _is_added(test_file: str, added: set[str]) -> bool:
+    """A test file key (repo- or package-relative) names an added path."""
+    return test_file in added or any(path.endswith("/" + test_file) for path in added)
+
+
 async def rerun_on_base(
     ctx, template: str, files: list[str], *, base_setup: str | None, timeout_s: float, purpose: str
 ) -> dict[str, Any]:
@@ -149,7 +165,13 @@ async def rerun_on_base(
             if not setup.ok:
                 return {"ran": False, "why": f"base setup {setup.headline()}"}
             index += 1
-        command = _rerun_command(template, files)
+        # A test file the bead added does not exist on the base: naming it makes the runner stop on "file not
+        # found" before it runs the rest, which then looked green on the base (bench full-16/toy-14).
+        added = await asyncio.to_thread(_added_files, worktree.path, worktree.base_commit)
+        present = [f for f in files if not _is_added(f, added)] if "{files}" in template else files
+        if not present:
+            return {"ran": True, "files": files, "failures": []}
+        command = _rerun_command(template, present)
         rerun = await verify.run_check(
             CheckRequest(command=command, purpose=f"{purpose} rerun on the base commit", kind="regression"),
             target,
@@ -159,7 +181,9 @@ async def rerun_on_base(
         )
         if not rerun.runnable:
             return {"ran": False, "why": f"base rerun {rerun.headline()}"}
-        failures = failing_tests(read_log(rerun), roots=(target,), single_file=files[0] if len(files) == 1 else None)
+        failures = failing_tests(
+            read_log(rerun), roots=(target,), single_file=present[0] if len(present) == 1 else None
+        )
         log.info(
             "%s: base rerun of `%s` on %s: %d failing", ctx.bead.id, command, worktree.base_commit[:9], len(failures)
         )

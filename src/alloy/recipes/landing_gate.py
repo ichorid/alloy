@@ -25,8 +25,10 @@ the final tree (up to twice); a pass there, or the run's earlier flaky
 verdict or an open flaky alloy-bug for it, makes it flaky: journalled, filed
 (deduplicated), and it does not hold the gate either. A load or compile failure, a
 timeout, a log without test names, or a test that passes on the base and fails
-again keeps the check red. The base result is kept per command
-for the rest of the run, so the base rerun happens at most once per command.
+again keeps the check red. Test files missing on the base (the bead added
+them) are left out of the base rerun. The base result is kept per command for
+the rest of the run; a later red reruns on the base only the test files that
+result does not cover yet.
 
 All green: the run finishes. A red check sends the run back to `implement`
 with the failure as its instructions -- a new iteration -- or, when a run
@@ -122,6 +124,16 @@ async def _known_red(
     if base is None:
         base = await _rerun_on_base(ctx, spec, files)
         memo[spec.cmd] = base
+    elif base.get("ran") and (uncovered := sorted(set(files) - set(base.get("files") or ()))):
+        # A later red names test files the first base rerun did not run: run just those on the base.
+        more = await _rerun_on_base(ctx, spec, uncovered)
+        if more.get("ran"):
+            base = {
+                "ran": True,
+                "files": sorted({*base.get("files", ()), *uncovered}),
+                "failures": sorted({*base.get("failures", ()), *more.get("failures", ())}),
+            }
+            memo[spec.cmd] = base
     base_failures = set(base.get("failures") or ()) if base.get("ran") else set()
     keys = sorted(failure_key(test) for test in current)
     missing = [key for key in keys if key not in base_failures]

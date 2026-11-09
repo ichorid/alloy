@@ -354,8 +354,9 @@ flaky, or when one of up to two reruns of it on the final tree (the same
 `rerun_on_base` command) passes: journalled, filed as an `alloy-bug`
 (deduplicated), and it does not hold the gate either. The check loop's
 `verification.rerun_tests` uses the same rule. A load or compile failure, a timed-out or unparseable
-run, or a test that passes on the base and fails again keeps the check red. The base result is kept for the
-rest of the run, so each command reruns on the base at most once.
+run, or a test that passes on the base and fails again keeps the check red. Test files the bead added do not
+exist on the base and are left out of the base rerun. The base result is kept for the rest of the run; a later
+red reruns on the base only the test files it does not cover yet.
 
 ### `dispatch:` -- what the scheduler may start, and when it parks
 
