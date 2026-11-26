@@ -37,14 +37,19 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_line, parse_since
 from alloy.limits import probe_all
+from alloy.manager_brief import render_manager_brief
 from alloy.manager_memory import (
+    MANAGER_SNAPSHOT_FILE,
+    MANAGER_STATE_FILE,
     DecisionLog,
     ManagerLedger,
     Pending,
     candidates,
+    format_manager_entry,
     recall_for_event,
     write_manager_snapshot,
 )
+from alloy.manager_memory import format_recall as _format_recall
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -96,8 +101,6 @@ from alloy.status_display import _status_sort_key as _status_sort_key
 from alloy.status_display import _truncate as _truncate
 from alloy.store import Store
 from alloy.verify import check_logs
-
-_MANAGER_STATE_FILE = "manager-state.json"
 
 app = typer.Typer(
     name="alloy",
@@ -527,15 +530,6 @@ def start(
         pass
 
 
-def _format_recall(past: dict[str, Any]) -> list[str]:
-    lines = [f"  ↳ seen {past['count']}× before (sig={past['signature']})"]
-    for decision in past["decisions"]:
-        explanation = decision.get("why") or decision.get("guidance") or ""
-        explanation = " ".join(str(explanation).split())
-        lines.append(f"    {decision['ts'][:10]} {decision['bead']}: {explanation} → {decision['outcome']}")
-    return lines
-
-
 @app.command()
 def events(
     root: Optional[Path] = RootOption,
@@ -559,7 +553,7 @@ def events(
     supervising agent can block on it instead of polling `alloy status`."""
     paths = AlloyPaths.resolve(root)
     log_ = EventLog(paths.root / "events.jsonl")
-    ledger = ManagerLedger(paths.root / _MANAGER_STATE_FILE)
+    ledger = ManagerLedger(paths.root / MANAGER_STATE_FILE)
     announced: set[str] = set()
     derive = partial(ledger.promise_due, announced=announced)
     journal = DecisionLog(paths.root / "manager-decisions.jsonl") if recall else None
@@ -865,7 +859,7 @@ app.add_typer(manager_app, name="manager")
 def _manager_ledger(repo: Path | None, root: Path | None) -> Iterator[ManagerLedger]:
     try:
         paths = AlloyPaths.resolve(root, project=repo)
-        yield ManagerLedger(paths.root / _MANAGER_STATE_FILE)
+        yield ManagerLedger(paths.root / MANAGER_STATE_FILE)
     except (OSError, ValueError) as exc:
         _fail(str(exc))
 
@@ -918,30 +912,42 @@ def manager_list(
         _emit([entry.model_dump(mode="json") for entry in entries], True)
         return
     for entry in entries:
-        label = entry.kind
-        if entry.kind == "question":
-            label = f"{label} for {entry.bead}"
-        elif entry.kind == "promise" and entry.after is not None:
-            label = f"{label} after {entry.after}"
-        typer.echo(f"{entry.id}  {label}  {entry.text}")
+        typer.echo(format_manager_entry(entry))
+
+
+def _manager_state_root(repo: Path | None, root: Path | None) -> Path:
+    if root is None and repo is not None:
+        root = repo / ".alloy"
+    return AlloyPaths.resolve(root).root
 
 
 @manager_app.command(name="snapshot")
 def manager_snapshot(repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
     """Save open manager commitments and unexplained decisions for PreCompact."""
-    if root is None and repo is not None:
-        root = repo / ".alloy"
     try:
-        state_root = AlloyPaths.resolve(root).root
+        state_root = _manager_state_root(repo, root)
         summary = write_manager_snapshot(
-            state_root / "manager-precompact.json",
-            ManagerLedger(state_root / _MANAGER_STATE_FILE),
+            state_root / MANAGER_SNAPSHOT_FILE,
+            ManagerLedger(state_root / MANAGER_STATE_FILE),
             DecisionLog(state_root / "manager-decisions.jsonl"),
         )
     except (OSError, ValueError) as exc:
         _fail(str(exc))
         return
     typer.echo(summary if summary is not None else "No Alloy state directory to snapshot.")
+
+
+@manager_app.command(name="brief")
+def manager_brief(repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+    """Read manager commitments and recent attention events for SessionStart."""
+    try:
+        state_root = _manager_state_root(repo, root)
+        present = state_root.is_dir()
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(f"Alloy state error: {exc}")
+        return
+    if present:
+        typer.echo(render_manager_brief(state_root))
 
 
 @manager_app.command(name="candidates")

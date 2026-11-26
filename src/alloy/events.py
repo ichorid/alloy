@@ -119,11 +119,12 @@ class EventLog:
         since: datetime | None = None,
         only: frozenset[str] | None = None,
         derive: _EventDeriver | None = None,
+        strict: bool = False,
     ) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
         lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return list(_select(lines, since, only, derive))
+        return list(_select(lines, since, only, derive, strict=strict))
 
     def follow(
         self,
@@ -172,13 +173,27 @@ def _parse(line: str) -> dict[str, Any] | None:
 
 
 def _select(
-    lines: Iterable[str], since: datetime | None, only: frozenset[str] | None, derive: _EventDeriver | None
+    lines: Iterable[str],
+    since: datetime | None,
+    only: frozenset[str] | None,
+    derive: _EventDeriver | None,
+    *,
+    strict: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Derive related events at each trigger's timestamp before filtering."""
     for line in lines:
         record = _parse(line)
         if record is None:
+            if strict and line.strip():
+                raise ValueError("invalid event record")
             continue
+        if strict and (
+            not isinstance(record["event"], str)
+            or any(
+                record.get(key) is not None and not isinstance(record[key], str) for key in ("reason", "stage", "cause")
+            )
+        ):
+            raise ValueError("invalid event record")
         stamp = parse_timestamp(record.get("ts")) if since is not None or derive is not None else None
         derived = derive(record, stamp) if derive is not None else ()
         in_window = since is None or (stamp is not None and stamp >= since)

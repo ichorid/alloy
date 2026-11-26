@@ -6,7 +6,7 @@ import json
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -29,6 +29,9 @@ from alloy.events import (
 )
 from alloy.metrics_command import _ID, _NUMBER, needs_human_cause
 from alloy.models import utcnow
+
+MANAGER_STATE_FILE = "manager-state.json"
+MANAGER_SNAPSHOT_FILE = "manager-precompact.json"
 
 _QUOTED = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`""")
 _PATH = re.compile(r"""(?<![\w/.-])/[^\s;,()'`"]+""")
@@ -140,7 +143,7 @@ class DecisionLog:
         except OSError:
             pass  # A journal write failure must never fail a manager action.
 
-    def read(self) -> list[dict[str, Any]]:
+    def read(self, *, strict: bool = False) -> list[dict[str, Any]]:
         try:
             lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
         except FileNotFoundError:
@@ -152,9 +155,11 @@ class DecisionLog:
             try:
                 record = json.loads(line)
             except ValueError:
-                continue
+                record = None
             if isinstance(record, dict) and isinstance(record.get("id"), str):
                 records.setdefault(record["id"], record)
+            elif strict and line.strip():
+                raise ValueError("invalid decision record")
         return list(records.values())
 
 
@@ -182,6 +187,15 @@ class _Question(_LedgerEntry):
 _EntryKind = Literal["focus", "promise", "question"]
 ManagerEntry = Annotated[_Focus | _Promise | _Question, Field(discriminator="kind")]
 _ENTRY = TypeAdapter(ManagerEntry)
+
+
+def format_manager_entry(entry: ManagerEntry) -> str:
+    label = entry.kind
+    if entry.kind == "question":
+        label = f"{label} for {entry.bead}"
+    elif entry.kind == "promise" and entry.after is not None:
+        label = f"{label} after {entry.after}"
+    return f"{entry.id}  {label}  {entry.text}"
 
 
 def _entry_id(kind: _EntryKind, number: int) -> str:
@@ -282,6 +296,11 @@ def _snapshot_cutoff(path: Path) -> datetime | None:
     return parse_timestamp(previous.get("ts")) if isinstance(previous, dict) else None
 
 
+def decision_without_why(record: Mapping[str, Any]) -> bool:
+    why = record.get("why")
+    return why is None or (isinstance(why, str) and not why.strip())
+
+
 def write_manager_snapshot(path: Path, ledger: ManagerLedger, journal: DecisionLog) -> str | None:
     """Preserve open commitments and unexplained decisions before compaction."""
     import fcntl
@@ -300,8 +319,7 @@ def write_manager_snapshot(path: Path, ledger: ManagerLedger, journal: DecisionL
         questions = [entry.model_dump(mode="json") for entry in entries if entry.kind == "question"]
         decisions = []
         for record in journal.read():
-            why = record.get("why")
-            if why is not None and (not isinstance(why, str) or why.strip()):
+            if not decision_without_why(record):
                 continue
             stamp = parse_timestamp(record.get("ts"))
             if cutoff is None or (stamp is not None and stamp > cutoff):
@@ -382,12 +400,20 @@ def candidates(decisions: list[dict[str, Any]], events: list[dict[str, Any]], mi
 
 def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventLog) -> dict[str, Any] | None:
     """Find earlier decisions for the same signature from other beads and runs."""
+    return recall_from_records(event, journal.read, events.read)
+
+
+def recall_from_records(
+    event: dict[str, Any],
+    read_decisions: Callable[[], list[dict[str, Any]]],
+    read_history: Callable[[], list[dict[str, Any]]],
+) -> dict[str, Any] | None:
     if event.get("event") not in ATTENTION_EVENTS or (before := parse_timestamp(event.get("ts"))) is None:
         return None
 
     sig = signature(event)
     run = event.get("run")
-    decisions = journal.read()
+    decisions = read_decisions()
     matches = [
         (stamp, decision)
         for decision in reversed(decisions)
@@ -403,9 +429,18 @@ def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventL
 
     # Stable sorting keeps later journal entries first for equal timestamps.
     matches.sort(key=lambda entry: entry[0], reverse=True)
-    history = events.read()
+    history = read_history()
     return {
         "signature": sig,
         "count": len(matches),
         "decisions": [{**decision, "outcome": outcome(decision, history, decisions)} for _, decision in matches[:3]],
     }
+
+
+def format_recall(past: dict[str, Any]) -> list[str]:
+    lines = [f"  ↳ seen {past['count']}× before (sig={past['signature']})"]
+    for decision in past["decisions"]:
+        explanation = decision.get("why") or decision.get("guidance") or ""
+        explanation = " ".join(str(explanation).split())
+        lines.append(f"    {decision['ts'][:10]} {decision['bead']}: {explanation} → {decision['outcome']}")
+    return lines
