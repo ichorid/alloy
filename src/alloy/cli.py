@@ -35,7 +35,7 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EventLog, format_line, parse_since
 from alloy.limits import probe_all
-from alloy.manager_memory import DecisionLog, Pending
+from alloy.manager_memory import DecisionLog, Pending, recall_for_event
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -516,6 +516,15 @@ def start(
         pass
 
 
+def _format_recall(past: dict[str, Any]) -> list[str]:
+    lines = [f"  ↳ seen {past['count']}× before (sig={past['signature']})"]
+    for decision in past["decisions"]:
+        explanation = decision.get("why") or decision.get("guidance") or ""
+        explanation = " ".join(str(explanation).split())
+        lines.append(f"    {decision['ts'][:10]} {decision['bead']}: {explanation} → {decision['outcome']}")
+    return lines
+
+
 @app.command()
 def events(
     root: Optional[Path] = RootOption,
@@ -530,6 +539,7 @@ def events(
     ),
     attention: bool = typer.Option(False, "--attention", help="Shortcut for --only needs-human,failed,stalled"),
     json: bool = typer.Option(False, "--json", help="One JSON object per line"),
+    recall: bool = typer.Option(False, "--recall", help="Show past decisions for matching attention events"),
 ) -> None:
     """The attention feed: what needs a human, failed, stalled or finished.
 
@@ -538,6 +548,7 @@ def events(
     supervising agent can block on it instead of polling `alloy status`."""
     paths = AlloyPaths.resolve(root)
     log_ = EventLog(paths.root / "events.jsonl")
+    journal = DecisionLog(paths.root / "manager-decisions.jsonl") if recall else None
     kinds = frozenset(k.strip() for k in only.split(",") if k.strip()) if only else None
     if attention:
         kinds = ATTENTION_EVENTS if kinds is None else kinds | ATTENTION_EVENTS
@@ -548,8 +559,15 @@ def events(
         return
 
     def show(record: dict[str, Any]) -> None:
-        line = jsonlib.dumps(record, default=str) if json else format_line(record)
-        sys.stdout.write(line + "\n")
+        past = recall_for_event(record, journal, log_) if journal is not None else None
+        if json:
+            payload = {**record, "recall": past} if past is not None else record
+            lines = [jsonlib.dumps(payload, default=str)]
+        else:
+            lines = [format_line(record)]
+            if past is not None:
+                lines.extend(_format_recall(past))
+        sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
 
     if not follow:

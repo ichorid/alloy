@@ -172,3 +172,34 @@ def outcome(
         if decision["id"] != record["id"] and captured < stamp and (end is None or stamp < end):
             return "superseded"
     return result
+
+
+def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventLog) -> dict[str, Any] | None:
+    """Find earlier decisions for the same signature from other beads and runs."""
+    if event.get("event") not in ATTENTION_EVENTS or (before := _timestamp(event.get("ts"))) is None:
+        return None
+
+    sig = signature(event)
+    run = event.get("run")
+    decisions = journal.read()
+    matches = [
+        (stamp, decision)
+        for decision in reversed(decisions)
+        if decision.get("signature") == sig
+        and isinstance(decision.get("bead"), str)
+        and decision.get("bead") != event.get("bead")
+        and (run is None or decision.get("run") != run)
+        and (stamp := _timestamp(decision.get("ts"))) is not None
+        and stamp < before
+    ]
+    if not matches:
+        return None
+
+    # Stable sorting keeps later journal entries first for equal timestamps.
+    matches.sort(key=lambda entry: entry[0], reverse=True)
+    history = events.read()
+    return {
+        "signature": sig,
+        "count": len(matches),
+        "decisions": [{**decision, "outcome": outcome(decision, history, decisions)} for _, decision in matches[:3]],
+    }
