@@ -1,16 +1,21 @@
-"""Stable attention signatures and the manager decision journal."""
+"""Stable attention signatures, the manager decision journal and the ledger."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from typing import Annotated, Any, Literal
 from uuid import uuid4
+
+from pydantic import AwareDatetime, BaseModel, Field, RootModel, TypeAdapter, ValidationError, field_validator
 
 from alloy.events import (
     ATTENTION_EVENTS,
@@ -148,6 +153,105 @@ class DecisionLog:
             if isinstance(record, dict) and isinstance(record.get("id"), str):
                 records.setdefault(record["id"], record)
         return list(records.values())
+
+
+class _LedgerEntry(BaseModel, extra="forbid"):
+    id: str
+    text: str
+    created_at: AwareDatetime
+    closed_at: AwareDatetime | None = None
+
+
+class _Focus(_LedgerEntry):
+    kind: Literal["focus"]
+
+
+class _Promise(_LedgerEntry):
+    kind: Literal["promise"]
+    after: str | None = None
+
+
+class _Question(_LedgerEntry):
+    kind: Literal["question"]
+    bead: str
+
+
+_EntryKind = Literal["focus", "promise", "question"]
+ManagerEntry = Annotated[_Focus | _Promise | _Question, Field(discriminator="kind")]
+_ENTRY = TypeAdapter(ManagerEntry)
+
+
+def _entry_id(kind: _EntryKind, number: int) -> str:
+    return f"{kind[0]}{number}"
+
+
+class _LedgerState(RootModel[list[ManagerEntry]]):
+    @field_validator("root")
+    @classmethod
+    def _validate_ids(cls, entries: list[ManagerEntry]) -> list[ManagerEntry]:
+        counts: Counter[_EntryKind] = Counter()
+        for entry in entries:
+            counts[entry.kind] += 1
+            if entry.id != _entry_id(entry.kind, counts[entry.kind]):
+                raise ValueError(f"invalid ledger entry id {entry.id!r}")
+        return entries
+
+
+@dataclass(frozen=True)
+class ManagerLedger:
+    path: Path
+
+    def _read(self) -> _LedgerState:
+        try:
+            return _LedgerState.model_validate_json(self.path.read_bytes())
+        except FileNotFoundError:
+            return _LedgerState([])
+        except ValidationError as exc:
+            raise ValueError(f"invalid {self.path.name} ledger in {self.path.parent}") from exc
+
+    @contextmanager
+    def _edit(self) -> Iterator[_LedgerState]:
+        import fcntl
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield self._read()
+
+    def _write(self, state: _LedgerState) -> None:
+        handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False)
+        temporary = Path(handle.name)
+        try:
+            with handle:
+                handle.write(state.model_dump_json(indent=2) + "\n")
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def add(self, kind: _EntryKind, text: str, **details: str | None) -> str:
+        with self._edit() as state:
+            # Closed entries stay in the sequence, so their ids remain reserved.
+            number = sum(entry.kind == kind for entry in state.root) + 1
+            entry_id = _entry_id(kind, number)
+            state.root.append(
+                _ENTRY.validate_python(dict(kind=kind, id=entry_id, text=text, created_at=utcnow(), **details))
+            )
+            self._write(state)
+        return entry_id
+
+    def done(self, entry_id: str) -> None:
+        with self._edit() as state:
+            for entry in state.root:
+                if entry.id == entry_id:
+                    if entry.closed_at is None:
+                        entry.closed_at = utcnow()
+                        self._write(state)
+                    return
+            raise ValueError(f"unknown manager entry {entry_id!r}")
+
+    def open_entries(self) -> list[ManagerEntry]:
+        # Atomic replacement lets readers take a snapshot without the writer lock.
+        return [entry for entry in self._read().root if entry.closed_at is None]
 
 
 def outcome(

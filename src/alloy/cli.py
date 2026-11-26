@@ -11,7 +11,8 @@ import json as jsonlib
 import logging
 import os
 import sys
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,7 +36,7 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EventLog, format_line, parse_since
 from alloy.limits import probe_all
-from alloy.manager_memory import DecisionLog, Pending, recall_for_event
+from alloy.manager_memory import DecisionLog, ManagerLedger, Pending, recall_for_event
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -844,6 +845,75 @@ def memory_embed(
     recipe: str = typer.Option(MEMORY_REVIEW_RECIPE, "--recipe", help="Recipe whose memory settings to use"),
 ) -> None:
     return memory_embed_impl(repo, root, recipe)
+
+
+manager_app = typer.Typer(help="Track manager focus, promises and owner questions.", no_args_is_help=True)
+app.add_typer(manager_app, name="manager")
+
+
+@contextmanager
+def _manager_ledger(repo: Path | None, root: Path | None) -> Iterator[ManagerLedger]:
+    try:
+        paths = AlloyPaths.resolve(root, project=repo)
+        yield ManagerLedger(paths.root / "manager-state.json")
+    except (OSError, ValueError) as exc:
+        _fail(str(exc))
+
+
+@manager_app.command(name="focus")
+def manager_focus(text: str, repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+    """Record a focus item."""
+    with _manager_ledger(repo, root) as ledger:
+        typer.echo(ledger.add("focus", text))
+
+
+@manager_app.command(name="promise")
+def manager_promise(
+    text: str,
+    after: Optional[str] = typer.Option(None, "--after", help="Bead this promise depends on"),
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+) -> None:
+    """Record a promise."""
+    with _manager_ledger(repo, root) as ledger:
+        typer.echo(ledger.add("promise", text, after=after))
+
+
+@manager_app.command(name="ask-owner")
+def manager_ask_owner(
+    bead: str, question: str, repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption
+) -> None:
+    """Record a question for the owner about a bead."""
+    with _manager_ledger(repo, root) as ledger:
+        typer.echo(ledger.add("question", question, bead=bead))
+
+
+@manager_app.command(name="done")
+def manager_done(id: str, repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+    """Close a ledger entry by id."""
+    with _manager_ledger(repo, root) as ledger:
+        ledger.done(id)
+
+
+@manager_app.command(name="list")
+def manager_list(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """List open ledger entries."""
+    with _manager_ledger(repo, root) as ledger:
+        entries = ledger.open_entries()
+    if json:
+        _emit([entry.model_dump(mode="json") for entry in entries], True)
+        return
+    for entry in entries:
+        label = entry.kind
+        if entry.kind == "question":
+            label = f"{label} for {entry.bead}"
+        elif entry.kind == "promise" and entry.after is not None:
+            label = f"{label} after {entry.after}"
+        typer.echo(f"{entry.id}  {label}  {entry.text}")
 
 
 @app.command(name="recipes")
