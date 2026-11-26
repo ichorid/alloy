@@ -37,7 +37,14 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_line, parse_since
 from alloy.limits import probe_all
-from alloy.manager_memory import DecisionLog, ManagerLedger, Pending, candidates, recall_for_event
+from alloy.manager_memory import (
+    DecisionLog,
+    ManagerLedger,
+    Pending,
+    candidates,
+    recall_for_event,
+    write_manager_snapshot,
+)
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -917,6 +924,24 @@ def manager_list(
         elif entry.kind == "promise" and entry.after is not None:
             label = f"{label} after {entry.after}"
         typer.echo(f"{entry.id}  {label}  {entry.text}")
+
+
+@manager_app.command(name="snapshot")
+def manager_snapshot(repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+    """Save open manager commitments and unexplained decisions for PreCompact."""
+    if root is None and repo is not None:
+        root = repo / ".alloy"
+    try:
+        state_root = AlloyPaths.resolve(root).root
+        summary = write_manager_snapshot(
+            state_root / "manager-precompact.json",
+            ManagerLedger(state_root / _MANAGER_STATE_FILE),
+            DecisionLog(state_root / "manager-decisions.jsonl"),
+        )
+    except (OSError, ValueError) as exc:
+        _fail(str(exc))
+        return
+    typer.echo(summary if summary is not None else "No Alloy state directory to snapshot.")
 
 
 @manager_app.command(name="candidates")

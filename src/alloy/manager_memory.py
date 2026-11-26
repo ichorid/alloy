@@ -43,6 +43,17 @@ _TERMINAL_OUTCOMES = {
 }
 
 
+def _replace_json(path: Path, document: str) -> None:
+    handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            handle.write(document + "\n")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _reason_class(reason: str) -> str:
     reason = _QUOTED.sub("#", reason.lower())
     reason = _PATH.sub("#", reason)
@@ -211,14 +222,7 @@ class ManagerLedger:
             yield self._read()
 
     def _write(self, state: _LedgerState) -> None:
-        handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False)
-        temporary = Path(handle.name)
-        try:
-            with handle:
-                handle.write(state.model_dump_json(indent=2) + "\n")
-            os.replace(temporary, self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        _replace_json(self.path, state.model_dump_json(indent=2))
 
     def add(self, kind: _EntryKind, text: str, **details: str | None) -> str:
         with self._edit() as state:
@@ -268,6 +272,45 @@ class ManagerLedger:
                 "promise_id": entry.id,
                 "reason": entry.text,
             }
+
+
+def _snapshot_cutoff(path: Path) -> datetime | None:
+    try:
+        previous = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    return parse_timestamp(previous.get("ts")) if isinstance(previous, dict) else None
+
+
+def write_manager_snapshot(path: Path, ledger: ManagerLedger, journal: DecisionLog) -> str | None:
+    """Preserve open commitments and unexplained decisions before compaction."""
+    import fcntl
+
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None
+    try:
+        # Serialize the cutoff read and replacement without a separate lock file.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        cutoff = _snapshot_cutoff(path)
+        ts = utcnow().isoformat()
+        entries = ledger.open_entries()
+        promises = [entry.model_dump(mode="json") for entry in entries if entry.kind == "promise"]
+        questions = [entry.model_dump(mode="json") for entry in entries if entry.kind == "question"]
+        decisions = []
+        for record in journal.read():
+            why = record.get("why")
+            if why is not None and (not isinstance(why, str) or why.strip()):
+                continue
+            stamp = parse_timestamp(record.get("ts"))
+            if cutoff is None or (stamp is not None and stamp > cutoff):
+                decisions.append(record)
+        snapshot = {"ts": ts, "promises": promises, "questions": questions, "decisions": decisions}
+        _replace_json(path, json.dumps(snapshot, indent=2))
+    finally:
+        os.close(directory)
+    return f"{len(promises)} promises, {len(questions)} owner questions, {len(decisions)} unexplained decisions"
 
 
 def outcome(

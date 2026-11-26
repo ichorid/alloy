@@ -82,6 +82,11 @@ that legitimately runs longer than the threshold is reported too; raise
 > `done`/`resumed`. If the Monitor stream ends, restart it. Never act on the
 > same event twice.
 
+Use `alloy manager snapshot --repo PATH` in a PreCompact hook to save open
+promises and owner questions, plus decisions without a reason since the
+previous snapshot, to `PATH/.alloy/manager-precompact.json`. The command skips
+the write if the state directory is missing.
+
 ## Install
 
 ```bash
