@@ -13,6 +13,7 @@ import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,7 +35,7 @@ from alloy.config import (
     discover_recipes,
 )
 from alloy.engine import Engine, EngineError
-from alloy.events import ATTENTION_EVENTS, EventLog, format_line, parse_since
+from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_line, parse_since
 from alloy.limits import probe_all
 from alloy.manager_memory import DecisionLog, ManagerLedger, Pending, candidates, recall_for_event
 from alloy.memory_commands import _apply_review as _apply_review
@@ -88,6 +89,8 @@ from alloy.status_display import _status_sort_key as _status_sort_key
 from alloy.status_display import _truncate as _truncate
 from alloy.store import Store
 from alloy.verify import check_logs
+
+_MANAGER_STATE_FILE = "manager-state.json"
 
 app = typer.Typer(
     name="alloy",
@@ -536,9 +539,9 @@ def events(
     only: Optional[str] = typer.Option(
         None,
         "--only",
-        help="Comma-separated kinds: needs-human,failed,stalled,done,resumed,cancelled",
+        help="Comma-separated kinds: needs-human,failed,stalled,done,resumed,cancelled,promise-due",
     ),
-    attention: bool = typer.Option(False, "--attention", help="Shortcut for --only needs-human,failed,stalled"),
+    attention: bool = typer.Option(False, "--attention", help="Include needs-human,failed,stalled,promise-due"),
     json: bool = typer.Option(False, "--json", help="One JSON object per line"),
     recall: bool = typer.Option(False, "--recall", help="Show past decisions for matching attention events"),
 ) -> None:
@@ -549,10 +552,13 @@ def events(
     supervising agent can block on it instead of polling `alloy status`."""
     paths = AlloyPaths.resolve(root)
     log_ = EventLog(paths.root / "events.jsonl")
+    ledger = ManagerLedger(paths.root / _MANAGER_STATE_FILE)
+    announced: set[str] = set()
+    derive = partial(ledger.promise_due, announced=announced)
     journal = DecisionLog(paths.root / "manager-decisions.jsonl") if recall else None
     kinds = frozenset(k.strip() for k in only.split(",") if k.strip()) if only else None
     if attention:
-        kinds = ATTENTION_EVENTS if kinds is None else kinds | ATTENTION_EVENTS
+        kinds = (kinds or frozenset()) | ATTENTION_EVENTS | {EVENT_PROMISE_DUE}
     try:
         start = parse_since(since) if since else None
     except ValueError as exc:
@@ -571,12 +577,9 @@ def events(
         sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
 
-    if not follow:
-        for record in log_.read(since=start, only=kinds):
-            show(record)
-        return
     try:
-        for record in log_.follow(since=start, only=kinds):
+        source = log_.follow if follow else log_.read
+        for record in source(since=start, only=kinds, derive=derive):
             show(record)
     except KeyboardInterrupt:
         pass
@@ -855,7 +858,7 @@ app.add_typer(manager_app, name="manager")
 def _manager_ledger(repo: Path | None, root: Path | None) -> Iterator[ManagerLedger]:
     try:
         paths = AlloyPaths.resolve(root, project=repo)
-        yield ManagerLedger(paths.root / "manager-state.json")
+        yield ManagerLedger(paths.root / _MANAGER_STATE_FILE)
     except (OSError, ValueError) as exc:
         _fail(str(exc))
 

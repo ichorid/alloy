@@ -14,8 +14,10 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -27,6 +29,7 @@ EVENT_STALLED = "stalled"
 EVENT_DONE = "done"
 EVENT_CANCELLED = "cancelled"
 EVENT_RESUMED = "resumed"
+EVENT_PROMISE_DUE = "promise-due"
 EVENT_BUDGET_LANDED = "budget-landed"
 """A budget-stopped run landed as done on all-green checks (informational;
 the bead carries the `budget-landed` label for a later audit)."""
@@ -49,6 +52,7 @@ ATTENTION_EVENTS = frozenset({EVENT_NEEDS_HUMAN, EVENT_FAILED, EVENT_STALLED})
 
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhd])$")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_EventDeriver = Callable[[dict[str, Any], datetime | None], Iterable[dict[str, Any]]]
 
 
 def parse_since(value: str, now: datetime | None = None) -> datetime:
@@ -64,6 +68,16 @@ def parse_since(value: str, now: datetime | None = None) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=utcnow().tzinfo)
     return parsed
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else None
 
 
 @dataclass(frozen=True)
@@ -99,47 +113,51 @@ class EventLog:
             pass  # the feed is a courtesy; it must never fail a run
         return record
 
-    def read(self, *, since: datetime | None = None, only: frozenset[str] | None = None) -> list[dict[str, Any]]:
+    def read(
+        self,
+        *,
+        since: datetime | None = None,
+        only: frozenset[str] | None = None,
+        derive: _EventDeriver | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        events = []
-        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            record = _parse(line)
-            if record is not None and _keep(record, since, only):
-                events.append(record)
-        return events
+        lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return list(_select(lines, since, only, derive))
 
     def follow(
         self,
         *,
         since: datetime | None = None,
         only: frozenset[str] | None = None,
+        derive: _EventDeriver | None = None,
         interval: float = 0.5,
         sleep: Callable[[float], None] = time.sleep,
         stop: Callable[[], bool] = lambda: False,
     ) -> Iterator[dict[str, Any]]:
         """Yield matching events forever. With `since`, replay history first;
         without it, start at the end of the file so only new events arrive."""
-        offset = 0
-        if since is None and self.path.exists():
-            offset = self.path.stat().st_size
+        history_end = self.path.stat().st_size if since is None and self.path.exists() else 0
+        # A deriver may need history to make decisions about new events.
+        offset = history_end if derive is None else 0
         pending = b""
         while not stop():
             try:
                 size = self.path.stat().st_size
             except OSError:
                 size = 0
-            if size < offset:  # truncated or rotated
-                offset, pending = 0, b""
+            if size < max(offset, history_end):  # truncated or rotated
+                offset, history_end, pending = 0, 0, b""
             if size > offset:
+                replay = offset < history_end
                 with open(self.path, "rb") as handle:
                     handle.seek(offset)
-                    chunk = handle.read()
+                    chunk = handle.read(history_end - offset if replay else -1)
                 offset += len(chunk)
                 *lines, pending = (pending + chunk).split(b"\n")
-                for raw in lines:
-                    record = _parse(raw.decode("utf-8", errors="replace"))
-                    if record is not None and _keep(record, since, only):
+                decoded = (raw.decode("utf-8", errors="replace") for raw in lines)
+                for record in _select(decoded, since, only, derive):
+                    if not replay:
                         yield record
                 continue
             sleep(interval)
@@ -153,17 +171,20 @@ def _parse(line: str) -> dict[str, Any] | None:
     return record if isinstance(record, dict) and "event" in record else None
 
 
-def _keep(record: dict[str, Any], since: datetime | None, only: frozenset[str] | None) -> bool:
-    if only is not None and record.get("event") not in only:
-        return False
-    if since is not None:
-        try:
-            stamp = datetime.fromisoformat(str(record.get("ts")))
-        except ValueError:
-            return False
-        if stamp < since:
-            return False
-    return True
+def _select(
+    lines: Iterable[str], since: datetime | None, only: frozenset[str] | None, derive: _EventDeriver | None
+) -> Iterator[dict[str, Any]]:
+    """Derive related events at each trigger's timestamp before filtering."""
+    for line in lines:
+        record = _parse(line)
+        if record is None:
+            continue
+        stamp = parse_timestamp(record.get("ts")) if since is not None or derive is not None else None
+        derived = derive(record, stamp) if derive is not None else ()
+        in_window = since is None or (stamp is not None and stamp >= since)
+        for event in chain((record,), derived):
+            if in_window and (only is None or event.get("event") in only):
+                yield event
 
 
 def format_line(record: dict[str, Any]) -> str:

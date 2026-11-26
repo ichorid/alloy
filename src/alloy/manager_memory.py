@@ -23,7 +23,9 @@ from alloy.events import (
     EVENT_CANCELLED,
     EVENT_DONE,
     EVENT_NEEDS_HUMAN,
+    EVENT_PROMISE_DUE,
     EventLog,
+    parse_timestamp,
 )
 from alloy.metrics_command import _ID, _NUMBER, needs_human_cause
 from alloy.models import utcnow
@@ -73,19 +75,9 @@ def signature(event: dict) -> str:
     return ":".join(filter(None, parts))[:_MAX_SIGNATURE_LENGTH]
 
 
-def _timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        stamp = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return stamp if stamp.tzinfo is not None else None
-
-
 def _bead_records(records: Iterable[Mapping[str, Any]], bead: str) -> Iterator[tuple[datetime, Mapping[str, Any]]]:
     for record in records:
-        if record.get("bead") == bead and (stamp := _timestamp(record.get("ts"))) is not None:
+        if record.get("bead") == bead and (stamp := parse_timestamp(record.get("ts"))) is not None:
             yield stamp, record
 
 
@@ -253,6 +245,30 @@ class ManagerLedger:
         # Atomic replacement lets readers take a snapshot without the writer lock.
         return [entry for entry in self._read().root if entry.closed_at is None]
 
+    def promise_due(
+        self, event: dict[str, Any], stamp: datetime | None, *, announced: set[str]
+    ) -> Iterator[dict[str, Any]]:
+        bead = event.get("bead")
+        if stamp is None or not isinstance(bead, str):
+            return
+        if event["event"] not in (EVENT_DONE, EVENT_BUDGET_LANDED, EVENT_CANCELLED):
+            return
+
+        for entry in self._read().root:
+            if entry.kind != "promise" or entry.after != bead or entry.id in announced:
+                continue
+            if stamp <= entry.created_at or (entry.closed_at is not None and entry.closed_at < stamp):
+                continue
+            announced.add(entry.id)
+            yield {
+                "ts": event["ts"],
+                "event": EVENT_PROMISE_DUE,
+                "bead": bead,
+                "run": event.get("run"),
+                "promise_id": entry.id,
+                "reason": entry.text,
+            }
+
 
 def outcome(
     record: Mapping[str, Any],
@@ -260,7 +276,7 @@ def outcome(
     decisions: Iterable[Mapping[str, Any]],
 ) -> str:
     """Return the first outcome after capture, regardless of the event's run."""
-    captured = _timestamp(record.get("ts"))
+    captured = parse_timestamp(record.get("ts"))
     bead = record.get("bead")
     if captured is None or not isinstance(bead, str):
         return "pending"
@@ -298,7 +314,7 @@ def candidates(decisions: list[dict[str, Any]], events: list[dict[str, Any]], mi
             (
                 (stamp, decision)
                 for decision in reversed(group)
-                if (stamp := _timestamp(decision.get("ts"))) is not None
+                if (stamp := parse_timestamp(decision.get("ts"))) is not None
             ),
             key=lambda entry: entry[0],
             default=(None, {}),
@@ -323,7 +339,7 @@ def candidates(decisions: list[dict[str, Any]], events: list[dict[str, Any]], mi
 
 def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventLog) -> dict[str, Any] | None:
     """Find earlier decisions for the same signature from other beads and runs."""
-    if event.get("event") not in ATTENTION_EVENTS or (before := _timestamp(event.get("ts"))) is None:
+    if event.get("event") not in ATTENTION_EVENTS or (before := parse_timestamp(event.get("ts"))) is None:
         return None
 
     sig = signature(event)
@@ -336,7 +352,7 @@ def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventL
         and isinstance(decision.get("bead"), str)
         and decision.get("bead") != event.get("bead")
         and (run is None or decision.get("run") != run)
-        and (stamp := _timestamp(decision.get("ts"))) is not None
+        and (stamp := parse_timestamp(decision.get("ts"))) is not None
         and stamp < before
     ]
     if not matches:
