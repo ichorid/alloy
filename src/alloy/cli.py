@@ -36,7 +36,7 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EventLog, format_line, parse_since
 from alloy.limits import probe_all
-from alloy.manager_memory import DecisionLog, ManagerLedger, Pending, recall_for_event
+from alloy.manager_memory import DecisionLog, ManagerLedger, Pending, candidates, recall_for_event
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -914,6 +914,35 @@ def manager_list(
         elif entry.kind == "promise" and entry.after is not None:
             label = f"{label} after {entry.after}"
         typer.echo(f"{entry.id}  {label}  {entry.text}")
+
+
+@manager_app.command(name="candidates")
+def manager_candidates(
+    min_count: int = typer.Option(3, "--min", help="Minimum decisions per signature"),
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """List recurring decision signatures and their landing rates."""
+    try:
+        paths = AlloyPaths.resolve(root, project=repo)
+        decisions = DecisionLog(paths.root / "manager-decisions.jsonl").read()
+        history = EventLog(paths.root / "events.jsonl").read()
+    except OSError as exc:
+        _fail(str(exc))
+        return
+    rows = candidates(decisions, history, min_count)
+    if json:
+        _emit(rows, True)
+        return
+    for row in rows:
+        ratio = row["landed_ratio"]
+        rate = f"{ratio:.1%}" if ratio is not None else "n/a"
+        typer.echo(f"{row['signature']}  {row['count']} decisions  {row['landed']}/{row['resolved']} landed ({rate})")
+        if row["latest_why"]:
+            typer.echo(f"  Why: {row['latest_why']}")
+        if row["latest_guidance"]:
+            typer.echo(f"  Guidance: {row['latest_guidance']}")
 
 
 @app.command(name="recipes")

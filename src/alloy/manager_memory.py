@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -276,6 +276,49 @@ def outcome(
         if decision["id"] != record["id"] and captured < stamp and (end is None or stamp < end):
             return "superseded"
     return result
+
+
+def candidates(decisions: list[dict[str, Any]], events: list[dict[str, Any]], min_count: int) -> list[dict[str, Any]]:
+    """Summarize recurring decision signatures and their observed outcomes."""
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for decision in decisions:
+        sig = decision.get("signature")
+        if isinstance(sig, str) and sig:
+            groups[sig].append(decision)
+
+    rows: list[dict[str, Any]] = []
+    for sig, group in groups.items():
+        count = len(group)
+        if count < min_count:
+            continue
+        outcomes = Counter(outcome(decision, events, decisions) for decision in group)
+        landed = outcomes["landed"]
+        resolved = count - outcomes["pending"] - outcomes["superseded"]
+        _, latest = max(
+            (
+                (stamp, decision)
+                for decision in reversed(group)
+                if (stamp := _timestamp(decision.get("ts"))) is not None
+            ),
+            key=lambda entry: entry[0],
+            default=(None, {}),
+        )
+        rows.append(
+            {
+                "signature": sig,
+                "count": count,
+                "landed": landed,
+                "resolved": resolved,
+                "landed_ratio": landed / resolved if resolved else None,
+                "latest_why": latest.get("why"),
+                "latest_guidance": latest.get("guidance"),
+            }
+        )
+
+    return sorted(
+        rows,
+        key=lambda row: (-row["count"], row["landed_ratio"] is None, -(row["landed_ratio"] or 0), row["signature"]),
+    )
 
 
 def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventLog) -> dict[str, Any] | None:
