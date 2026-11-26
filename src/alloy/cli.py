@@ -46,6 +46,7 @@ from alloy.manager_memory import (
     Pending,
     candidates,
     format_manager_entry,
+    install_manager_hooks,
     recall_for_event,
     write_manager_snapshot,
 )
@@ -948,6 +949,21 @@ def manager_brief(repo: Optional[Path] = RepoOption, root: Optional[Path] = Root
         return
     if present:
         typer.echo(render_manager_brief(state_root))
+
+
+@manager_app.command(name="install-hooks")
+def manager_install_hooks(
+    repo: Optional[Path] = RepoOption,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print the merged settings without writing"),
+) -> None:
+    """Install the Claude Code SessionStart and PreCompact hooks."""
+    try:
+        path = (repo or Path.cwd()).resolve() / ".claude" / "settings.json"
+        output = install_manager_hooks(path, Path(sys.argv[0]).absolute(), dry_run=dry_run)
+    except (OSError, ValueError) as exc:
+        _fail(str(exc))
+        return
+    typer.echo(output)
 
 
 @manager_app.command(name="candidates")

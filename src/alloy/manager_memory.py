@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -55,6 +56,76 @@ def _replace_json(path: Path, document: str) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _is_manager_hook(hook: dict[str, Any], executable: Path, arguments: str) -> bool:
+    command = hook.get("command")
+    if hook.get("type") != "command" or not isinstance(command, str):
+        return False
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return (
+        bool(args)
+        and Path(args[0]).name in {"alloy", executable.name}
+        and command.strip() == f"{shlex.quote(args[0])} {arguments}"
+    )
+
+
+def _merged_manager_hooks(path: Path, executable: Path) -> str:
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("Claude settings must be a JSON object")
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("Claude settings hooks must be a JSON object")
+
+    for event, subcommand, matcher in (
+        ("SessionStart", "brief", "startup|resume|compact|clear"),
+        ("PreCompact", "snapshot", None),
+    ):
+        arguments = f'manager {subcommand} --repo "$CLAUDE_PROJECT_DIR"'
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"Claude settings hooks.{event} must be a list")
+        merged = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise ValueError(f"Claude settings hooks.{event} entries must contain a hooks list")
+            commands = group["hooks"]
+            if any(not isinstance(hook, dict) for hook in commands):
+                raise ValueError(f"Claude settings hooks.{event} commands must be JSON objects")
+            remaining = [hook for hook in commands if not _is_manager_hook(hook, executable, arguments)]
+            if remaining or not commands or group.keys() - {"matcher", "hooks"}:
+                merged.append({**group, "hooks": remaining})
+
+        command = f"{shlex.quote(str(executable))} {arguments}"
+        entry = {"hooks": [{"type": "command", "command": command}]}
+        merged.append({**entry, "matcher": matcher} if matcher is not None else entry)
+        hooks[event] = merged
+
+    return json.dumps(settings, indent=2, sort_keys=True)
+
+
+def install_manager_hooks(path: Path, executable: Path, *, dry_run: bool) -> str:
+    """Merge the Claude Code lifecycle hooks, or render the merge without writing."""
+    if dry_run:
+        return _merged_manager_hooks(path, executable)
+
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        _replace_json(path, _merged_manager_hooks(path, executable))
+    finally:
+        os.close(directory)
+    return f"Installed SessionStart (manager brief) and PreCompact (manager snapshot) hooks in {path}"
 
 
 def _reason_class(reason: str) -> str:
