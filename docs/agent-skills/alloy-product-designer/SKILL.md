@@ -168,6 +168,14 @@ skill's job from here — you don't run anything yourself.
   needs already reaches that layer. A change that crosses packages (client +
   server/API), touches DB/pool code or adds a wire field is never `simple`.
   When unsure, leave `alloy_complexity` unset so Alloy's estimate runs.
+- A bead whose whole deliverable is a test scenario over code that already
+  exists (a web integration scenario, a characterization test) has no red
+  phase: the tdd-loop recipes park it at "baseline not runnable" or "baseline
+  unexpectedly green". Tag it `alloy_recipe=fast-track` at creation, and set
+  `alloy_test_cmd` to the runner script itself, run directly (a web
+  integration bead runs `scripts/run_client_integration_web_local.sh <file>`
+  unwrapped, because the test-cleanup wrapper redirects the server to a
+  different database than Hasura reads).
 - If alloy-manager comes back saying a bead thrashed against its limits
   because it was too big or ambiguous, that's your bug to fix — re-decompose
   that specific bead, don't ask the manager to raise its limits as a
