@@ -1,0 +1,16 @@
+{
+  "host": {
+    "env_override": null,
+    "bwrap_available": true,
+    "probe": "ok",
+    "tmp_size": {
+      "bytes": 26436984832,
+      "human": "24.6G",
+      "source": "50% of 49.2G (cgroup /user.slice/user-1000.slice/user@1000.service/alloy.slice memory.max)",
+      "slice_limit": 52873969664,
+      "warning": null
+    },
+    "scheduler_pid": 2005122
+  },
+  "runs": {}
+}
