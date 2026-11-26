@@ -61,6 +61,17 @@ A bead runs directly on the primary checkout and finishes `done` on its own once
 
 **Cursor models: never fast.** Cursor defaults to its fast variants: in the cloud API, `composer-2.5` defaults to fast=true and `grok-4.7` to High Fast in MAX mode, at several times the price. Every Cursor role in a recipe names an explicit non-fast CLI id: `composer-2.5`, `grok-4.7-high`/`-medium`/..., never `*-fast`, a bare family name or `auto`. Check the id with `agent --list-models`. Anything that calls the cloud API sends `params` with `fast: false`, context 256k and an explicit effort. The ground truth is the usage feed (`aiserver.v1.DashboardService/GetFilteredUsageEvents` with the CLI token): it names the exact variant per call. Any `*-fast` row from an Alloy run is a recipe bug.
 
+## Manager memory
+
+- Run `alloy manager install-hooks` once per supervised repo. At session start, read the brief from the hook or run `alloy manager brief`.
+- Watch with `alloy events --follow --attention --recall` to see prior decisions on matching events.
+- Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
+- Record promises with `alloy manager promise "<text>"` and owner questions with `alloy manager ask-owner <bead> "<question>"`. Close promises and owner questions with `alloy manager done <id>` when fulfilled or resolved.
+- In each grooming sweep, run `alloy manager candidates`. Promote recurring signatures with reliable outcomes into lessons via `bd remember` or the Lessons section of the canonical skill.
+- Keep manager memory in `alloy manager` and Beads memories, not in Claude Code auto-memory (`MEMORY.md`).
+
+Remembered decisions never authorize owner-only decisions.
+
 ## Commits and pushes
 - Commit small and often, with messages naming the bead.
 - After each manual fix: `git pull --rebase && git push`. If the push fails, resolve it and retry; never force-push `main`.

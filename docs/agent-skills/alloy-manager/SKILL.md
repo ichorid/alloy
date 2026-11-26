@@ -137,6 +137,17 @@ Observed over a ~10 h unattended session (13+ beads landed, ~half of all `needs-
 
 **Limits are enforced on every loop edge** (incl. the implement→triage reported-bug repair loop and fast-track's implement↔check loop; wall time is also checked before each agent call). A run that crosses wall time during final verification now parks `needs-human`; `alloy resume` grants another window.
 
+## Manager memory
+
+- Run `alloy manager install-hooks` once per supervised repo. At session start, read the brief from the hook or run `alloy manager brief`.
+- Watch with `alloy events --follow --attention --recall` to see prior decisions on matching events.
+- Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
+- Record promises with `alloy manager promise "<text>"` and owner questions with `alloy manager ask-owner <bead> "<question>"`. Close promises and owner questions with `alloy manager done <id>` when fulfilled or resolved.
+- In each grooming sweep, run `alloy manager candidates`. Promote recurring signatures with reliable outcomes into lessons via `bd remember` or the Lessons section of the canonical skill.
+- Keep manager memory in `alloy manager` and Beads memories, not in Claude Code auto-memory (`MEMORY.md`).
+
+Remembered decisions never authorize owner-only decisions.
+
 ## Commits and pushes
 - Commit small and often, with messages naming the bead.
 - **Do not push per bead.** Every push to `origin/main` triggers the project's CI pipeline, and a push after each landed bead produced a stream of runs (and red ones when a CI-only gate was missed). Keep every commit local (`git pull --rebase` is fine) and make ONE push only when Alloy's queue is empty (every open bead closed or escalated, CI-only gates green), unless the user sets another cadence. If a CI-only gate is already red from earlier pushes, file a bead for it so Alloy fixes it in the queue instead of pushing a fix early. Never push as a side effect of finishing a bead.

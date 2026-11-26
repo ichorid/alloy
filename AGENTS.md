@@ -239,6 +239,22 @@ volatile — and `prefix_hash` (sha256 of the first three) is recorded on every
 agent call. The `prefix` column of `alloy logs` shows the truncated hash: if
 it changes mid-run, something volatile leaked into the cacheable prefix.
 
+## Manager memory
+
+```bash
+alloy manager install-hooks                       # install Claude Code hooks once per repo
+alloy manager brief                               # read commitments and recent attention events
+alloy manager snapshot                            # save commitments and unexplained decisions before compaction
+alloy events --follow --attention --recall         # watch attention events with prior decisions
+alloy manager promise "<text>"                     # record a promise
+alloy manager ask-owner <bead> "<question>"        # record an owner question
+alloy manager done <id>                           # close a promise or owner question
+alloy manager candidates                          # review recurring decisions and their outcomes
+```
+
+Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
+Remembered decisions never authorize owner-only decisions.
+
 ## Running a decomposed feature
 
 Either drive it bead-by-bead:

@@ -7,11 +7,17 @@ prefix_hash in logs, and AGENTS.md covers ``alloy resume --remember``.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README = REPO_ROOT / "README.md"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
+CLAUDE_MD = REPO_ROOT / "CLAUDE.md"
+SKILL = REPO_ROOT / "docs/agent-skills/alloy-manager/SKILL.md"
+CURSOR_SKILL = REPO_ROOT / ".cursor/skills/alloy-manager/SKILL.md"
 
 _SHARED_MEMORY_DOC_STRINGS = (
     "alloy memory review",
@@ -50,3 +56,115 @@ def test_agents_md_documents_project_memory():
     for needle in _SHARED_MEMORY_DOC_STRINGS:
         assert needle in text
     assert "--remember" in text
+
+
+@pytest.mark.parametrize(
+    "document",
+    [AGENTS_MD, CLAUDE_MD, SKILL, CURSOR_SKILL],
+    ids=["agents", "claude", "canonical-skill", "cursor-skill"],
+)
+def test_manager_memory_docs_include_commands_and_owner_only_rule(document):
+    text = document.read_text(encoding="utf-8")
+    required_text = (
+        "alloy manager brief",
+        "alloy events --follow --attention --recall",
+        "--why",
+        "alloy manager candidates",
+        "Remembered decisions never authorize owner-only decisions",
+    )
+    missing = [phrase for phrase in required_text if phrase not in text]
+    assert not missing, f"{document.relative_to(REPO_ROOT)} is missing {missing}"
+
+
+@pytest.mark.parametrize("skill", [SKILL, CURSOR_SKILL], ids=["canonical", "cursor"])
+def test_manager_skill_explains_hook_setup_and_where_to_keep_memory(skill):
+    text = skill.read_text(encoding="utf-8")
+    required_text = ("alloy manager install-hooks", "not in Claude Code auto-memory")
+    missing = [phrase for phrase in required_text if phrase not in text]
+    assert not missing, f"{skill.relative_to(REPO_ROOT)} is missing {missing}"
+
+
+def _manager_memory_section(document: Path) -> str:
+    heading = "## Manager memory"
+    text = document.read_text(encoding="utf-8")
+    _, found, section_body = ("\n" + text).partition(f"\n{heading}\n")
+    if not found:
+        return ""
+    return heading + "\n" + section_body.partition("\n## ")[0]
+
+
+def _manager_memory_guidance() -> list[str]:
+    section = _manager_memory_section(SKILL)
+    blocks = re.split(r"\n(?:[ \t]*\n|(?=[*+-] ))", section)
+    return [" ".join(block.replace("`", "").lower().split()) for block in blocks]
+
+
+def test_manager_skill_requires_why_for_every_run_intervention():
+    guidance = _manager_memory_guidance()
+    for command in ("resume", "cancel", "reroute"):
+        assert any(
+            re.search(rf"\b{command}\b", block)
+            and re.search(r"(?<![\w-])--why\b", block)
+            and re.search(
+                r"\b(?:every|each|always|must|mandatory|requires?|pass|include|use|provide)\b",
+                block,
+            )
+            for block in guidance
+        ), f"Manager memory must tell operators to pass --why on every {command}"
+
+
+def test_manager_skill_explains_how_to_record_and_close_promises_and_owner_questions():
+    guidance = _manager_memory_guidance()
+    commands = " ".join(guidance)
+    assert re.search(r"\balloy manager promise\b", commands), "Document how to record promises"
+    assert re.search(r"(?<![\w-])ask-owner\b", commands), "Document how to record owner questions"
+
+    promise = r"\bpromise(?:s)?\b"
+    owner_question = r"\b(?:owner\s+questions?|ask-owner)\b"
+    item = rf"(?:{promise}|{owner_question})"
+    modifiers = r"(?:(?:an?|the|open|recorded)\s+)*"
+    closing_target = re.compile(
+        rf"\b(?:close(?:\s+out)?|resolve|complete|mark)\s+{modifiers}"
+        rf"({item}(?:\s*(?:,|and\b|or\b|/)\s*{modifiers}{item})?"
+        r"|them\b|both(?:\s+of\s+them)?(?=\s+(?:with|using|as|done|when|once)\b|[.!?;]|$)"
+        r"|(?:these|those)\s+(?:entries|items)\b)"
+    )
+    closed_items = set()
+    for block in guidance:
+        previous_clause = ""
+        for clause in re.split(r"[.!?;]\s+", block):
+            target = closing_target.search(clause)
+            if target and re.search(r"\bdone\b", clause):
+                named_items = target[1]
+                if not re.search(item, named_items):
+                    # Resolve references such as "close them" against the recording guidance.
+                    named_items = previous_clause + " " + clause[:target.start()]
+                closed_items.update(
+                    kind for kind in (promise, owner_question) if re.search(kind, named_items)
+                )
+            previous_clause = clause
+    assert promise in closed_items, "Document how to close recorded promises with done"
+    assert owner_question in closed_items, "Document how to close recorded owner questions with done"
+
+
+def test_manager_skill_explains_how_to_promote_recurring_candidate_signatures():
+    guidance = _manager_memory_guidance()
+    assert "alloy manager candidates" in " ".join(guidance), "Document how to find candidates"
+    assert any(
+        re.search(r"\b(?:recur\w*|repeat\w*)\b", block)
+        and re.search(r"\bsignatures?\b", block)
+        and re.search(
+            r"\b(?:promot\w*|save|record|write|add|capture|document|distill|store|turn)\b",
+            block,
+        )
+        and ("bd remember" in block or re.search(r"\blessons\b", block))
+        for block in guidance
+    ), "Document how to promote recurring signatures via bd remember or Lessons"
+
+
+def test_manager_memory_section_is_identical_in_both_skill_copies():
+    canonical = _manager_memory_section(SKILL)
+    cursor = _manager_memory_section(CURSOR_SKILL)
+    assert canonical, f"{SKILL.relative_to(REPO_ROOT)} is missing ## Manager memory"
+    assert cursor, f"{CURSOR_SKILL.relative_to(REPO_ROOT)} is missing ## Manager memory"
+    assert canonical == cursor

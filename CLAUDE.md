@@ -58,6 +58,22 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 <!-- END BEADS INTEGRATION -->
 
 
+## Manager memory
+
+```bash
+alloy manager install-hooks                       # install Claude Code hooks once per repo
+alloy manager brief                               # read commitments and recent attention events
+alloy manager snapshot                            # save commitments and unexplained decisions before compaction
+alloy events --follow --attention --recall         # watch attention events with prior decisions
+alloy manager promise "<text>"                     # record a promise
+alloy manager ask-owner <bead> "<question>"        # record an owner question
+alloy manager done <id>                           # close a promise or owner question
+alloy manager candidates                          # review recurring decisions and their outcomes
+```
+
+Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
+Remembered decisions never authorize owner-only decisions.
+
 ## Build & Test
 
 _Add your build and test commands here_
