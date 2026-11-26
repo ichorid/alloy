@@ -11,6 +11,7 @@ import json as jsonlib
 import logging
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,6 +35,7 @@ from alloy.config import (
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EventLog, format_line, parse_since
 from alloy.limits import probe_all
+from alloy.manager_memory import DecisionLog, Pending
 from alloy.memory_commands import _apply_review as _apply_review
 from alloy.memory_commands import _review_plan as _review_plan
 from alloy.memory_commands import memory_embed_impl as memory_embed_impl
@@ -99,6 +101,7 @@ RootOption = typer.Option(
     "--root",
     help="Project state directory (default: $ALLOY_ROOT or <repo>/.alloy)",
 )
+WhyOption = typer.Option(None, "--why", help="Reason for the decision")
 
 
 def _setup_logging(verbose: bool = True) -> None:
@@ -243,6 +246,27 @@ def close_epic(
     console.print(f"[green]closed[/green] {bead_id}")
 
 
+def _capture_manager_decision(engine: Engine, bead_id: str) -> tuple[DecisionLog, Pending] | None:
+    # Journaling is best effort and must preserve the command's result.
+    with suppress(Exception):
+        journal = DecisionLog(engine.paths.root / "manager-decisions.jsonl")
+        return journal, journal.capture(bead_id, engine.store.events)
+    return None
+
+
+def _append_manager_decision(
+    decision: tuple[DecisionLog, Pending] | None,
+    action: str,
+    why: str | None,
+    guidance: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    if decision is not None:
+        journal, pending = decision
+        with suppress(Exception):
+            journal.append(pending, action, why, guidance, extra or {})
+
+
 @app.command(cls=_OptionalValueCommand)
 def resume(
     bead_id: str = typer.Argument(...),
@@ -257,6 +281,7 @@ def resume(
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json"),
+    why: Optional[str] = WhyOption,
 ) -> None:
     """Continue a paused or crashed run from its last checkpoint."""
     _setup_logging(verbose=not json)
@@ -264,11 +289,16 @@ def resume(
     try:
         if remember is not None:
             _remember_human_note(engine, bead_id, message, remember)
-        result = _run_async(engine.resume(bead_id, message))
+        decision = _capture_manager_decision(engine, bead_id)
+        try:
+            result = _run_async(engine.resume(bead_id, message))
+        except asyncio.CancelledError:
+            result = None
     except (EngineError, ConfigError, bd.BeadsError) as exc:
         _fail(str(exc))
         return
-    except asyncio.CancelledError:
+    _append_manager_decision(decision, "resume", why, guidance=message)
+    if result is None:
         err.print(f"[yellow]interrupted[/yellow] {bead_id}; it stays resumable")
         raise typer.Exit(130)
     payload = {
@@ -302,17 +332,21 @@ def cancel(
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json"),
+    why: Optional[str] = WhyOption,
 ) -> None:
     """Stop the run (process included) and return the bead to ready (a bead
     closed meanwhile stays closed). The worktree is kept. A run the live
     scheduler owns is stopped inside the scheduler, which keeps serving."""
     _setup_logging(verbose=not json)
     engine = _engine(repo, root)
+    decision = _capture_manager_decision(engine, bead_id)
     try:
         cancelled = engine.cancel(bead_id)
     except EngineError as exc:
         _fail(str(exc))
         return
+    if cancelled:
+        _append_manager_decision(decision, "cancel", why)
     if json:
         _emit({"bead": bead_id, "cancelled": cancelled}, True)
         return
@@ -396,6 +430,7 @@ def reroute(
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json"),
+    why: Optional[str] = WhyOption,
 ) -> None:
     """Switch one bead to another recipe now: pin it, cancel its run (parked
     or live; the checkout's edits are kept) and leave it ready, so the
@@ -405,8 +440,13 @@ def reroute(
 
     _setup_logging(verbose=not json)
     engine = _engine(repo, root)
+    decision = _capture_manager_decision(engine, bead_id)
+
+    def record_reroute(cancelled: bool) -> None:
+        _append_manager_decision(decision, "reroute", why, extra={"to": recipe, "cancelled": cancelled})
+
     try:
-        cancelled = reroute_bead(engine, bead_id, recipe)
+        cancelled = reroute_bead(engine, bead_id, recipe, on_rerouted=record_reroute)
         status = engine.beads.show(bead_id).status
     except (EngineError, bd.BeadsError) as exc:
         _fail(str(exc))
