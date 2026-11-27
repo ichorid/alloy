@@ -244,6 +244,8 @@ it changes mid-run, something volatile leaked into the cacheable prefix.
 Start the manager session as `ALLOY_AGENT=manager claude`. The hooks run in
 every Claude Code session in the repo and do nothing without that marker;
 Alloy sets `ALLOY_AGENT=<role>` on each agent it starts.
+Start any `claude` you launch yourself from the manager session as
+`ALLOY_AGENT=worker claude …`.
 
 ```bash
 alloy manager install-hooks                       # install Claude Code hooks once per repo
