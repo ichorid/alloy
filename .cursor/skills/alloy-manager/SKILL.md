@@ -63,7 +63,7 @@ A bead runs directly on the primary checkout and finishes `done` on its own once
 
 ## Manager memory
 
-- Run `alloy manager install-hooks` once per supervised repo. The hooks act only in a session started as `ALLOY_AGENT=manager claude`; in any other session, Alloy's own agents included, they do nothing. A `claude` you start yourself from Bash (`claude -p`, `claude --resume <id>`) inherits that marker, so start it as `ALLOY_AGENT=worker claude …`. At session start, read the brief from the hook or run `alloy manager brief`.
+- Run `alloy manager install-hooks` once per supervised repo. The hooks act only in a session started as `ALLOY_AGENT=manager claude`; in any other session, Alloy's own agents included, they do nothing. A `claude` you start yourself from Bash (`claude -p`, `claude --resume <id>`) inherits that marker, so start it as `ALLOY_AGENT=worker claude …`. An `Agent` subagent shares your environment, and a subagent that compacts may get your brief: keep `Agent` subagents to short decisions and run long delegated work as a separate `ALLOY_AGENT=worker claude -p …` process. At session start, read the brief from the hook or run `alloy manager brief`.
 - Watch with `alloy events --follow --attention --recall` to see prior decisions on matching events.
 - Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
 - Record promises with `alloy manager promise "<text>"` and owner questions with `alloy manager ask-owner <bead> "<question>"`. Close promises and owner questions with `alloy manager done <id>` when fulfilled or resolved.
