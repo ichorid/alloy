@@ -37,6 +37,7 @@ from alloy.models import (
 )
 from alloy.paths import project_brief
 from alloy.runners import RunnerRegistry
+from alloy.runners.base import AGENT_ENV
 from alloy.store import CHAIN_FREE_KEY, CHEAP_KEY, Store
 from alloy.verify import noop_reason, run_check, spent_check_count
 from alloy.worktree import Worktree, WorktreeManager, tree_fingerprint
@@ -516,7 +517,7 @@ class RunContext:
             try:
                 runner = self.registry.get(spec.runner)
                 jobs_dir = self.log_dir / "jobs" / call_id
-                extra = self._run_kwargs(runner, spec, call_id, resume_session, fork_session, jobs_dir)
+                extra = self._run_kwargs(runner, spec, call_id, resume_session, fork_session, jobs_dir, role)
                 try:
                     result = await runner.run(
                         prompt,
@@ -586,6 +587,7 @@ class RunContext:
         resume_session: str | None,
         fork_session: str | None,
         jobs_dir: Path,
+        role: str,
     ) -> dict[str, Any]:
         """The optional `run` keywords this runner declares."""
         extra: dict[str, Any] = {}
@@ -600,7 +602,7 @@ class RunContext:
         if fork_session is not None and _accepts_kwarg(runner, "fork_session"):
             extra["fork_session"] = fork_session
         if _accepts_kwarg(runner, "env"):
-            extra["env"] = self._jobs_env(runner, jobs_dir)
+            extra["env"] = {**self._jobs_env(runner, jobs_dir), AGENT_ENV: role}
         return extra
 
     def _jobs_env(self, runner: Any, jobs_dir: Path) -> dict[str, str]:

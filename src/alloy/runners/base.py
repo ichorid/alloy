@@ -24,6 +24,13 @@ from alloy.sandbox import wrap_command
 
 DEFAULT_TIMEOUT = timedelta(minutes=20)
 
+AGENT_ENV = "ALLOY_AGENT"
+"""Set on every harness Alloy starts: the role, or `worker` when the caller
+names none. It replaces any inherited value (the manager's session starts the
+scheduler with `ALLOY_AGENT=manager`), so the manager hooks stay off for
+Alloy's own agents."""
+DEFAULT_AGENT = "worker"
+
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
@@ -331,7 +338,7 @@ class CLIRunner:
         started = utcnow()
         clock = time.monotonic()
 
-        env = {**os.environ, **self.env_overrides, **(env or {})}
+        env = {**os.environ, **self.env_overrides, AGENT_ENV: DEFAULT_AGENT, **(env or {})}
         limit_s = (timeout or DEFAULT_TIMEOUT).total_seconds()
 
         timed_out = False

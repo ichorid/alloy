@@ -60,6 +60,10 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Manager memory
 
+Start the manager session as `ALLOY_AGENT=manager claude`. The hooks run in
+every Claude Code session in the repo and do nothing without that marker;
+Alloy sets `ALLOY_AGENT=<role>` on each agent it starts.
+
 ```bash
 alloy manager install-hooks                       # install Claude Code hooks once per repo
 alloy manager brief                               # read commitments and recent attention events

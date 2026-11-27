@@ -139,7 +139,7 @@ Observed over a ~10 h unattended session (13+ beads landed, ~half of all `needs-
 
 ## Manager memory
 
-- Run `alloy manager install-hooks` once per supervised repo. At session start, read the brief from the hook or run `alloy manager brief`.
+- Run `alloy manager install-hooks` once per supervised repo. The hooks act only in a session started as `ALLOY_AGENT=manager claude`; in any other session, Alloy's own agents included, they do nothing. At session start, read the brief from the hook or run `alloy manager brief`.
 - Watch with `alloy events --follow --attention --recall` to see prior decisions on matching events.
 - Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
 - Record promises with `alloy manager promise "<text>"` and owner questions with `alloy manager ask-owner <bead> "<question>"`. Close promises and owner questions with `alloy manager done <id>` when fulfilled or resolved.

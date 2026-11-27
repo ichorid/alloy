@@ -242,3 +242,27 @@ def test_brief_reads_from_the_same_root_as_snapshot(cli, tmp_path, monkeypatch, 
     stdout = cli("manager", "brief", *args)
 
     assert {name for name, item in focus.items() if item in stdout} == {expected}
+
+
+@pytest.mark.parametrize("agent", [None, "worker", "judge"], ids=["no-marker", "worker", "alloy-role"])
+def test_hook_mode_prints_nothing_outside_the_manager_session(cli, tmp_path, monkeypatch, agent):
+    options = ("--root", str(tmp_path))
+    cli("manager", "promise", "Send the release summary", *options)
+    if agent is None:
+        monkeypatch.delenv("ALLOY_AGENT", raising=False)
+    else:
+        monkeypatch.setenv("ALLOY_AGENT", agent)
+
+    assert cli("manager", "brief", "--hook", *options) == ""
+    assert "Send the release summary" in cli("manager", "brief", *options)
+
+
+def test_hook_mode_prints_the_brief_in_the_manager_session(cli, tmp_path, monkeypatch):
+    options = ("--root", str(tmp_path))
+    cli("manager", "promise", "Send the release summary", *options)
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+
+    stdout = cli("manager", "brief", "--hook", *options)
+
+    assert "Send the release summary" in stdout
+    assert stdout.strip().splitlines()[-1] == FOOTER

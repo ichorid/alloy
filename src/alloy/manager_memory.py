@@ -33,6 +33,8 @@ from alloy.models import utcnow
 
 MANAGER_STATE_FILE = "manager-state.json"
 MANAGER_SNAPSHOT_FILE = "manager-precompact.json"
+MANAGER_AGENT = "manager"
+"""`ALLOY_AGENT` value of the manager's own Claude Code session."""
 
 _QUOTED = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`""")
 _PATH = re.compile(r"""(?<![\w/.-])/[^\s;,()'`"]+""")
@@ -58,7 +60,7 @@ def _replace_json(path: Path, document: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _is_manager_hook(hook: dict[str, Any], executable: Path, arguments: str) -> bool:
+def _is_manager_hook(hook: dict[str, Any], executable: Path, arguments: tuple[str, ...]) -> bool:
     command = hook.get("command")
     if hook.get("type") != "command" or not isinstance(command, str):
         return False
@@ -69,7 +71,7 @@ def _is_manager_hook(hook: dict[str, Any], executable: Path, arguments: str) -> 
     return (
         bool(args)
         and Path(args[0]).name in {"alloy", executable.name}
-        and command.strip() == f"{shlex.quote(args[0])} {arguments}"
+        and any(command.strip() == f"{shlex.quote(args[0])} {variant}" for variant in arguments)
     )
 
 
@@ -88,7 +90,9 @@ def _merged_manager_hooks(path: Path, executable: Path) -> str:
         ("SessionStart", "brief", "startup|resume|compact|clear"),
         ("PreCompact", "snapshot", None),
     ):
-        arguments = f'manager {subcommand} --repo "$CLAUDE_PROJECT_DIR"'
+        arguments = f'manager {subcommand} --hook --repo "$CLAUDE_PROJECT_DIR"'
+        # Commands from earlier installs (before --hook) are replaced too.
+        known = (arguments, f'manager {subcommand} --repo "$CLAUDE_PROJECT_DIR"')
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Claude settings hooks.{event} must be a list")
@@ -99,7 +103,7 @@ def _merged_manager_hooks(path: Path, executable: Path) -> str:
             commands = group["hooks"]
             if any(not isinstance(hook, dict) for hook in commands):
                 raise ValueError(f"Claude settings hooks.{event} commands must be JSON objects")
-            remaining = [hook for hook in commands if not _is_manager_hook(hook, executable, arguments)]
+            remaining = [hook for hook in commands if not _is_manager_hook(hook, executable, known)]
             if remaining or not commands or group.keys() - {"matcher", "hooks"}:
                 merged.append({**group, "hooks": remaining})
 

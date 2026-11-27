@@ -8,6 +8,7 @@ import os
 import subprocess
 import time
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -250,6 +251,26 @@ async def test_each_call_gets_its_own_jobs_dir_alloy_on_path_and_the_job_limits(
 
     await ctx.call("implement", spec, "fast")
     assert Path(_env_of(tmp_path, "fast")[jobs.ENV_DIR]) != jobs_dir
+
+
+async def test_each_agent_call_is_marked_with_its_role_over_an_inherited_manager_marker(tmp_path, monkeypatch):
+    # The manager's session starts the scheduler with ALLOY_AGENT=manager;
+    # Alloy's own agents must not inherit it, or the manager hooks fire there.
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    ctx = _agent_context(tmp_path)
+
+    await ctx.call("judge", RoleSpec(runner="fakeagent", timeout_minutes=1), "fast")
+
+    assert _env_of(tmp_path, "fast")["ALLOY_AGENT"] == "judge"
+
+
+async def test_a_runner_called_without_a_role_marks_its_harness_as_a_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    ctx = _agent_context(tmp_path)
+
+    await ctx.registry.get("fakeagent").run("fast", tmp_path, timeout=timedelta(minutes=1))
+
+    assert _env_of(tmp_path, "fast")["ALLOY_AGENT"] == "worker"
 
 
 # -- configuration and prompts -------------------------------------------------

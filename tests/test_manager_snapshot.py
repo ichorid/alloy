@@ -187,3 +187,18 @@ def test_snapshot_uses_the_highest_priority_root(manager, tmp_path, monkeypatch,
     manager("snapshot", *args)
 
     assert {name for name, root in roots.items() if (root / SNAPSHOT).is_file()} == {expected}
+
+
+@pytest.mark.parametrize("agent", [None, "implement"], ids=["no-marker", "alloy-role"])
+def test_hook_mode_writes_no_snapshot_outside_the_manager_session(manager, tmp_path, monkeypatch, agent):
+    if agent is None:
+        monkeypatch.delenv("ALLOY_AGENT", raising=False)
+    else:
+        monkeypatch.setenv("ALLOY_AGENT", agent)
+
+    manager("snapshot", "--hook", "--root", str(tmp_path))
+
+    assert not (tmp_path / "manager-precompact.json").exists()
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    manager("snapshot", "--hook", "--root", str(tmp_path))
+    assert (tmp_path / "manager-precompact.json").exists()

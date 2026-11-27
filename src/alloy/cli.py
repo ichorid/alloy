@@ -39,6 +39,7 @@ from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_l
 from alloy.limits import probe_all
 from alloy.manager_brief import render_manager_brief
 from alloy.manager_memory import (
+    MANAGER_AGENT,
     MANAGER_SNAPSHOT_FILE,
     MANAGER_STATE_FILE,
     DecisionLog,
@@ -78,6 +79,7 @@ from alloy.paths import AlloyPaths
 from alloy.recipe_commands import _probe_tiers as _probe_tiers
 from alloy.recipe_commands import recipes_command_impl as recipes_command_impl
 from alloy.runners import BUILTIN, RunnerRegistry
+from alloy.runners.base import AGENT_ENV
 from alloy.scheduler import (
     DEFAULT_STALL_MINUTES,
     Scheduler,
@@ -922,9 +924,26 @@ def _manager_state_root(repo: Path | None, root: Path | None) -> Path:
     return AlloyPaths.resolve(root).root
 
 
+HookOption = typer.Option(
+    False,
+    "--hook",
+    help=f"Run only in the manager's session ({AGENT_ENV}={MANAGER_AGENT}); otherwise do nothing",
+)
+
+
+def _is_manager_session() -> bool:
+    """Claude Code runs project hooks in every session in the repo, Alloy's
+    own agents included; only the manager's session gets the brief."""
+    return os.environ.get(AGENT_ENV) == MANAGER_AGENT
+
+
 @manager_app.command(name="snapshot")
-def manager_snapshot(repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+def manager_snapshot(
+    repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption, hook: bool = HookOption
+) -> None:
     """Save open manager commitments and unexplained decisions for PreCompact."""
+    if hook and not _is_manager_session():
+        return
     try:
         state_root = _manager_state_root(repo, root)
         summary = write_manager_snapshot(
@@ -939,8 +958,12 @@ def manager_snapshot(repo: Optional[Path] = RepoOption, root: Optional[Path] = R
 
 
 @manager_app.command(name="brief")
-def manager_brief(repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption) -> None:
+def manager_brief(
+    repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption, hook: bool = HookOption
+) -> None:
     """Read manager commitments and recent attention events for SessionStart."""
+    if hook and not _is_manager_session():
+        return
     try:
         state_root = _manager_state_root(repo, root)
         present = state_root.is_dir()

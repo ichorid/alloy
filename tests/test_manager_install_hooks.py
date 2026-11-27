@@ -82,7 +82,7 @@ def _assert_manager_hooks(settings, executable):
         program, *args = shlex.split(command)
         assert Path(program).is_absolute()
         assert Path(program).resolve() == executable.resolve()
-        assert args == ["manager", subcommand, "--repo", "$CLAUDE_PROJECT_DIR"]
+        assert args == ["manager", subcommand, "--hook", "--repo", "$CLAUDE_PROJECT_DIR"]
         assert command.endswith(' --repo "$CLAUDE_PROJECT_DIR"')
 
 
@@ -193,3 +193,19 @@ def test_install_rejects_invalid_settings_and_leaves_the_file_untouched(install_
     assert settings_file.read_bytes() == invalid_settings
     settings_file.write_text("{}", encoding="utf-8")
     install_hooks()
+
+
+def test_install_replaces_commands_from_an_install_before_the_hook_flag(install_hooks, alloy_executable, settings_file):
+    legacy = f'{shlex.quote(str(alloy_executable))} manager brief --repo "$CLAUDE_PROJECT_DIR"'
+    settings_file.write_text(
+        json.dumps(
+            {"hooks": {"SessionStart": [{"matcher": BRIEF_MATCHER, "hooks": [{"type": "command", "command": legacy}]}]}}
+        ),
+        encoding="utf-8",
+    )
+
+    install_hooks()
+
+    installed = json.loads(settings_file.read_text(encoding="utf-8"))
+    _assert_manager_hooks(installed, alloy_executable)
+    assert legacy not in [command for _, command in _command_hooks(installed, "SessionStart")]
