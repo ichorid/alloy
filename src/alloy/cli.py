@@ -39,7 +39,6 @@ from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_l
 from alloy.limits import probe_all
 from alloy.manager_brief import render_manager_brief
 from alloy.manager_memory import (
-    MANAGER_AGENT,
     MANAGER_SNAPSHOT_FILE,
     MANAGER_STATE_FILE,
     DecisionLog,
@@ -79,7 +78,7 @@ from alloy.paths import AlloyPaths
 from alloy.recipe_commands import _probe_tiers as _probe_tiers
 from alloy.recipe_commands import recipes_command_impl as recipes_command_impl
 from alloy.runners import BUILTIN, RunnerRegistry
-from alloy.runners.base import AGENT_ENV
+from alloy.runners.base import AGENT_ENV, MANAGER_AGENT
 from alloy.scheduler import (
     DEFAULT_STALL_MINUTES,
     Scheduler,
@@ -933,8 +932,24 @@ HookOption = typer.Option(
 
 def _is_manager_session() -> bool:
     """Claude Code runs project hooks in every session in the repo, Alloy's
-    own agents included; only the manager's session gets the brief."""
-    return os.environ.get(AGENT_ENV) == MANAGER_AGENT
+    own agents included; only the manager's session gets the brief. A
+    subagent of the manager shares its environment, so the hook input
+    (`agent_id`, set only inside a subagent) rules it out too."""
+    if os.environ.get(AGENT_ENV) != MANAGER_AGENT:
+        return False
+    return not _hook_input().get("agent_id")
+
+
+def _hook_input() -> dict[str, Any]:
+    """The JSON object Claude Code writes to a hook's stdin; empty when run by
+    hand from a terminal or when the input is not a JSON object."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        payload = jsonlib.loads(sys.stdin.read() or "{}")
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 @manager_app.command(name="snapshot")

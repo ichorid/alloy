@@ -16,7 +16,7 @@ import shutil
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from alloy.models import TIMED_OUT_KEY, AgentResult, RunnerUnavailable, clip, prompt_hash, utcnow
 from alloy.procs import terminate_process_tree
@@ -30,6 +30,17 @@ names none. It replaces any inherited value (the manager's session starts the
 scheduler with `ALLOY_AGENT=manager`), so the manager hooks stay off for
 Alloy's own agents."""
 DEFAULT_AGENT = "worker"
+MANAGER_AGENT = "manager"
+"""`ALLOY_AGENT` of the manager's own Claude Code session; never valid for a
+harness Alloy starts."""
+
+
+def agent_marker(env: Mapping[str, str], default: str = DEFAULT_AGENT) -> str:
+    """The `ALLOY_AGENT` value for a process Alloy starts: the given one, or
+    `default` when it is missing, empty or the manager's."""
+    value = env.get(AGENT_ENV) or ""
+    return default if value in ("", MANAGER_AGENT) else value
+
 
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -339,6 +350,7 @@ class CLIRunner:
         clock = time.monotonic()
 
         env = {**os.environ, **self.env_overrides, AGENT_ENV: DEFAULT_AGENT, **(env or {})}
+        env[AGENT_ENV] = agent_marker(env)
         limit_s = (timeout or DEFAULT_TIMEOUT).total_seconds()
 
         timed_out = False

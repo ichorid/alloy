@@ -25,8 +25,8 @@ def manager(monkeypatch):
     monkeypatch.setattr(Engine, "__init__", unexpected_engine)
     runner = CliRunner()
 
-    def invoke(*args):
-        result = runner.invoke(app, ["manager", *args], catch_exceptions=False)
+    def invoke(*args, stdin=None):
+        result = runner.invoke(app, ["manager", *args], input=stdin, catch_exceptions=False)
         assert result.exit_code == 0, result.output
         return result.stdout
 
@@ -202,3 +202,11 @@ def test_hook_mode_writes_no_snapshot_outside_the_manager_session(manager, tmp_p
     monkeypatch.setenv("ALLOY_AGENT", "manager")
     manager("snapshot", "--hook", "--root", str(tmp_path))
     assert (tmp_path / "manager-precompact.json").exists()
+
+
+def test_hook_mode_writes_no_snapshot_when_a_subagent_of_the_manager_compacts(manager, tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+
+    manager("snapshot", "--hook", "--root", str(tmp_path), stdin=json.dumps({"agent_id": "a1b2"}))
+
+    assert not (tmp_path / "manager-precompact.json").exists()

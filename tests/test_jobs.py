@@ -273,6 +273,18 @@ async def test_a_runner_called_without_a_role_marks_its_harness_as_a_worker(tmp_
     assert _env_of(tmp_path, "fast")["ALLOY_AGENT"] == "worker"
 
 
+@pytest.mark.parametrize("passed", ["manager", ""], ids=["manager", "empty"])
+async def test_a_per_call_env_cannot_hand_a_harness_the_manager_marker(tmp_path, monkeypatch, passed):
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    ctx = _agent_context(tmp_path)
+
+    await ctx.registry.get("fakeagent").run(
+        "fast", tmp_path, timeout=timedelta(minutes=1), env={**os.environ, "ALLOY_AGENT": passed}
+    )
+
+    assert _env_of(tmp_path, "fast")["ALLOY_AGENT"] == "worker"
+
+
 # -- configuration and prompts -------------------------------------------------
 
 

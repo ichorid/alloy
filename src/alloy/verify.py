@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from alloy.models import CheckRequest, CheckResult, VerifierAction, clip
 from alloy.procs import terminate_process_tree
+from alloy.runners.base import AGENT_ENV, agent_marker
 from alloy.sandbox import current as current_sandbox
 
 DEFAULT_TIMEOUT_S = 900.0
@@ -225,7 +226,7 @@ def unwrap_job(command: str) -> tuple[str, str]:
     if not match:
         return command, ""
     if match.group(1) == "start":
-        return command[match.end():], ""
+        return command[match.end() :], ""
     return command, "Alloy runs each check to the end itself; give the command, not `alloy job`"
 
 
@@ -401,6 +402,10 @@ def check_logs(log_dir: Path | str | None) -> list[dict[str, Any]]:
     return [entry for _, _, entry in sorted(entries, key=lambda item: item[:2])]
 
 
+CHECK_AGENT = "check"
+"""`ALLOY_AGENT` of a check command."""
+
+
 def command_env(worktree: Path) -> dict[str, str]:
     """Environment for a check command.
 
@@ -421,6 +426,9 @@ def command_env(worktree: Path) -> dict[str, str]:
         "CI": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": os.pathsep.join(entries),
+        # Never the manager's marker inherited from the scheduler: a check
+        # that starts `claude` must not fire the manager hooks.
+        AGENT_ENV: agent_marker(os.environ, CHECK_AGENT),
     }
 
 

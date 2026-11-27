@@ -26,8 +26,8 @@ def cli(monkeypatch):
     monkeypatch.setattr(Engine, "__init__", unexpected_engine)
     runner = CliRunner()
 
-    def invoke(*args):
-        result = runner.invoke(app, list(args), catch_exceptions=False)
+    def invoke(*args, stdin=None):
+        result = runner.invoke(app, list(args), input=stdin, catch_exceptions=False)
         assert result.exit_code == 0, result.output
         return result.stdout
 
@@ -266,3 +266,17 @@ def test_hook_mode_prints_the_brief_in_the_manager_session(cli, tmp_path, monkey
 
     assert "Send the release summary" in stdout
     assert stdout.strip().splitlines()[-1] == FOOTER
+
+
+def test_hook_mode_stays_silent_in_a_subagent_of_the_manager(cli, tmp_path, monkeypatch):
+    # Subagents share the manager's environment; Claude Code tells them apart
+    # by `agent_id` in the hook input.
+    options = ("--root", str(tmp_path))
+    cli("manager", "promise", "Send the release summary", *options)
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    subagent = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "agent_id": "a1b2"})
+    main_session = json.dumps({"hook_event_name": "SessionStart", "source": "compact"})
+
+    assert cli("manager", "brief", "--hook", *options, stdin=subagent) == ""
+    assert "Send the release summary" in cli("manager", "brief", "--hook", *options, stdin=main_session)
+    assert "Send the release summary" in cli("manager", "brief", "--hook", *options, stdin="not json")

@@ -82,6 +82,23 @@ async def test_a_check_sees_the_worktree_pythonpath(tmp_path: Path):
     assert report.output_tail.startswith(str(tmp_path / "src"))
 
 
+@pytest.mark.parametrize("inherited", ["manager", None], ids=["from-manager", "unset"])
+def test_check_env_never_carries_the_manager_marker(tmp_path: Path, monkeypatch, inherited):
+    if inherited is None:
+        monkeypatch.delenv("ALLOY_AGENT", raising=False)
+    else:
+        monkeypatch.setenv("ALLOY_AGENT", inherited)
+
+    assert command_env(tmp_path)["ALLOY_AGENT"] == "check"
+
+
+async def test_a_check_started_from_the_manager_session_sees_the_check_marker(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    report = await run_check(CheckRequest(command="echo marker=$ALLOY_AGENT"), tmp_path, timeout_s=10)
+    assert report.ok
+    assert "marker=check" in report.output_tail
+
+
 # -- journal 8: harness process trees die with the caller ---------------------
 
 

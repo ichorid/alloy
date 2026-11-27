@@ -33,8 +33,6 @@ from alloy.models import utcnow
 
 MANAGER_STATE_FILE = "manager-state.json"
 MANAGER_SNAPSHOT_FILE = "manager-precompact.json"
-MANAGER_AGENT = "manager"
-"""`ALLOY_AGENT` value of the manager's own Claude Code session."""
 
 _QUOTED = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`""")
 _PATH = re.compile(r"""(?<![\w/.-])/[^\s;,()'`"]+""")
