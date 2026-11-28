@@ -44,6 +44,7 @@ from alloy.manager_memory import (
     DecisionLog,
     ManagerLedger,
     Pending,
+    attention_candidates,
     candidates,
     format_manager_entry,
     install_manager_hooks,
@@ -1009,12 +1010,15 @@ def manager_install_hooks(
 
 @manager_app.command(name="candidates")
 def manager_candidates(
-    min_count: int = typer.Option(3, "--min", help="Minimum decisions per signature"),
+    min_count: int = typer.Option(3, "--min", help="Minimum decisions (or attention events) per signature"),
+    attention: bool = typer.Option(
+        False, "--attention", help="Only the attention-event signatures table (with --json: its rows)"
+    ),
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
-    """List recurring decision signatures and their landing rates."""
+    """List recurring decision signatures and their landing rates, then recurring attention signatures."""
     try:
         paths = AlloyPaths.resolve(root, project=repo)
         decisions = DecisionLog(paths.root / "manager-decisions.jsonl").read()
@@ -1022,10 +1026,19 @@ def manager_candidates(
     except OSError as exc:
         _fail(str(exc))
         return
-    rows = candidates(decisions, history, min_count)
+    signals = attention_candidates(history, min_count)
     if json:
-        _emit(rows, True)
+        _emit(signals if attention else candidates(decisions, history, min_count), True)
         return
+    if not attention:
+        _echo_decision_candidates(candidates(decisions, history, min_count))
+    if signals:
+        if not attention:
+            typer.echo("")
+        _echo_attention_candidates(signals)
+
+
+def _echo_decision_candidates(rows: list[dict]) -> None:
     for row in rows:
         ratio = row["landed_ratio"]
         rate = f"{ratio:.1%}" if ratio is not None else "n/a"
@@ -1034,6 +1047,14 @@ def manager_candidates(
             typer.echo(f"  Why: {row['latest_why']}")
         if row["latest_guidance"]:
             typer.echo(f"  Guidance: {row['latest_guidance']}")
+
+
+def _echo_attention_candidates(rows: list[dict]) -> None:
+    typer.echo("Attention signatures")
+    for row in rows:
+        typer.echo(f"{row['signature']}  {row['count']} events  {row['beads']} beads")
+        if row["latest_reason"]:
+            typer.echo(f"  Latest reason: {row['latest_reason']}")
 
 
 @app.command(name="recipes")

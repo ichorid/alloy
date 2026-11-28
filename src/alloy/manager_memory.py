@@ -471,6 +471,39 @@ def candidates(decisions: list[dict[str, Any]], events: list[dict[str, Any]], mi
     )
 
 
+def attention_candidates(events: Iterable[Mapping[str, Any]], min_count: int) -> list[dict[str, Any]]:
+    """Summarize recurring attention-event signatures, apart from decision outcomes."""
+    groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for event in events:
+        if event.get("event") in ATTENTION_EVENTS:
+            groups[signature(dict(event))].append(event)
+
+    rows: list[dict[str, Any]] = []
+    for sig, group in groups.items():
+        if len(group) < min_count:
+            continue
+        # Later lines win ties; events without a timestamp never count as latest.
+        _, latest = max(
+            (
+                (stamp, event)
+                for event in reversed(group)
+                if (stamp := parse_timestamp(event.get("ts"))) is not None
+            ),
+            key=lambda entry: entry[0],
+            default=(None, {}),
+        )
+        rows.append(
+            {
+                "signature": sig,
+                "count": len(group),
+                "beads": len({bead for event in group if isinstance(bead := event.get("bead"), str)}),
+                "latest_reason": latest.get("reason"),
+            }
+        )
+
+    return sorted(rows, key=lambda row: (-row["count"], -row["beads"], row["signature"]))
+
+
 def recall_for_event(event: dict[str, Any], journal: DecisionLog, events: EventLog) -> dict[str, Any] | None:
     """Find earlier decisions for the same signature from other beads and runs."""
     return recall_from_records(event, journal.read, events.read)

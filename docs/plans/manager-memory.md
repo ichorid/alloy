@@ -67,4 +67,9 @@ path. The bead texts are authoritative where they are more precise.
 10. **Candidates** `alloy manager candidates [--min 3]`: signatures with at
     least `--min` decisions, their landed ratio, and the latest `why` and
     `guidance`, for promotion into `bd remember` or the skill's Lessons.
+    A second table, "Attention signatures", groups `needs-human`, `failed`
+    and `stalled` events by signature (e.g. `needs-human:max_wall_time`)
+    with event count, distinct beads and latest reason, under the same
+    `--min`; it never changes the decision rows or landing rates.
+    `--attention` prints only that table (`--json` then emits its rows).
 11. **Docs**: `alloy-manager` SKILL.md, AGENTS.md, CLAUDE.md.
