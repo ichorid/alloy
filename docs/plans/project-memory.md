@@ -145,10 +145,21 @@ memory:
   review_every_days: 7
   review_every_runs: 20
   instruction_files: [AGENTS.md, CLAUDE.md]
+  # memory-lifecycle switches (docs/plans/memory-lifecycle.md); all off by default
+  retrieval: {enabled: false, k: 3, max_chars: 2400, min_score: 0.2}
+  holdout_percent: 0          # 0..100
+  harvest_write_guard: false
+  review_batching: false
+  quarantine: false
 roles:
   harvest:         {runner: claude, model: sonnet}
   memory_reviewer: {runner: claude, model: sonnet}
 ```
+
+The lifecycle knobs are validated strictly: booleans must be YAML booleans,
+`retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
+`retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
+0..100. Parsing them does not yet change any behaviour.
 
 ## Non-goals
 

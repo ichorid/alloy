@@ -298,6 +298,57 @@ def _rerun_template(raw: dict[str, Any]) -> str | None:
     return str(template)
 
 
+def _strict_bool(raw: Any, where: str) -> bool:
+    if not isinstance(raw, bool):
+        raise ConfigError(f"invalid {where}: {raw!r}; expected true or false")
+    return raw
+
+
+def _bounded_int(raw: Any, where: str, low: int, high: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not low <= raw <= high:
+        raise ConfigError(f"invalid {where}: {raw!r}; expected an integer {low}..{high}")
+    return raw
+
+
+def _bounded_score(raw: Any, where: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0 <= raw <= 1:
+        raise ConfigError(f"invalid {where}: {raw!r}; expected a finite number 0..1")
+    return float(raw)
+
+
+@dataclass(frozen=True)
+class RetrievalSpec:
+    """`memory.retrieval`: per-run selection of relevant lessons (off by default;
+    off keeps the legacy memory block byte-identical)."""
+
+    enabled: bool = False
+    k: int = 3
+    max_chars: int = 2400
+    min_score: float = 0.2
+
+    @classmethod
+    def parse(cls, raw: Any) -> "RetrievalSpec":
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ConfigError(f"memory.retrieval must be a mapping: {raw!r}")
+        defaults = cls()
+        unknown = raw.keys() - defaults.__dict__.keys()
+        if unknown:
+            raise ConfigError(f"unknown memory.retrieval keys: {', '.join(sorted(map(repr, unknown)))}")
+        values = defaults.__dict__ | raw
+        return cls(
+            enabled=_strict_bool(values["enabled"], "memory.retrieval.enabled"),
+            k=_bounded_int(values["k"], "memory.retrieval.k", 1, 10),
+            max_chars=_bounded_int(values["max_chars"], "memory.retrieval.max_chars", 200, 8000),
+            min_score=_bounded_score(values["min_score"], "memory.retrieval.min_score"),
+        )
+
+
+_MEMORY_SWITCHES = ("harvest_write_guard", "review_batching", "quarantine")
+"""Memory-lifecycle switches under `memory:`; each defaults to false (legacy)."""
+
+
 @dataclass(frozen=True)
 class MemorySpec:
     enabled: bool = True
@@ -308,6 +359,12 @@ class MemorySpec:
     review_every_days: int = 7
     review_every_runs: int = 20
     instruction_files: list[str] = field(default_factory=lambda: ["AGENTS.md", "CLAUDE.md"])
+    retrieval: RetrievalSpec = field(default_factory=RetrievalSpec)
+    holdout_percent: int = 0
+    """Share of beads (0..100) held out of retrieval as the control arm."""
+    harvest_write_guard: bool = False
+    review_batching: bool = False
+    quarantine: bool = False
 
     @classmethod
     def parse(cls, raw: dict[str, Any] | None) -> "MemorySpec":
@@ -319,6 +376,10 @@ class MemorySpec:
         if unknown:
             raise ConfigError(f"unknown memory keys: {', '.join(sorted(map(repr, unknown)))}")
         values = defaults.__dict__ | raw
+        values["retrieval"] = RetrievalSpec.parse(raw.get("retrieval"))
+        values["holdout_percent"] = _bounded_int(values["holdout_percent"], "memory.holdout_percent", 0, 100)
+        for name in _MEMORY_SWITCHES:
+            values[name] = _strict_bool(values[name], f"memory.{name}")
         for name, default in defaults.__dict__.items():
             if type(default) in (int, float):
                 try:

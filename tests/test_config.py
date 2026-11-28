@@ -439,6 +439,114 @@ def test_builtin_recipe_memory_defaults(recipe_name):
     assert config.memory == MemorySpec()
 
 
+# ---------------------------------------------------------------------------
+# memory lifecycle knobs (alloy-cgf.1): retrieval / holdout / guards
+# ---------------------------------------------------------------------------
+
+
+def test_memory_lifecycle_knobs_default_off():
+    from alloy.config import MemorySpec, RetrievalSpec
+
+    spec = MemorySpec.parse(None)
+    assert spec.retrieval == RetrievalSpec(enabled=False, k=3, max_chars=2400, min_score=0.2)
+    assert spec.holdout_percent == 0
+    assert spec.harvest_write_guard is False
+    assert spec.review_batching is False
+    assert spec.quarantine is False
+    assert MemorySpec.parse({}) == MemorySpec()
+
+
+def test_memory_lifecycle_knobs_parse_valid_values():
+    from alloy.config import MemorySpec, RetrievalSpec
+
+    spec = MemorySpec.parse(
+        {
+            "retrieval": {"enabled": True, "k": 10, "max_chars": 200, "min_score": 1},
+            "holdout_percent": 100,
+            "harvest_write_guard": True,
+            "review_batching": True,
+            "quarantine": True,
+        }
+    )
+    assert spec.retrieval == RetrievalSpec(enabled=True, k=10, max_chars=200, min_score=1.0)
+    assert isinstance(spec.retrieval.min_score, float)
+    assert spec.holdout_percent == 100
+    assert (spec.harvest_write_guard, spec.review_batching, spec.quarantine) == (True, True, True)
+
+
+def test_memory_retrieval_partial_block_keeps_other_defaults():
+    from alloy.config import MemorySpec, RetrievalSpec
+
+    spec = MemorySpec.parse({"retrieval": {"enabled": True}, "holdout_percent": 20})
+    assert spec.retrieval == RetrievalSpec(enabled=True)
+    assert spec.holdout_percent == 20
+    assert MemorySpec.parse({"retrieval": None}).retrieval == RetrievalSpec()
+
+
+@pytest.mark.parametrize(
+    "memory",
+    [
+        {"retrieval": "on"},
+        {"retrieval": ["enabled"]},
+        {"retrieval": {"enabled": "true"}},
+        {"retrieval": {"enabled": 1}},
+        {"retrieval": {"bogus": 1}},
+        {"retrieval": {"k": 0}},
+        {"retrieval": {"k": 11}},
+        {"retrieval": {"k": -1}},
+        {"retrieval": {"k": 2.5}},
+        {"retrieval": {"k": "3"}},
+        {"retrieval": {"k": True}},
+        {"retrieval": {"max_chars": 0}},
+        {"retrieval": {"max_chars": 199}},
+        {"retrieval": {"max_chars": 8001}},
+        {"retrieval": {"max_chars": "2400"}},
+        {"retrieval": {"min_score": float("nan")}},
+        {"retrieval": {"min_score": float("inf")}},
+        {"retrieval": {"min_score": -0.1}},
+        {"retrieval": {"min_score": 1.5}},
+        {"retrieval": {"min_score": "0.2"}},
+        {"retrieval": {"min_score": True}},
+        {"retrieval": {"min_score": None}},
+        {"holdout_percent": -1},
+        {"holdout_percent": 101},
+        {"holdout_percent": 12.5},
+        {"holdout_percent": "20"},
+        {"holdout_percent": True},
+        {"holdout_percent": None},
+        {"harvest_write_guard": "yes"},
+        {"harvest_write_guard": 1},
+        {"review_batching": "false"},
+        {"review_batching": None},
+        {"quarantine": 0},
+        {"memory_retrieval": {"enabled": True}},
+    ],
+)
+def test_memory_lifecycle_knobs_reject_malformed(memory):
+    with pytest.raises(ConfigError):
+        RecipeConfig.parse(_base_raw_recipe(memory=memory))
+
+
+def test_memory_lifecycle_knob_error_names_the_key():
+    with pytest.raises(ConfigError, match=r"memory\.retrieval\.min_score"):
+        RecipeConfig.parse(_base_raw_recipe(memory={"retrieval": {"min_score": float("nan")}}))
+    with pytest.raises(ConfigError, match=r"memory\.holdout_percent"):
+        RecipeConfig.parse(_base_raw_recipe(memory={"holdout_percent": 101}))
+
+
+def _builtin_recipe_names():
+    from alloy.config import BUILTIN_RECIPE_DIR
+
+    return sorted(path.stem for path in BUILTIN_RECIPE_DIR.glob("*.yaml"))
+
+
+@pytest.mark.parametrize("recipe_name", _builtin_recipe_names())
+def test_every_builtin_recipe_parses_with_memory_lifecycle_defaults(recipe_name):
+    from alloy.config import MemorySpec
+
+    assert load_recipe(recipe_name).memory == MemorySpec()
+
+
 @pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
 def test_builtin_recipe_harvest_role(recipe_name):
     config = load_recipe(recipe_name)
