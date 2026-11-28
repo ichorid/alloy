@@ -256,6 +256,21 @@ retrieval selection stays `treated`. The holdout arm gets exactly the legacy
 memory block and no `## Retrieved lessons` block. With N 0, or retrieval off,
 no arm is assigned (`unknown`).
 
+`alloy memory stats [--since T] [--json]` (memory-lifecycle P2.3) reads the
+call ledger: per lesson key, `calls` (logical calls whose prompt carried it;
+fallbacks and resume replays of one call count once) and `beads` (distinct
+beads); lessons still in the store with no exposure show 0, keys gone from
+the store are marked `(gone)`. Per arm (`treated`, `holdout`, `unknown`) it
+counts finished (`done`/`failed`) top-level runs: `first_pass` (done in at
+most one iteration) and its rate, mean iterations, and mean check minutes
+(checks that ran, from the run's last checkpoint; `check_minutes_runs` says
+how many runs had one). `alloy memory promote-candidates [--json]` (P2.5)
+lists lessons still in the store with `enforceable: true` shown in at least 3
+distinct beads, with paths and a mechanism suggested from the kind (`check`:
+a pinned check hint or landing-gate check; `convention`: a lint rule;
+`pitfall`: a regression test). Both are reports: they write nothing to bd or
+the store.
+
 `quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
 memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,
 regression areas; not `alloy:human:*`) whose text has a URL, a

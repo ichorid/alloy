@@ -60,6 +60,7 @@ from alloy.memory_commands import memory_review_impl as memory_review_impl
 from alloy.memory_schedule import (
     MEMORY_REVIEW_RECIPE,
 )
+from alloy.memory_stats import memory_promote_candidates_impl, memory_stats_impl
 from alloy.metrics_command import metrics_impl
 from alloy.models import (
     utcnow,
@@ -855,6 +856,29 @@ def memory_embed(
     recipe: str = typer.Option(MEMORY_REVIEW_RECIPE, "--recipe", help="Recipe whose memory settings to use"),
 ) -> None:
     return memory_embed_impl(repo, root, recipe)
+
+
+@memory_app.command(name="stats")
+def memory_stats(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    since: Optional[str] = typer.Option(None, "--since", help="Only runs started since (30m, 2d or an ISO time)"),
+) -> None:
+    """Per-lesson call and distinct-bead exposure, and first-pass rate,
+    iterations and check minutes of finished runs per holdout arm."""
+    return memory_stats_impl(repo, root, json, since)
+
+
+@memory_app.command(name="promote-candidates")
+def memory_promote_candidates(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Enforceable lessons shown in at least 3 distinct beads, with a
+    suggested mechanism. A report only: files nothing."""
+    return memory_promote_candidates_impl(repo, root, json)
 
 
 manager_app = typer.Typer(help="Track manager focus, promises and owner questions.", no_args_is_help=True)

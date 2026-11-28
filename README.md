@@ -614,6 +614,8 @@ alloy memory list [--recipe R]    # inventory: key, owner, provenance, age, flag
 alloy memory review               # read-only review plan (stale, contradicted, proposed)
 alloy memory review --apply       # execute the plan; only alloy-owned keys change
 alloy memory embed                # splice the embed set into AGENTS.md / CLAUDE.md
+alloy memory stats [--since 7d]   # lesson exposure; first-pass, iterations, check min per holdout arm
+alloy memory promote-candidates   # enforceable lessons shown in >=3 beads; files nothing
 alloy resume <bead-id> -m "..." --remember   # keep the guidance under alloy:human:<bead-id>
 ```
 

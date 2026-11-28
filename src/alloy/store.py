@@ -1235,9 +1235,10 @@ class Store:
             rows = conn.execute("SELECT * FROM agent_calls WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
         return [dict(row) for row in rows]
 
-    def memory_exposure(self, repo: Path | str | None = None) -> dict[str, dict[str, int]]:
+    def memory_exposure(self, repo: Path | str | None = None, *, since: str | None = None) -> dict[str, dict[str, int]]:
         """Per lesson key: `calls`, the logical calls whose prompt carried it,
-        and `beads`, the distinct beads it was shown in.
+        and `beads`, the distinct beads it was shown in. `repo` and `since`
+        (an ISO time, compared with the run's `started_at`) limit the runs.
 
         A call chain (primary plus fallbacks), its timeout resumes and a
         resume's replay of it share one `attempt_id` and count once; a row
@@ -1252,10 +1253,13 @@ class Store:
             " WHERE agent_calls.retrieved_keys IS NOT NULL"
             " AND COALESCE(json_extract(agent_calls.usage_json, '$.unavailable'), 0) = 0"
         )
-        params: tuple[Any, ...] = ()
+        params: list[Any] = []
         if repo is not None:
             query += " AND agent_calls.run_id IN (SELECT run_id FROM runs WHERE repo = ?)"
-            params = (str(repo),)
+            params.append(str(repo))
+        if since is not None:
+            query += " AND agent_calls.run_id IN (SELECT run_id FROM runs WHERE started_at >= ?)"
+            params.append(since)
         query += " GROUP BY key.value ORDER BY key.value"
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()

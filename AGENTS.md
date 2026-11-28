@@ -221,6 +221,8 @@ alloy memory list [--recipe R]             # inventory with owner, provenance, a
 alloy memory review                        # read-only plan; nothing changes
 alloy memory review --apply                # apply alloy-owned verdicts
 alloy memory embed                         # splice the embed set into AGENTS.md and CLAUDE.md
+alloy memory stats [--since 7d]            # lesson exposure; first-pass/iterations/check min per arm
+alloy memory promote-candidates            # enforceable lessons seen in >=3 beads (report only)
 alloy resume <bead-id> -m "<guidance>" --remember          # store under alloy:human:<bead-id>
 alloy resume <bead-id> -m "<guidance>" --remember=<key>    # or a custom key
 ```
@@ -265,6 +267,12 @@ finishes; off, prompts are byte-identical to before. `memory.holdout_percent:
 N` holds N% of beads out (a fixed hash of the bead id, kept on the run row
 across resumes, reroutes and remediation children): they get only the legacy
 memory block.
+`alloy memory stats` reports, per lesson, the logical calls and distinct
+beads that were shown it, and per arm (`treated`, `holdout`, `unknown`) the
+first-pass rate, mean iterations and check minutes of finished top-level
+runs. `alloy memory promote-candidates` lists enforceable lessons shown in at
+least 3 distinct beads with a suggested mechanism (test, lint rule, check);
+it files nothing.
 
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every
