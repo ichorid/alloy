@@ -259,6 +259,7 @@ alloy manager candidates                          # review recurring decisions a
 ```
 
 Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
+Record every "I will check later" with `alloy manager promise` and every owner-only question with `alloy manager ask-owner`, in the same turn; chat does not survive compaction, the ledger does. Hand landings go in `alloy manager focus`.
 Remembered decisions never authorize owner-only decisions.
 
 ## Running a decomposed feature
