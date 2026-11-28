@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from alloy.config import RoleSpec
+from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     AcceptanceVerdict,
     AgentResult,
@@ -513,7 +514,7 @@ def _make_verifier_nodes(ctx):
         diff = ctx.diff()
         changed_before = ctx.worktrees.changed_files(ctx.worktree)
         prompt_args = (
-            ctx.task_brief(),
+            with_retrieved(ctx.task_brief(), state, "verifier"),
             ctx.bead.acceptance_criteria,
             verifier_context(state, ctx),
             diff,
@@ -854,7 +855,7 @@ def _make_judge_node(ctx, _implementer):
         diff = ctx.diff()
         changed_tests = _implementer_changed_tests(ctx, state)
         prompt = judge_prompt(
-            ctx.task_brief(),
+            with_retrieved(ctx.task_brief(), state, "judge"),
             ctx.bead.acceptance_criteria,
             state.get("context", {}),
             diff,

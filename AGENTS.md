@@ -251,6 +251,14 @@ lesson only if the agent was shown its body, the body is unchanged at write
 time and the new text keeps it and adds to it. Any other change, or a lost
 race, is stored as `alloy:review:proposal:<key>` instead.
 
+With `memory.retrieval: {enabled: true, k, max_chars, min_score}` each run
+picks, once at start, the lessons most relevant to the bead's own text (and
+the paths it names) for each worker role, stores that selection before any
+agent runs, and shows it as a quoted `## Retrieved lessons` block in the task
+part of the prompt; acceptance never sees it. A run that started before the
+switch was turned on, or the holdout arm, keeps the legacy prompts until it
+finishes; off, prompts are byte-identical to before.
+
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every
 agent call. The `prefix` column of `alloy logs` shows the truncated hash: if

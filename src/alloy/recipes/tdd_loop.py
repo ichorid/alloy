@@ -44,6 +44,7 @@ from alloy.beads import META_RECIPE as META_RECIPE
 from alloy.config import RoleSpec as RoleSpec
 from alloy.memory_embed import is_block_stale as is_block_stale
 from alloy.memory_embed import last_review_date as last_review_date
+from alloy.memory_retrieval import run_retrieval as run_retrieval
 from alloy.models import CALIBRATION_KEY as CALIBRATION_KEY
 from alloy.models import CHECK_HINTS_KEY as CHECK_HINTS_KEY
 from alloy.models import CONTRADICTION_KEY_PREFIX as CONTRADICTION_KEY_PREFIX
@@ -484,6 +485,19 @@ def build_graph(ctx: RunContext, *, skip_context: bool = False):
 def initial_state(ctx: RunContext) -> TddState:
     memory = ctx.project_memory()
     flag_stale_embed_block(ctx, memory)
+    return with_retrieval(ctx, memory, _tdd_initial_state(ctx, memory))
+
+
+def with_retrieval(ctx: RunContext, memory: ProjectMemory | None, state: Any) -> Any:
+    """``state`` plus ``memory_retrieval`` when ``memory.retrieval`` selected
+    (and persisted) lessons for this run; unchanged otherwise (legacy)."""
+    retrieval = run_retrieval(ctx, memory)
+    if retrieval is not None:
+        state["memory_retrieval"] = retrieval
+    return state
+
+
+def _tdd_initial_state(ctx: RunContext, memory: ProjectMemory | None) -> TddState:
     return TddState(
         bead_id=ctx.bead.id,
         run_id=ctx.run_id,

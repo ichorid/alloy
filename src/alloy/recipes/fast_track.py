@@ -22,6 +22,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     CHECK_HINTS_KEY,
     CheckRequest,
@@ -45,7 +46,7 @@ from alloy.recipes.shared_verification import (
     resumable_session,
 )
 from alloy.recipes.state import FastTrackState
-from alloy.recipes.tdd_loop import existing_lessons, flag_stale_embed_block
+from alloy.recipes.tdd_loop import existing_lessons, flag_stale_embed_block, with_retrieval
 from alloy.recipes.workflow_nodes import (
     _make_node__capture_bugs,
     _make_node__dispatch_critics,
@@ -148,7 +149,11 @@ def _make_node_fast_implement(ctx: RunContext, _capture_bugs):
         spec = ctx.role_spec("implement", state)
         worker_session = state.get("worker_session")
         session_id = resumable_session(spec, worker_session)
-        prompt_args = (ctx.task_brief(), ctx.bead.acceptance_criteria, state.get("instructions", ""))
+        prompt_args = (
+            with_retrieved(ctx.task_brief(), state, "implement"),
+            ctx.bead.acceptance_criteria,
+            state.get("instructions", ""),
+        )
         prompt_kwargs = dict(
             history=state.get("attempts", []),
             last_checks=_checks_of(state, previous_iteration) if session_id else [],
@@ -372,6 +377,10 @@ def build_graph(ctx: RunContext):
 def initial_state(ctx: RunContext) -> FastTrackState:
     memory: ProjectMemory | None = ctx.project_memory()
     flag_stale_embed_block(ctx, memory)
+    return with_retrieval(ctx, memory, _fast_track_initial_state(ctx, memory))
+
+
+def _fast_track_initial_state(ctx: RunContext, memory: ProjectMemory | None) -> FastTrackState:
     return FastTrackState(
         bead_id=ctx.bead.id,
         run_id=ctx.run_id,

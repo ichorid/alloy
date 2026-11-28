@@ -19,6 +19,9 @@ class TddState(TypedDict, total=False):
     memory_keys: list[str]  # every stored memory key, fixed at run start
     memory_lessons: dict[str, str]  # stored alloy:lesson:* bodies, fixed at run start
     memory_regressions: dict[str, str]  # refreshed after an unmerged remediation
+    memory_retrieval: dict[str, Any] | None
+    """memory.retrieval (alloy.memory_retrieval): the run's lesson selection,
+    fixed at run start; absent (older checkpoints, retrieval off) = legacy."""
     complexity: str
     complexity_source: str
     retries_on_tier: int
@@ -120,6 +123,7 @@ class FastTrackState(TypedDict, total=False):
     memory_keys: list[str]
     memory_lessons: dict[str, str]
     memory_regressions: dict[str, str]
+    memory_retrieval: dict[str, Any] | None  # as TddState.memory_retrieval
 
     iteration: int
     consiliums: int

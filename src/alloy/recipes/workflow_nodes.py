@@ -10,6 +10,7 @@ from langgraph.types import Send, interrupt
 from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERED_IN_RUN, META_REFINED
 from alloy.config import RoleSpec
 from alloy.memory_meta import make_lesson_meta, update_lesson_meta
+from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     CALIBRATION_KEY,
     CHECK_HINTS_KEY,
@@ -222,7 +223,7 @@ def _make_node_gather_context(ctx, _capture_bugs, record_memory_contradictions):
             "context",
             spec,
             context_prompt(
-                ctx.bead.task_brief(),
+                with_retrieved(ctx.bead.task_brief(), state, "context"),
                 ctx.bead.acceptance_criteria,
                 memory=state.get("memory_block", ""),
             ),
@@ -398,7 +399,7 @@ def _make_node_estimate(ctx):
                 "estimate",
                 ctx.recipe.role("estimate"),
                 estimate_prompt(
-                    ctx.bead.task_brief(),
+                    with_retrieved(ctx.bead.task_brief(), state, "estimate"),
                     ctx.bead.acceptance_criteria,
                     state.get("context", {}),
                     memory=state.get("memory_block", ""),
@@ -427,7 +428,7 @@ def _make_node_write_tests(ctx, _capture_bugs):
         # that wrote the tests; the first pass has no session yet.
         session_id = resumable_session(spec, state.get("tests_session"))
         prompt_args = (
-            ctx.task_brief(),
+            with_retrieved(ctx.task_brief(), state, "tests"),
             ctx.bead.acceptance_criteria,
             state.get("context", {}),
             state.get("instructions", ""),
@@ -714,7 +715,7 @@ def _make_node_implement(ctx, _capture_bugs):
         last_check = state.get("last_check")
         repairing = bool(last_check) and _is_red(last_check)
         prompt_args = (
-            ctx.task_brief(),
+            with_retrieved(ctx.task_brief(), state, "implement"),
             ctx.bead.acceptance_criteria,
             state.get("context", {}),
             state.get("instructions", ""),

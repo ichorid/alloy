@@ -154,6 +154,14 @@ CREATE TABLE IF NOT EXISTS landing_operations (
     updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS landing_operations_bead_idx ON landing_operations(bead_id);
+
+-- memory.retrieval (alloy-cgf.11): the run's lesson selection, written once
+-- before any agent is dispatched; see alloy.memory_retrieval.
+CREATE TABLE IF NOT EXISTS memory_retrievals (
+    run_id        TEXT PRIMARY KEY,
+    snapshot_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
 ARM_HOLDOUT = "holdout"
@@ -924,6 +932,31 @@ class Store:
                 " VALUES (?,?,?,?,?)",
                 (run_id, command, fingerprint, json.dumps(result), utcnow().isoformat()),
             )
+
+    # -- memory retrieval (alloy-cgf.11) -------------------------------------
+
+    def get_retrieval(self, run_id: str) -> dict[str, Any] | None:
+        """The run's persisted lesson selection, or None (legacy: none)."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT snapshot_json FROM memory_retrievals WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["snapshot_json"])
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def save_retrieval(self, run_id: str, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        """Persist the run's selection once; the one stored afterwards (an
+        earlier one wins, so a restart never reselects)."""
+        text = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_retrievals (run_id, snapshot_json, created_at) VALUES (?,?,?)",
+                (run_id, text, utcnow().isoformat()),
+            )
+        return self.get_retrieval(run_id)
 
     def mark_paused(self, run_id: str) -> None:
         """The run is waiting for a human; the clock stops here (see `elapsed`)."""

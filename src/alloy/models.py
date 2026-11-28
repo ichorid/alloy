@@ -981,6 +981,13 @@ class ProjectMemory:
 
         return self._rendered
 
+    def retrieve(self, brief: str, paths: Any, role: str, k: int, max_chars: int, min_score: float) -> list[Any]:
+        """The lessons most relevant to ``brief`` and ``paths`` for ``role``
+        (``memory.retrieval``, P2.2); see ``alloy.memory_retrieval.retrieve``."""
+        from alloy.memory_retrieval import retrieve
+
+        return retrieve(self, brief, paths, role, k, max_chars, min_score)
+
     def body_of(self, key: str) -> str:
         """The provenance-stripped body stored under ``key``; "" when absent."""
 
