@@ -78,6 +78,15 @@ def _apply_review(engine: Engine, plan: ReviewPlan, run_id: str) -> dict[str, An
     return apply_review(engine, plan, run_id, today=utcnow().date())
 
 
+def _warn_incomplete_review(plan, applied) -> None:
+    if not plan.reviewer_ok:
+        err.print(f"[yellow]memory_reviewer unavailable:[/yellow] {plan.reviewer_reason}")
+    elif plan.unreviewed:
+        err.print(f"[yellow]memory_reviewer gave no verdict for:[/yellow] {', '.join(plan.unreviewed)}")
+    if applied is not None and not applied.get("completed", True):
+        err.print("[yellow]review incomplete:[/yellow] embed set and last-review left unchanged")
+
+
 def render_memory_review(plan, applied, json) -> None:
     if json:
         payload = plan.model_dump(exclude_none=True)
@@ -85,8 +94,7 @@ def render_memory_review(plan, applied, json) -> None:
             payload["applied"] = applied
         _emit(payload, True)
         return
-    if not plan.reviewer_ok:
-        err.print(f"[yellow]memory_reviewer unavailable:[/yellow] {plan.reviewer_reason}")
+    _warn_incomplete_review(plan, applied)
     if not plan.items and applied is None:
         console.print("nothing to do")
         return

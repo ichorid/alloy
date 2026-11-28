@@ -457,3 +457,225 @@ def test_memory_review_apply_second_run_reuses_open_review_bead(
     second = _invoke_review_apply(project, alloy_home)
     assert second.exit_code == 0
     assert len(fake_memory_review.bd_creates()) == 1
+
+
+# -- incomplete review keeps the embed set (alloy-jda / alloy-cgf.2) ----------
+
+REVIEW_ATTEMPT_KEY = "alloy:meta:review-attempt"
+PRIOR_REVIEW = "2026-11-01"
+TODAY = date(2026, 11, 28)
+
+
+def _embedded_memories(**extra: str) -> dict[str, str]:
+    """Two embedded entries plus the meta keys a reviewed project carries."""
+    return {
+        "conv": "repo uses pathlib",
+        "style": "prefer snake_case names",
+        META_EMBED_KEY: json.dumps(["conv", "style"]),
+        LAST_REVIEW_KEY: PRIOR_REVIEW,
+        **extra,
+    }
+
+
+def _plan_for(memories: dict[str, str], verdicts: list[dict[str, str]] | None):
+    from alloy.config import MemorySpec
+    from alloy.models import ProjectMemory, ReviewVerdicts, memory_hygiene, merge_review_plan
+
+    memory = ProjectMemory.from_raw(memories, MemorySpec())
+    hygiene = memory_hygiene(memory, MemorySpec().ttl_days, TODAY)
+    parsed = None if verdicts is None else ReviewVerdicts.model_validate({"verdicts": verdicts})
+    return merge_review_plan(hygiene, parsed, set(memory.entries), reviewer_reason="boom")
+
+
+def _apply_of(plan):
+    from alloy.models import plan_review_apply
+
+    return plan_review_apply(plan, run_id=RUN_ID, bead_id=BEAD_ID, today=TODAY)
+
+
+def _keys_written(apply) -> list[str]:
+    return [key for key, _ in apply.remembers]
+
+
+def test_complete_review_writes_embed_last_review_and_completed_attempt():
+    plan = _plan_for(
+        _embedded_memories(),
+        [
+            {"action": "embed", "key": "conv", "reason": "durable"},
+            {"action": "keep", "key": "style", "reason": "fine"},
+        ],
+    )
+
+    assert plan.completed
+    apply = _apply_of(plan)
+    written = dict(apply.remembers)
+    assert json.loads(written[META_EMBED_KEY]) == ["conv"]
+    assert written[LAST_REVIEW_KEY] == TODAY.isoformat()
+    attempt = json.loads(written[REVIEW_ATTEMPT_KEY])
+    assert attempt["date"] == TODAY.isoformat()
+    assert attempt["completed"] is True
+
+
+def test_failed_reviewer_leaves_embed_and_last_review_and_records_attempt():
+    plan = _plan_for(_embedded_memories(), None)
+
+    assert not plan.completed
+    apply = _apply_of(plan)
+    assert META_EMBED_KEY not in _keys_written(apply)
+    assert LAST_REVIEW_KEY not in _keys_written(apply)
+    attempt = json.loads(dict(apply.remembers)[REVIEW_ATTEMPT_KEY])
+    assert attempt["date"] == TODAY.isoformat()
+    assert attempt["completed"] is False
+    assert attempt["reason"]
+
+
+def test_missing_verdict_for_one_entry_leaves_embed_and_last_review():
+    plan = _plan_for(
+        _embedded_memories(),
+        [{"action": "embed", "key": "conv", "reason": "durable"}],
+    )
+
+    assert not plan.completed
+    assert plan.unreviewed == ["style"]
+    apply = _apply_of(plan)
+    assert META_EMBED_KEY not in _keys_written(apply)
+    assert LAST_REVIEW_KEY not in _keys_written(apply)
+    attempt = json.loads(dict(apply.remembers)[REVIEW_ATTEMPT_KEY])
+    assert attempt["completed"] is False
+    assert attempt["unreviewed"] == ["style"]
+
+
+def test_missing_verdicts_for_final_keys_leave_embed_unchanged():
+    """No batching yet: the reviewer answering only the first keys of its
+    input (the final chunk lost) is an incomplete review."""
+    memories = _embedded_memories(**{f"zz-late-{n}": f"late body {n}" for n in range(3)})
+    plan = _plan_for(
+        memories,
+        [
+            {"action": "embed", "key": "conv", "reason": "durable"},
+            {"action": "embed", "key": "style", "reason": "durable"},
+        ],
+    )
+
+    assert not plan.completed
+    assert plan.unreviewed == ["zz-late-0", "zz-late-1", "zz-late-2"]
+    assert META_EMBED_KEY not in _keys_written(_apply_of(plan))
+
+
+def test_oversized_entry_crowding_out_others_is_an_incomplete_review():
+    from alloy.config import MemorySpec
+    from alloy.models import ProjectMemory, ReviewPlan
+    from alloy.recipes.role_prompts import memory_review_prompt
+
+    # clip() keeps the head and the tail: an oversized entry on each side
+    # pushes the embedded keys into the elided middle.
+    memories = _embedded_memories(**{"aaa-huge": "x" * 10000, "zzz-huge": "y" * 10000})
+    prompt = memory_review_prompt(
+        ProjectMemory.from_raw(memories, MemorySpec()),
+        ReviewPlan(),
+        embedded_block="",
+        tree_summary="",
+    )
+    assert "### conv" not in prompt  # clipped away: the reviewer cannot judge them
+    assert "### style" not in prompt
+
+    plan = _plan_for(
+        memories,
+        [
+            {"action": "keep", "key": "aaa-huge", "reason": "seen"},
+            {"action": "keep", "key": "zzz-huge", "reason": "seen"},
+        ],
+    )
+
+    assert not plan.completed
+    assert plan.unreviewed == ["conv", "style"]
+    assert META_EMBED_KEY not in _keys_written(_apply_of(plan))
+
+
+def test_incomplete_review_still_applies_hygiene_and_given_verdicts():
+    stale = with_provenance("old lesson", RUN_ID, BEAD_ID, TODAY - timedelta(days=400))
+    fresh = with_provenance("fresh lesson", RUN_ID, BEAD_ID, TODAY - timedelta(days=1))
+    memories = _embedded_memories(**{"alloy:lesson:old": stale, "alloy:lesson:fresh": fresh})
+    plan = _plan_for(memories, [{"action": "forget", "key": "alloy:lesson:fresh", "reason": "wrong"}])
+
+    assert not plan.completed
+    apply = _apply_of(plan)
+    assert sorted(apply.forgets) == ["alloy:lesson:fresh", "alloy:lesson:old"]
+
+
+def test_meta_and_calibration_keys_need_no_reviewer_verdict():
+    memories = _embedded_memories(
+        **{
+            "alloy:calibration": "{}",
+            "alloy:meta:embed-stale": "true",
+            f"{PROPOSAL_KEY_PREFIX}conv": "{}",
+        }
+    )
+    plan = _plan_for(
+        memories,
+        [
+            {"action": "keep", "key": "conv", "reason": "fine"},
+            {"action": "keep", "key": "style", "reason": "fine"},
+        ],
+    )
+
+    assert plan.completed
+    assert not plan.unreviewed
+
+
+def test_review_attempt_key_is_never_rendered_into_the_embed_block():
+    from alloy.config import MemorySpec
+    from alloy.memory_embed import render_embed_block
+    from alloy.models import ProjectMemory
+
+    memories = _embedded_memories(**{REVIEW_ATTEMPT_KEY: '{"date": "2026-11-28"}'})
+    memories[META_EMBED_KEY] = json.dumps(["conv", REVIEW_ATTEMPT_KEY])
+    block = render_embed_block(ProjectMemory.from_raw(memories, MemorySpec()), MemorySpec())
+
+    assert REVIEW_ATTEMPT_KEY not in block
+    assert f"reviewed: {PRIOR_REVIEW}" in block
+
+
+def test_memory_review_apply_with_failing_reviewer_keeps_embed_and_last_review(
+    project,
+    alloy_home,
+    fake_memory_review,
+):
+    fake_memory_review.configure(
+        {
+            "memories": _embedded_memories(),
+            "memory_reviewer": {"exit": 1, "stderr": "reviewer crashed"},
+        }
+    )
+
+    result = _invoke_review_apply(project, alloy_home)
+
+    assert result.exit_code == 0
+    remembers = fake_memory_review.remember_by_key()
+    assert META_EMBED_KEY not in remembers
+    assert LAST_REVIEW_KEY not in remembers
+    assert json.loads(remembers[REVIEW_ATTEMPT_KEY])["completed"] is False
+    payload = json.loads(result.stdout)
+    assert payload["applied"]["completed"] is False
+
+
+def test_memory_review_apply_with_missing_verdict_keeps_embed_and_last_review(
+    project,
+    alloy_home,
+    fake_memory_review,
+):
+    _configure_review(
+        fake_memory_review,
+        memories=_embedded_memories(),
+        reviewer_verdicts=[{"action": "embed", "key": "conv", "reason": "durable"}],
+    )
+
+    result = _invoke_review_apply(project, alloy_home)
+
+    assert result.exit_code == 0
+    remembers = fake_memory_review.remember_by_key()
+    assert META_EMBED_KEY not in remembers
+    assert LAST_REVIEW_KEY not in remembers
+    payload = json.loads(result.stdout)
+    assert payload["unreviewed"] == ["style"]
+    assert payload["applied"]["completed"] is False

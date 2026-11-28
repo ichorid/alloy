@@ -710,6 +710,80 @@ async def test_scheduler_tick_skips_embed_and_notes_uncommitted_when_instruction
     assert notes.count("uncommitted") == 1
 
 
+REVIEW_ATTEMPT_KEY = "alloy:meta:review-attempt"
+
+
+async def _review_tick_over_embedded_block(scheduler, agents, fake_harnesses, reviewer: dict) -> tuple[str, str, str]:
+    """Embed a block from a completed review, then tick with ``reviewer``;
+    returns (block before, stale date, embed body before)."""
+    stale = (MEMORY_CLOCK.date() - timedelta(days=8)).isoformat()
+    scheduler.engine.beads.remember(LAST_REVIEW_KEY, stale)
+    scheduler.engine.beads.remember("style", "prefer snake_case names")
+    scheduler.engine.beads.remember(EMBED_KEY, json.dumps(["conv", "style"]))
+    scheduler.engine.beads.remember(EMBED_STALE_KEY, "true")
+    from alloy.config import MemorySpec
+    from alloy.memory_schedule import embed_instruction_files
+    from alloy.models import ProjectMemory
+
+    memory = ProjectMemory.from_raw(scheduler.engine.beads.memories(), MemorySpec())
+    embed_instruction_files(scheduler.engine.repo, memory, MemorySpec())
+    _git(agents.parent, "commit", "-qam", "embed block")
+    before = agents.read_text(encoding="utf-8")
+    _seed_finished_runs_since_review(scheduler.engine.store, 25)
+    fake_harnesses.configure({"memory_reviewer": reviewer})
+
+    assert await scheduler.tick() is True
+    assert len(_memory_reviewer_calls(fake_harnesses)) == 1
+    return before, stale, json.dumps(["conv", "style"])
+
+
+@pytest.mark.parametrize(
+    "reviewer",
+    [
+        {"exit": 1, "stderr": "reviewer crashed"},
+        memory_reviewer_entry(malformed=True),
+        memory_reviewer_entry(verdicts=[{"action": "embed", "key": "conv", "reason": "durable"}]),
+    ],
+    ids=["failed", "malformed", "missing-verdict"],
+)
+async def test_scheduler_incomplete_memory_review_keeps_block_embed_counter_and_flag(
+    memory_scheduler_setup,
+    fake_harnesses,
+    reviewer,
+):
+    scheduler, agents = memory_scheduler_setup
+    before, stale, embed_body = await _review_tick_over_embedded_block(scheduler, agents, fake_harnesses, reviewer)
+
+    memories = scheduler.engine.beads.memories()
+    assert agents.read_text(encoding="utf-8") == before
+    assert memories[LAST_REVIEW_KEY] == stale
+    assert memories[EMBED_KEY] == embed_body
+    assert memories[EMBED_STALE_KEY] == "true"
+    assert json.loads(memories[REVIEW_ATTEMPT_KEY])["completed"] is False
+    assert scheduler.engine.store.finished_runs_since_last_review() == 25
+    assert scheduler.engine.store.last_memory_review_day() == MEMORY_CLOCK.date().isoformat()
+
+
+async def test_scheduler_completed_memory_review_resets_counter_and_records_attempt(
+    memory_scheduler_setup,
+    fake_harnesses,
+):
+    scheduler, agents = memory_scheduler_setup
+    reviewer = memory_reviewer_entry(
+        verdicts=[
+            {"action": "embed", "key": "conv", "reason": "durable"},
+            {"action": "embed", "key": "style", "reason": "durable"},
+        ]
+    )
+    await _review_tick_over_embedded_block(scheduler, agents, fake_harnesses, reviewer)
+
+    memories = scheduler.engine.beads.memories()
+    assert memories[LAST_REVIEW_KEY] == MEMORY_CLOCK.date().isoformat()
+    assert json.loads(memories[REVIEW_ATTEMPT_KEY])["completed"] is True
+    assert EMBED_STALE_KEY not in memories
+    assert scheduler.engine.store.finished_runs_since_last_review() == 0
+
+
 # -- default recipe from memory (alloy-4ef.14) ---------------------------
 
 

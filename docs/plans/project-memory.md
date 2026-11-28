@@ -111,7 +111,12 @@ iterations and across runs is measurable, not assumed.
   forget or rewrite a **human-owned** key are never auto-applied; they are
   recorded as `alloy:review:proposal:<key>` and one bead labelled
   `alloy-memory-review` is created for a human. `alloy:meta:last-review`
-  and `alloy:meta:embed` (sorted list of keys marked `embed`) are updated.
+  and `alloy:meta:embed` (sorted list of keys marked `embed`) are updated
+  only when the review completed: the reviewer answered and every embeddable
+  key got a hygiene item or a verdict. Otherwise both stay as they were (the
+  date keeps meaning "last completed review") and only per-key verdicts are
+  applied. Every apply records `alloy:meta:review-attempt` (JSON: `date`,
+  `completed`, and for an incomplete one `reason` and `unreviewed`).
 - `alloy memory embed` renders the `alloy:meta:embed` set into a managed
   block between `<!-- alloy:memory:begin -->` and `<!-- alloy:memory:end -->`
   in every file in `memory.instruction_files` (default: `AGENTS.md`, and
@@ -124,6 +129,8 @@ iterations and across runs is measurable, not assumed.
   7) or more than `memory.review_every_runs` (default 20) runs finished since,
   at most once per day, never while a run is active. Embed is skipped with a
   logged reason and a note when the instruction file has uncommitted changes.
+  After an incomplete review the scheduler skips embed and keeps the
+  finished-run counter and `alloy:meta:embed-stale`.
 - The embedded block itself is reviewed: at run start Alloy compares the
   block in the worktree against the current embed set and the `reviewed`
   date; a mismatch or a block older than twice the review interval sets

@@ -159,7 +159,9 @@ async def review_plan(
 def apply_review(engine: Engine, plan: ReviewPlan, run_id: str, *, today: date) -> dict[str, Any]:
     """Execute the plan: alloy-owned forgets/updates, proposal memories for
     human-owned keys plus one open alloy-memory-review task bead listing
-    them (reused when already open), then the meta keys."""
+    them (reused when already open), then the meta keys. ``completed`` in
+    the result is False when the review was incomplete: the embed set and
+    ``alloy:meta:last-review`` were then left as they were."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
@@ -191,6 +193,7 @@ def apply_review(engine: Engine, plan: ReviewPlan, run_id: str, *, today: date) 
         "embed": apply.embed_keys,
         "review_bead": review_bead,
         "review_bead_created": created,
+        "completed": apply.completed,
     }
 
 

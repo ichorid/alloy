@@ -1031,9 +1031,19 @@ class ReviewPlan(BaseModel):
     items: list[ReviewPlanItem] = Field(default_factory=list)
     reviewer_ok: bool = False
     reviewer_reason: str = ""
+    unreviewed: list[str] | None = None
+    """Reviewable keys that got neither a hygiene item nor a reviewer
+    verdict; None (not serialized) when there are none."""
 
     def keys(self) -> set[str]:
         return {item.key for item in self.items}
+
+    @property
+    def completed(self) -> bool:
+        """True when the reviewer answered and every reviewable key has a
+        decision. Only a completed review may rewrite the embed set and
+        ``alloy:meta:last-review`` (alloy-jda)."""
+        return self.reviewer_ok and not self.unreviewed
 
 
 def _hygiene_stale(entries, today, ttl_days, forget) -> None:
@@ -1123,7 +1133,13 @@ def merge_review_plan(
                     new_content=verdict.new_content,
                 )
             )
-    return ReviewPlan(items=items, reviewer_ok=verdicts is not None, reviewer_reason=reviewer_reason)
+    unreviewed = sorted(key for key in known_keys if _embeddable(key) and key not in taken)
+    return ReviewPlan(
+        items=items,
+        reviewer_ok=verdicts is not None,
+        reviewer_reason=reviewer_reason,
+        unreviewed=unreviewed or None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1131,7 +1147,12 @@ def merge_review_plan(
 # ---------------------------------------------------------------------------
 
 LAST_REVIEW_KEY = "alloy:meta:last-review"
-"""Meta key holding the ISO date of the last applied memory review."""
+"""Meta key holding the ISO date of the last COMPLETED memory review."""
+
+REVIEW_ATTEMPT_KEY = "alloy:meta:review-attempt"
+"""Meta key holding JSON about the last applied review attempt, completed or
+not: ``date``, ``completed`` and, when incomplete, ``reason`` and
+``unreviewed``. Never embedded (``alloy:meta:`` prefix)."""
 
 MEMORY_REVIEW_LABEL = "alloy-memory-review"
 """Label on the task bead that lists pending proposals on human-owned memories."""
@@ -1151,14 +1172,16 @@ class ReviewApply(BaseModel):
     ``remembers``; ``forget``/``update`` on human-owned keys are never
     executed and become ``proposals`` (each also a remember under
     ``alloy:review:proposal:<key>``). ``embed_keys`` is what
-    ``alloy:meta:embed`` is set to; ``alloy:meta:last-review`` is always
-    written.
+    ``alloy:meta:embed`` is set to. Only a completed review writes
+    ``alloy:meta:embed`` and ``alloy:meta:last-review``; every apply writes
+    ``alloy:meta:review-attempt``.
     """
 
     forgets: list[str] = Field(default_factory=list)
     remembers: list[tuple[str, str]] = Field(default_factory=list)
     proposals: list[str] = Field(default_factory=list)
     embed_keys: list[str] = Field(default_factory=list)
+    completed: bool = True
 
 
 def _embeddable(key: str) -> bool:
@@ -1180,10 +1203,12 @@ def plan_review_apply(plan: ReviewPlan, *, run_id: str, bead_id: str, today: dat
 
     Ownership is by key prefix (``alloy:`` is alloy-owned). An alloy-owned
     ``update`` without ``new_content`` is skipped; ``keep`` and ``embed``
-    never forget anything.
+    never forget anything. An incomplete review (reviewer failed, or a
+    reviewable key got no verdict) still applies its per-key items but leaves
+    the embed set and the last completed review date alone.
     """
 
-    apply = ReviewApply()
+    apply = ReviewApply(completed=plan.completed)
     embed: set[str] = set()
     for item in plan.items:
         alloy_owned = item.key.startswith(MEMORY_OWNER_PREFIX)
@@ -1201,9 +1226,19 @@ def plan_review_apply(plan: ReviewPlan, *, run_id: str, bead_id: str, today: dat
             apply.forgets.append(item.key)
         elif item.new_content is not None:
             apply.remembers.append((item.key, with_provenance(item.new_content, run_id, bead_id, today)))
-    apply.embed_keys = sorted(embed)
-    apply.remembers.append((EMBED_KEY, json.dumps(apply.embed_keys)))
-    apply.remembers.append((LAST_REVIEW_KEY, today.isoformat()))
+    attempt: dict[str, Any] = {"date": today.isoformat(), "completed": apply.completed}
+    if apply.completed:
+        apply.embed_keys = sorted(embed)
+        apply.remembers.append((EMBED_KEY, json.dumps(apply.embed_keys)))
+        apply.remembers.append((LAST_REVIEW_KEY, today.isoformat()))
+    else:
+        attempt["reason"] = (
+            plan.reviewer_reason or "memory_reviewer gave no answer"
+            if not plan.reviewer_ok
+            else "memory_reviewer gave no verdict for some keys"
+        )
+        attempt["unreviewed"] = list(plan.unreviewed or [])
+    apply.remembers.append((REVIEW_ATTEMPT_KEY, json.dumps(attempt)))
     return apply
 
 

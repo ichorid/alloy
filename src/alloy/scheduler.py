@@ -463,6 +463,16 @@ class Scheduler:
         try:
             plan = await review_plan(self.engine, MEMORY_REVIEW_RECIPE, memory, run_id, today=today)
             applied = apply_review(self.engine, plan, run_id, today=today)
+            if not applied["completed"]:
+                # alloy-jda: an incomplete review keeps the embed set, the
+                # block, the run counter and the stale flag; the once-a-day
+                # guard above still stops it repeating today.
+                log.warning(
+                    "memory review %s incomplete (%s); embed skipped",
+                    run_id,
+                    plan.reviewer_reason or f"no verdict for {', '.join(plan.unreviewed or [])}",
+                )
+                return True
             store.set_finished_runs_since_last_review(0)
             if EMBED_STALE_KEY in memory.entries:
                 self.engine.beads.forget(EMBED_STALE_KEY)
