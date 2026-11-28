@@ -258,7 +258,10 @@ def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> dict[str, Any] | No
     for this run (a restart before the first checkpoint), else a new one from
     ``memory`` (the run-start snapshot), persisted before it is returned.
     None -- legacy, no retrieval -- when retrieval is off, the run is in the
-    holdout arm, there is no memory, or the selection cannot be persisted."""
+    holdout arm, there is no memory, or the selection cannot be persisted.
+    The run's holdout arm is assigned here, before anything else
+    (``alloy.memory_holdout``)."""
+    from alloy.memory_holdout import assign_run_arm
     from alloy.store import ARM_HOLDOUT
 
     spec = ctx.recipe.memory
@@ -267,10 +270,10 @@ def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> dict[str, Any] | No
     store = ctx.store
     try:
         stored = store.get_retrieval(ctx.run_id)
+        arm = assign_run_arm(store, ctx.run_id, ctx.bead.id, spec, retrieved=stored is not None)
         if stored is not None:
             return stored if _valid(stored) else None
-        record = store.get_run(ctx.run_id) or {}
-        if record.get("arm") == ARM_HOLDOUT or memory is None:
+        if arm == ARM_HOLDOUT or memory is None:
             return None
         snapshot = build_snapshot(memory, retrieval_query(ctx.bead), spec.retrieval)
         saved = store.save_retrieval(ctx.run_id, snapshot)

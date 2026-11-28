@@ -261,7 +261,10 @@ the paths it names) for each worker role, stores that selection before any
 agent runs, and shows it as a quoted `## Retrieved lessons` block in the task
 part of the prompt; acceptance never sees it. A run that started before the
 switch was turned on, or the holdout arm, keeps the legacy prompts until it
-finishes; off, prompts are byte-identical to before.
+finishes; off, prompts are byte-identical to before. `memory.holdout_percent:
+N` holds N% of beads out (a fixed hash of the bead id, kept on the run row
+across resumes, reroutes and remediation children): they get only the legacy
+memory block.
 
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every

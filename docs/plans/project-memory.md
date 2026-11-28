@@ -169,7 +169,8 @@ The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
 0..100. Of them only `quarantine`, `lesson_metadata`, `review_batching`,
-`harvest_write_guard`, `harvest_bounded` and `retrieval` change behaviour so far.
+`harvest_write_guard`, `harvest_bounded`, `retrieval` and `holdout_percent`
+change behaviour so far.
 
 `review_batching: true` (memory-lifecycle P1.1) makes the review see the
 whole store. Instead of one prompt clipped to 12,000 characters, every
@@ -242,6 +243,18 @@ by `harvest_write_guard`, so a write to it becomes a proposal. It does not
 depend on `retrieval.enabled` or the holdout arm. A run or checkpoint
 without the recorded selection gets the legacy prompt with every body. Off,
 the prompt is as before.
+
+`holdout_percent: N` (memory-lifecycle P2.4) holds N% of beads out of
+`retrieval` as the control arm. A bead's arm is a fixed, versioned hash of its
+id (version 1: the first 8 bytes of `sha256("alloy-memory-holdout:v1:<bead
+id>")`, big-endian, modulo 100; below N is `holdout`, else `treated`), so
+raising N only moves beads into the holdout. It is assigned once when a run
+starts with retrieval on and written to the run's `arm` column; from then on
+the row wins over the hash: a resume keeps it, and a reroute or a remediation
+child inherits it, whatever N says by then. A run that already stored a
+retrieval selection stays `treated`. The holdout arm gets exactly the legacy
+memory block and no `## Retrieved lessons` block. With N 0, or retrieval off,
+no arm is assigned (`unknown`).
 
 `quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
 memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,
