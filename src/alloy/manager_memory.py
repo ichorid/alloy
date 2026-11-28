@@ -23,6 +23,7 @@ from alloy.events import (
     EVENT_BUDGET_LANDED,
     EVENT_CANCELLED,
     EVENT_DONE,
+    EVENT_HAND_LANDED,
     EVENT_NEEDS_HUMAN,
     EVENT_PROMISE_DUE,
     EventLog,
@@ -43,8 +44,10 @@ _TERMINAL_OUTCOMES = {
     **dict.fromkeys(ATTENTION_EVENTS, "failed-again"),
     EVENT_DONE: "landed",
     EVENT_BUDGET_LANDED: "landed",
+    EVENT_HAND_LANDED: "landed",
     EVENT_CANCELLED: "cancelled",
 }
+_PROMISE_EVENTS = (EVENT_DONE, EVENT_BUDGET_LANDED, EVENT_HAND_LANDED, EVENT_CANCELLED)
 
 
 def _replace_json(path: Path, document: str) -> None:
@@ -205,16 +208,28 @@ class DecisionLog:
         self, pending: Pending, action: str, why: str | None, guidance: str | None, extra: Mapping[str, Any]
     ) -> None:
         record = {**asdict(pending), "action": action, "why": why, "guidance": guidance, "extra": dict(extra)}
-        line = json.dumps(record, default=str, separators=(",", ":")) + "\n"
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-            try:
-                os.write(fd, line.encode())
-            finally:
-                os.close(fd)
+            self._write(record)
         except OSError:
             pass  # A journal write failure must never fail a manager action.
+
+    def append_once(self, record: Mapping[str, Any]) -> bool:
+        """Append `record` unless its id is already journaled; True when
+        written. Raises OSError: a durable operation must not advance past a
+        decision it failed to record."""
+        if any(existing.get("id") == record["id"] for existing in self.read()):
+            return False
+        self._write(record)
+        return True
+
+    def _write(self, record: Mapping[str, Any]) -> None:
+        line = json.dumps(record, default=str, separators=(",", ":")) + "\n"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
 
     def read(self, *, strict: bool = False) -> list[dict[str, Any]]:
         try:
@@ -342,7 +357,7 @@ class ManagerLedger:
         bead = event.get("bead")
         if stamp is None or not isinstance(bead, str):
             return
-        if event["event"] not in (EVENT_DONE, EVENT_BUDGET_LANDED, EVENT_CANCELLED):
+        if event["event"] not in _PROMISE_EVENTS:
             return
 
         for entry in self._read().root:

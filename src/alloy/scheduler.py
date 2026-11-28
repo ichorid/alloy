@@ -219,6 +219,16 @@ class Scheduler:
         except Exception:
             log.exception("outbox drain failed")
 
+    def _finish_hand_landings(self) -> None:
+        """Finish `alloy manager land` operations a crash left unfinished."""
+        from alloy.hand_land import finish
+
+        for op in self.engine.store.unfinished_landings():
+            try:
+                finish(self.engine, op)
+            except Exception:
+                log.exception("could not finish hand-landing %s", op["op_id"])
+
     def _resolve_stuck_claims(self) -> None:
         """Settle any `claiming` row whose owning process died. `recover()`
         runs this once at startup, but a claim can also go stuck mid-session
@@ -240,6 +250,8 @@ class Scheduler:
         """Adopt runs whose process died -- the reboot-survival path."""
         self.engine.store.reconcile_inflight()
         self._drain_outbox()
+        # Before adoption: a hand-landed run must be booked done, not re-run.
+        self._finish_hand_landings()
         self._resolve_stuck_claims()
         recovered: list[str] = []
         for record in self.engine.store.orphaned_runs():

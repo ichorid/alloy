@@ -543,7 +543,7 @@ def events(
     only: Optional[str] = typer.Option(
         None,
         "--only",
-        help="Comma-separated kinds: needs-human,failed,stalled,done,resumed,cancelled,promise-due",
+        help="Comma-separated kinds: needs-human,failed,stalled,done,hand-landed,resumed,cancelled,promise-due",
     ),
     attention: bool = typer.Option(False, "--attention", help="Include needs-human,failed,stalled,promise-due"),
     json: bool = typer.Option(False, "--json", help="One JSON object per line"),
@@ -903,6 +903,37 @@ def manager_done(id: str, repo: Optional[Path] = RepoOption, root: Optional[Path
     """Close a ledger entry by id."""
     with _manager_ledger(repo, root) as ledger:
         ledger.done(id)
+
+
+@manager_app.command(name="land")
+def manager_land(
+    bead: str = typer.Argument(..., help="Bead whose work was committed by hand"),
+    why: str = typer.Option(..., "--why", help="Why the bead is landed by hand (required)"),
+    commit: Optional[str] = typer.Option(
+        None, "--commit", help="Commit that lands it (default: the one commit on this branch naming the bead)"
+    ),
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Close a bead on a hand-made commit: one hand-land decision, one
+    hand-landed event, the run booked done. Repeating it is a no-op; a crash
+    midway is finished by `alloy reconcile --apply`."""
+    from alloy.hand_land import land
+
+    engine = _engine(repo, root)
+    try:
+        result = land(engine, bead, why=why, commit=commit)
+    except (EngineError, bd.BeadsError) as exc:
+        _fail(str(exc))
+        return
+    op = result.operation
+    payload = {"bead": bead, "operation": op["op_id"], "commit": op["sha"], "state": op["state"], "noop": result.noop}
+    if json:
+        _emit(payload, True)
+        return
+    verb = "already hand-landed" if result.noop else "hand-landed"
+    typer.echo(f"{bead} {verb} on {op['sha'][:12]} (operation {op['op_id']}, {op['state']})")
 
 
 @manager_app.command(name="list")

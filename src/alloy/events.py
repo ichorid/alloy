@@ -34,6 +34,11 @@ EVENT_BUDGET_LANDED = "budget-landed"
 """A budget-stopped run landed as done on all-green checks (informational;
 the bead carries the `budget-landed` label for a later audit)."""
 
+EVENT_HAND_LANDED = "hand-landed"
+"""`alloy manager land` closed the bead on a commit made by hand. The one
+terminal event of that landing (the run is booked done without a `done`
+event); manager outcomes count it as landed. Carries `operation` and `commit`."""
+
 EVENT_FLAKY_CHECK = "flaky-check"
 """A `script` recipe check was red once and green on its isolated rerun
 (informational; the bead carries a note naming both logs)."""

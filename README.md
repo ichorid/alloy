@@ -87,6 +87,17 @@ promises and owner questions, plus decisions without a reason since the
 previous snapshot, to `PATH/.alloy/manager-precompact.json`. The command skips
 the write if the state directory is missing.
 
+`alloy manager land <bead> --why "<reason>" [--commit <sha>]` closes a bead
+on work committed by hand (the commit defaults to the one commit on the current
+branch whose message names the bead). It refuses a closed (dismissed) bead, a
+live run owner and a commit HEAD does not contain. A durable operation
+`<bead>@<sha>` moves started -> decided -> closed -> reconciled: one
+`hand-land` decision in the journal, the active run booked done with the
+commit (no `done` event), the bd close through the outbox, then one
+`hand-landed` event, counted as landed by `alloy manager candidates` and
+promises. A repeat call is a no-op, another sha is refused, and a crash midway
+is finished by `alloy reconcile --apply` or the next scheduler start.
+
 ## Install
 
 ```bash

@@ -138,6 +138,22 @@ CREATE TABLE IF NOT EXISTS check_cache (
     created_at   TEXT NOT NULL,
     PRIMARY KEY (run_id, command, fingerprint)
 );
+
+-- `alloy manager land` (alloy-cgf.4): one durable hand-landing per bead,
+-- started -> decided -> closed -> reconciled; see alloy.hand_land.
+CREATE TABLE IF NOT EXISTS landing_operations (
+    op_id        TEXT PRIMARY KEY,
+    bead_id      TEXT NOT NULL,
+    sha          TEXT NOT NULL,
+    run_id       TEXT,
+    owner_run_id TEXT,
+    state        TEXT NOT NULL,
+    why          TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS landing_operations_bead_idx ON landing_operations(bead_id);
 """
 
 ARM_HOLDOUT = "holdout"
@@ -171,6 +187,12 @@ _STATUS_EVENTS = {
 }
 
 TERMINAL_RUN_STATUSES = {RUN_DONE, RUN_FAILED, RUN_CANCELLED}
+
+# `landing_operations.state`, in order (alloy-cgf.4).
+LANDING_STARTED = "started"
+LANDING_DECIDED = "decided"
+LANDING_CLOSED = "closed"
+LANDING_RECONCILED = "reconciled"
 
 
 class ActiveRunExists(RuntimeError):
@@ -515,6 +537,116 @@ class Store:
                     "UPDATE bd_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
                     (error, outbox_id),
                 )
+
+    # -- hand landings (alloy-cgf.4) -----------------------------------------
+    #
+    # One row per bead, keyed `<bead>@<sha>`; `alloy.hand_land` drives it
+    # started -> decided -> closed -> reconciled, each step idempotent.
+
+    def start_landing(
+        self,
+        *,
+        op_id: str,
+        bead_id: str,
+        sha: str,
+        run_id: str | None,
+        owner_run_id: str | None,
+        why: str,
+        decision: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Insert the operation in state `started`, unless the bead already
+        has one: that row is returned instead, so a racing second call sees
+        the first one's identity rather than recording a second landing."""
+        now = utcnow().isoformat()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = _latest_landing(conn, bead_id)
+            if row is None:
+                conn.execute(
+                    "INSERT INTO landing_operations (op_id, bead_id, sha, run_id, owner_run_id, state, why,"
+                    " decision_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (op_id, bead_id, sha, run_id, owner_run_id, LANDING_STARTED, why, json.dumps(decision), now, now),
+                )
+                row = _latest_landing(conn, bead_id)
+        return row
+
+    def landing_for_bead(self, bead_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            return _latest_landing(conn, bead_id)
+
+    def unfinished_landings(self, bead_ids: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """Operations short of `reconciled`, oldest first, whatever bd says of the bead."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM landing_operations WHERE state <> ? ORDER BY created_at", (LANDING_RECONCILED,)
+            ).fetchall()
+        wanted = set(bead_ids) if bead_ids is not None else None
+        return [_landing(row) for row in rows if wanted is None or row["bead_id"] in wanted]
+
+    def advance_landing(self, op_id: str, from_state: str, to_state: str) -> bool:
+        """Compare-and-set the state; False when it was not `from_state`."""
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "UPDATE landing_operations SET state = ?, updated_at = ? WHERE op_id = ? AND state = ?",
+                (to_state, utcnow().isoformat(), op_id, from_state),
+            )
+        return cursor.rowcount > 0
+
+    def close_landing(
+        self,
+        op: dict[str, Any],
+        *,
+        run: dict[str, Any] | None,
+        run_fields: dict[str, Any],
+        outbox: list[tuple[str, dict[str, Any]]],
+    ) -> bool:
+        """One transaction: the operation `decided -> closed`, `run` (when
+        given) settled with `run_fields` -- CAS'd on the status and pid read,
+        and announced by no event of its own -- and the bd-facing `outbox`
+        rows. False, with nothing written, when either compare-and-set lost."""
+        try:
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    "UPDATE landing_operations SET state = ?, updated_at = ? WHERE op_id = ? AND state = ?",
+                    (LANDING_CLOSED, utcnow().isoformat(), op["op_id"], LANDING_DECIDED),
+                )
+                if cursor.rowcount == 0:
+                    raise _Rollback
+                if run is not None:
+                    fields = {**run_fields, "updated_at": utcnow().isoformat()}
+                    if not _guarded_update(
+                        conn, run["run_id"], fields, {"status": run["status"], "pid": run.get("pid")}
+                    ):
+                        raise _Rollback
+                    row = conn.execute(
+                        "SELECT value FROM scheduler_meta WHERE key = ?", (META_FINISHED_RUNS_SINCE_REVIEW,)
+                    ).fetchone()
+                    count = int(row["value"]) + 1 if row and str(row["value"]).isdigit() else 1
+                    conn.execute(
+                        "INSERT INTO scheduler_meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (META_FINISHED_RUNS_SINCE_REVIEW, str(count)),
+                    )
+                for kind, payload in outbox:
+                    self._enqueue_bd(
+                        conn, bead_id=op["bead_id"], run_id=op.get("owner_run_id"), kind=kind, payload=payload
+                    )
+        except _Rollback:
+            return False
+        return True
+
+    def book_landed_run(self, run: dict[str, Any], fields: dict[str, Any]) -> bool:
+        """Settle `run` with `fields` (CAS'd on the status and pid read) and
+        no event: a hand landing announces the bead's one terminal outcome."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return _guarded_update(
+                conn,
+                run["run_id"],
+                {**fields, "updated_at": utcnow().isoformat()},
+                {"status": run["status"], "pid": run.get("pid")},
+            )
 
     @property
     def events(self) -> EventLog:
@@ -1316,6 +1448,23 @@ def _inherited_arm(conn: sqlite3.Connection, bead_id: str, parent_run_id: str | 
         (bead_id,),
     ).fetchone()
     return row["arm"] if row is not None else None
+
+
+class _Rollback(Exception):
+    """Leave a `Store.connect()` block without committing."""
+
+
+def _landing(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["decision"] = json.loads(record.pop("decision_json"))
+    return record
+
+
+def _latest_landing(conn: sqlite3.Connection, bead_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM landing_operations WHERE bead_id = ? ORDER BY created_at DESC LIMIT 1", (bead_id,)
+    ).fetchone()
+    return _landing(row) if row is not None else None
 
 
 def _ensure_columns(conn: sqlite3.Connection, migrations: dict[str, dict[str, str]]) -> None:

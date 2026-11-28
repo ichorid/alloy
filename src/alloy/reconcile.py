@@ -17,7 +17,15 @@ from alloy import beads as bd
 from alloy.engine import Engine, EngineError
 from alloy.models import Outcome
 from alloy.procs import pid_alive, read_pid
-from alloy.store import RUN_CANCELLED, RUN_DONE, RUN_FAILED, RUN_RUNNING, RUN_WAITING_HUMAN
+from alloy.store import (
+    LANDING_RECONCILED,
+    RUN_CANCELLED,
+    RUN_DONE,
+    RUN_FAILED,
+    RUN_RUNNING,
+    RUN_WAITING_HUMAN,
+    TERMINAL_RUN_STATUSES,
+)
 
 ACTIVE = (RUN_RUNNING, RUN_WAITING_HUMAN)
 LAND_KEYS = [bd.META_LAND_STATE, bd.META_LAND_REPAIR, bd.META_LAND_ATTEMPTS]
@@ -91,10 +99,24 @@ def _touched_beads(engine: Engine) -> list[str]:
     # fall back to scanning everything.
     for key in LAND_KEYS:
         ids |= {bead.id for bead in engine.beads.with_metadata_key(key)}
+    # An unfinished `alloy manager land` is finished even once bd shows the
+    # bead closed and nothing else would name it (alloy-cgf.4).
+    ids |= {op["bead_id"] for op in engine.store.unfinished_landings()}
     return sorted(ids)
 
 
 def _check_bead(engine: Engine, bead: bd.Bead, scheduler_pid: int | None) -> list[Finding]:
+    landing = engine.store.landing_for_bead(bead.id)
+    if landing is not None and landing["state"] != LANDING_RECONCILED:
+        # Finishing it settles the run and bd status; the checks below would
+        # otherwise read the half-done landing as drift (e.g. book it cancelled).
+        return [_unfinished_landing(engine, bead.id, landing)]
+    return _check_drift(engine, bead, scheduler_pid, landing)
+
+
+def _check_drift(
+    engine: Engine, bead: bd.Bead, scheduler_pid: int | None, landing: dict[str, Any] | None
+) -> list[Finding]:
     findings: list[Finding] = []
     record = engine.store.latest_run_for_bead(bead.id)
     active = record is not None and record["status"] in ACTIVE
@@ -105,7 +127,7 @@ def _check_bead(engine: Engine, bead: bd.Bead, scheduler_pid: int | None) -> lis
             Finding(
                 bead.id,
                 f"closed in bd, but run {record['run_id']} is still {record['status']}",
-                "book the run cancelled; the bead stays closed",
+                _closed_live_fix(landing if _landing_covers(landing, record) else None),
                 lambda: _cancel_run(engine, record),
             )
         )
@@ -244,7 +266,47 @@ def _status_after(record: dict[str, Any] | None) -> str | None:
     return bd.STATUS_READY
 
 
+def _closed_live_fix(landing: dict[str, Any] | None) -> str:
+    if landing is not None:
+        return f"book the run done (hand-landed on {landing['sha']})"
+    return "book the run cancelled; the bead stays closed"
+
+
+def _unfinished_landing(engine: Engine, bead_id: str, landing: dict[str, Any]) -> Finding:
+    def finish_landing() -> None:
+        from alloy.hand_land import finish
+
+        finish(engine, landing)
+
+    return Finding(
+        bead_id,
+        f"hand-land operation {landing['op_id']} stopped at '{landing['state']}'",
+        "finish it: record the decision once, book the run done, close the bead, announce it once",
+        finish_landing,
+    )
+
+
+def _landing_covers(landing: dict[str, Any] | None, record: dict[str, Any]) -> bool:
+    """`record` is landed work of `landing`: the run it settled, or one that
+    started before it. A run of the bead after a reopen is its own run."""
+    if landing is None:
+        return False
+    return record["run_id"] == landing.get("run_id") or record["started_at"] <= landing["created_at"]
+
+
 def _cancel_run(engine: Engine, record: dict[str, Any]) -> None:
+    landing = engine.store.landing_for_bead(record["bead_id"])
+    if _landing_covers(landing, record):
+        # A hand-landed bead: its run is landed work, not a cancellation, and
+        # the landing already announced the one terminal outcome.
+        from alloy.hand_land import book_landed_run, finish
+
+        assert landing is not None
+        landing = finish(engine, landing)
+        current = engine.store.get_run(record["run_id"])
+        if current is not None and current["status"] not in TERMINAL_RUN_STATUSES:
+            book_landed_run(engine, current, landing)
+        return
     engine.store.finish_run(
         record["run_id"],
         status=RUN_CANCELLED,
