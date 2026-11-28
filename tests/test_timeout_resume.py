@@ -152,3 +152,24 @@ async def test_the_ledger_keeps_the_session_id_of_a_timed_out_call(fake_harnesse
 
     usages = [json.loads(call["usage_json"] or "{}") for call in ctx.store.agent_calls("run-timeout")]
     assert usages[0].get("timed_out") is True and usages[0].get("session_id") == "thread-1"
+
+
+async def test_a_timeout_resume_and_its_fallback_share_one_attempt_id(fake_harnesses, project, tmp_path):
+    """alloy-cgf.10: the resume's own prompt differs, but it is the same
+    logical call, so lesson exposure counts it once."""
+    fake_harnesses.configure(
+        {
+            "implement@codex": {"sleep": 10, "session_id": "thread-1"},
+            "implement@claude": {"text": "claude did it"},
+            "timeout_resume": {"sleep": 10, "session_id": "thread-1"},
+        }
+    )
+    ctx = _ctx(project, tmp_path)
+
+    await ctx.call("implement", _chain(), "Implement the smallest change.", retrieved_keys=["lesson-a"])
+
+    rows = ctx.store.agent_calls("run-timeout")
+    assert len(rows) == 3
+    assert len({row["attempt_id"] for row in rows}) == 1
+    assert all(json.loads(row["retrieved_keys"]) == ["lesson-a"] for row in rows)
+    assert ctx.store.memory_exposure() == {"lesson-a": {"calls": 1, "beads": 1}}

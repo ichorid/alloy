@@ -1063,3 +1063,258 @@ def test_an_exclusive_claim_is_allowed_past_terminal_and_dead_running_rows(store
     _claiming(store, "new", exclusive=True)
 
     assert store.get_run("new")["status"] == RUN_CLAIMING
+
+
+# -- alloy-cgf.10: exposure columns, run arm, stable attempt identity -----
+
+
+def _old_schema_db(path: Path) -> None:
+    """An `alloy.db` from before alloy-cgf.10: no `runs.arm`, no
+    `agent_calls.retrieved_keys` / `attempt_id`, with one historical run
+    and one historical call already recorded."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, bead_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+            recipe TEXT NOT NULL, repo TEXT NOT NULL, worktree TEXT, branch TEXT,
+            status TEXT NOT NULL, stage TEXT, iteration INTEGER NOT NULL DEFAULT 0,
+            consiliums INTEGER NOT NULL DEFAULT 0, agent_calls INTEGER NOT NULL DEFAULT 0,
+            tests_summary TEXT, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            ended_at TEXT, outcome TEXT, outcome_reason TEXT, log_dir TEXT, pid INTEGER
+        );
+        CREATE TABLE agent_calls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, bead_id TEXT NOT NULL,
+            role TEXT NOT NULL, runner TEXT NOT NULL, model TEXT, prompt_hash TEXT NOT NULL,
+            started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_s REAL NOT NULL,
+            exit_code INTEGER NOT NULL, ok INTEGER NOT NULL, usage_json TEXT NOT NULL DEFAULT '{}',
+            log_path TEXT, iteration INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO runs (run_id, bead_id, thread_id, recipe, repo, status, started_at, updated_at)
+            VALUES ('old-run', 'bead-old', 'old-run', 'tdd-loop', '/repo', 'done',
+                    '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+        INSERT INTO agent_calls (run_id, bead_id, role, runner, prompt_hash, started_at,
+                                 ended_at, duration_s, exit_code, ok)
+            VALUES ('old-run', 'bead-old', 'implement', 'codex', 'h',
+                    '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 1.0, 0, 1);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_an_old_database_opens_and_gains_nullable_exposure_and_arm_columns(tmp_path: Path):
+    db_path = tmp_path / "old.db"
+    _old_schema_db(db_path)
+
+    store = Store(db_path)
+
+    with store.connect() as conn:
+        runs = {row["name"]: row for row in conn.execute("PRAGMA table_info(runs)")}
+        calls = {row["name"]: row for row in conn.execute("PRAGMA table_info(agent_calls)")}
+    assert runs["arm"]["notnull"] == 0
+    assert calls["retrieved_keys"]["notnull"] == 0
+    assert calls["attempt_id"]["notnull"] == 0
+    # Historical rows are unknown: NULL, never a guessed arm or key list.
+    assert store.get_run("old-run")["arm"] is None
+    old_call = store.agent_calls("old-run")[0]
+    assert old_call["retrieved_keys"] is None
+    assert old_call["attempt_id"] is None
+    assert store.memory_exposure() == {}
+
+
+def test_reopening_a_migrated_database_is_a_no_op(tmp_path: Path):
+    db_path = tmp_path / "old.db"
+    _old_schema_db(db_path)
+    Store(db_path)
+    store = Store(db_path)  # a second open must not try to add the columns again
+
+    assert store.get_run("old-run")["arm"] is None
+
+
+def _finish_exposed(
+    store: Store,
+    run_id: str,
+    call_id: str,
+    *,
+    bead_id: str | None = None,
+    retrieved_keys: list[str] | None = None,
+    attempt_id: str | None = None,
+    usage: dict | None = None,
+) -> None:
+    _insert_inflight(store, call_id, run_id, bead_id=bead_id)
+    store.finish_call(
+        call_id,
+        run_id=run_id,
+        bead_id=bead_id or f"bead-{run_id}",
+        role="implement",
+        iteration=0,
+        result=_agent_result(usage=usage),
+        retrieved_keys=retrieved_keys,
+        attempt_id=attempt_id,
+    )
+
+
+def test_finish_call_writes_retrieved_keys_and_attempt_id(store: Store):
+    _make_run(store, "r1")
+
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a", "lesson-b"], attempt_id="att-1")
+
+    row = store.agent_calls("r1")[0]
+    assert json.loads(row["retrieved_keys"]) == ["lesson-a", "lesson-b"]
+    assert row["attempt_id"] == "att-1"
+
+
+def test_finish_call_without_exposure_leaves_the_columns_null(store: Store):
+    """Legacy callers (no retrieval) write exactly what they wrote before."""
+    _make_run(store, "r1")
+    _finish(store, "r1", "c1", role="implement", usage={})
+
+    row = store.agent_calls("r1")[0]
+    assert row["retrieved_keys"] is None
+    assert row["attempt_id"] is None
+
+
+def test_an_empty_retrieval_is_recorded_as_known_empty_not_unknown(store: Store):
+    _make_run(store, "r1")
+    _finish_exposed(store, "r1", "c1", retrieved_keys=[], attempt_id="att-1")
+
+    assert store.agent_calls("r1")[0]["retrieved_keys"] == "[]"
+
+
+def test_a_new_run_has_no_arm_by_default(store: Store):
+    _make_run(store, "r1")
+    assert store.get_run("r1")["arm"] is None
+
+
+def test_create_run_records_a_given_arm_and_rejects_an_unknown_one(store: Store):
+    store.create_run(
+        run_id="r1",
+        bead_id="bead-x",
+        thread_id="r1",
+        recipe="tdd-loop",
+        repo=Path("/repo"),
+        worktree=None,
+        branch=None,
+        log_dir=None,
+        arm="holdout",
+    )
+    assert store.get_run("r1")["arm"] == "holdout"
+    with pytest.raises(ValueError):
+        store.create_run(
+            run_id="r2",
+            bead_id="bead-x",
+            thread_id="r2",
+            recipe="tdd-loop",
+            repo=Path("/repo"),
+            worktree=None,
+            branch=None,
+            log_dir=None,
+            arm="placebo",
+        )
+
+
+def test_unknown_arm_is_stored_as_null(store: Store):
+    _make_run(store, "r1")
+    assert store.set_run_arm("r1", "unknown") is None
+    assert store.get_run("r1")["arm"] is None
+
+
+def test_set_run_arm_is_write_once(store: Store):
+    _make_run(store, "r1")
+
+    assert store.set_run_arm("r1", "treated") == "treated"
+    # A later assignment never flips an arm a run already has.
+    assert store.set_run_arm("r1", "holdout") == "treated"
+    assert store.get_run("r1")["arm"] == "treated"
+
+
+def test_a_rerouted_beads_new_run_inherits_the_arm(store: Store):
+    """Reroute cancels the run and the scheduler claims the bead afresh under
+    a new run_id: the new row keeps the bead's arm."""
+    _claiming(store, "first")
+    store.set_run_arm("first", "holdout")
+    store.update_run("first", status=RUN_CANCELLED)
+
+    _claiming(store, "second", exclusive=True)
+
+    assert store.get_run("second")["arm"] == "holdout"
+
+
+def test_a_remediation_child_inherits_its_parents_arm(store: Store):
+    _make_run(store, "parent")
+    store.set_run_arm("parent", "treated")
+    store.create_run(
+        run_id="child",
+        bead_id="bead-child",
+        thread_id="child",
+        recipe="tdd-loop",
+        repo=Path("/repo"),
+        worktree=None,
+        branch=None,
+        log_dir=None,
+        parent_run_id="parent",
+    )
+
+    assert store.get_run("child")["arm"] == "treated"
+
+
+def test_another_beads_arm_is_never_inherited(store: Store):
+    _claiming(store, "a", bead_id="bead-a")
+    store.set_run_arm("a", "holdout")
+
+    _claiming(store, "b", bead_id="bead-b")
+
+    assert store.get_run("b")["arm"] is None
+
+
+def test_fallback_and_resume_replays_of_one_attempt_count_as_one_exposure(store: Store):
+    _make_run(store, "r1")
+    # Primary failed, fallback ran: one logical call, two ledger rows.
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a"], attempt_id="att-1")
+    _finish_exposed(store, "r1", "c2", retrieved_keys=["lesson-a"], attempt_id="att-1", usage={"chain_free": True})
+    # The run crashed after the call landed; the resumed graph replays it.
+    _finish_exposed(store, "r1", "c3", retrieved_keys=["lesson-a"], attempt_id="att-1")
+    # A genuinely new call in the same run.
+    _finish_exposed(store, "r1", "c4", retrieved_keys=["lesson-a", "lesson-b"], attempt_id="att-2")
+
+    assert store.memory_exposure() == {
+        "lesson-a": {"calls": 2, "beads": 1},
+        "lesson-b": {"calls": 1, "beads": 1},
+    }
+
+
+def test_distinct_bead_exposure_counts_each_bead_once(store: Store):
+    _make_run(store, "r1")
+    _make_run(store, "r2")
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a"], attempt_id="att-1")
+    _finish_exposed(store, "r1", "c2", retrieved_keys=["lesson-a"], attempt_id="att-2")
+    _finish_exposed(store, "r2", "c3", retrieved_keys=["lesson-a"], attempt_id="att-3")
+
+    assert store.memory_exposure() == {"lesson-a": {"calls": 3, "beads": 2}}
+
+
+def test_a_call_whose_harness_never_ran_is_not_an_exposure(store: Store):
+    _make_run(store, "r1")
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a"], attempt_id="att-1", usage={"unavailable": True})
+
+    assert store.memory_exposure() == {}
+
+
+def test_rows_without_an_attempt_id_each_count_once(store: Store):
+    _make_run(store, "r1")
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a"])
+    _finish_exposed(store, "r1", "c2", retrieved_keys=["lesson-a"])
+
+    assert store.memory_exposure() == {"lesson-a": {"calls": 2, "beads": 1}}
+
+
+def test_memory_exposure_filters_by_repo(store: Store):
+    _make_run(store, "r1", repo="/repo-a")
+    _make_run(store, "r2", repo="/repo-b")
+    _finish_exposed(store, "r1", "c1", retrieved_keys=["lesson-a"], attempt_id="att-1")
+    _finish_exposed(store, "r2", "c2", retrieved_keys=["lesson-b"], attempt_id="att-2")
+
+    assert store.memory_exposure(repo=Path("/repo-a")) == {"lesson-a": {"calls": 1, "beads": 1}}

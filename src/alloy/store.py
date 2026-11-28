@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 from alloy.events import (
     EVENT_CANCELLED,
@@ -140,6 +140,14 @@ CREATE TABLE IF NOT EXISTS check_cache (
 );
 """
 
+ARM_HOLDOUT = "holdout"
+ARM_TREATED = "treated"
+ARM_UNKNOWN = "unknown"
+"""A run's memory-holdout arm (alloy-cgf.10). `runs.arm` stores only the two
+known arms; NULL is `unknown` (every run before the column, and every run
+while no holdout assigns one)."""
+RUN_ARMS = (ARM_HOLDOUT, ARM_TREATED)
+
 # scheduler_meta keys (alloy-4ef.19)
 META_FINISHED_RUNS_SINCE_REVIEW = "finished_runs_since_last_review"
 META_LAST_MEMORY_REVIEW_DAY = "last_memory_review_day"
@@ -192,10 +200,18 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "base_commit": "TEXT",  # where this run's diff starts (alloy-vrh.4)
         "committed_sha": "TEXT",  # set only once commit_wip has actually run; "none" means nothing to commit
         "cheap_agent_calls": "INTEGER NOT NULL DEFAULT 0",  # counted calls of limits.cheap_roles
+        "arm": "TEXT",  # memory holdout arm, holdout|treated; NULL = unknown (alloy-cgf.10)
     },
     "agent_calls": {
         "structured_json": "TEXT",  # the raw structured output, e.g. the judge's verdict
         "prefix_hash": "TEXT",  # sha256 of the prompt's stable layers (alloy-4ef.6)
+        # alloy-cgf.10: JSON list of the lesson keys the prompt carried; NULL =
+        # unknown (legacy row, or no retrieval), '[]' = known to carry none.
+        "retrieved_keys": "TEXT",
+        # One logical call (primary, fallbacks, timeout resumes, and a resume's
+        # replay of it) shares this id, so exposure counts it once. NULL on
+        # rows from before the column: each such row is its own attempt.
+        "attempt_id": "TEXT",
     },
     "runner_breaker": {
         # Which window blocks the harness (5h/weekly/month/unknown) and where
@@ -251,13 +267,19 @@ class Store:
         log_dir: Path | None,
         parent_run_id: str | None = None,
         base_commit: str | None = None,
+        arm: str | None = None,
     ) -> None:
+        """`arm` defaults to the one the bead's earlier run (or the remediation
+        parent) already has, so a reroute or child keeps its arm; see
+        `_inherited_arm`."""
+        arm = _arm_value(arm)
         now = utcnow().isoformat()
         with self.connect() as conn:
+            arm = arm or _inherited_arm(conn, bead_id, parent_run_id)
             conn.execute(
                 "INSERT INTO runs (run_id, bead_id, thread_id, recipe, repo, worktree, branch,"
-                " status, stage, started_at, updated_at, log_dir, pid, parent_run_id, base_commit)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " status, stage, started_at, updated_at, log_dir, pid, parent_run_id, base_commit, arm)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     bead_id,
@@ -274,6 +296,7 @@ class Store:
                     os.getpid(),
                     parent_run_id,
                     base_commit,
+                    arm,
                 ),
             )
 
@@ -291,6 +314,7 @@ class Store:
         parent_run_id: str | None = None,
         base_commit: str | None = None,
         exclusive: bool = False,
+        arm: str | None = None,
     ) -> None:
         """A run row that exists before bd has been asked to claim the bead.
 
@@ -310,7 +334,11 @@ class Store:
         already-`implementing` bead (a takeover) both pass
         `--if-status implementing`, so only a local check-and-insert in one
         transaction can stop the second from executing beside the first.
+
+        `arm` is inherited as in `create_run`: a reroute's fresh claim keeps
+        the bead's arm.
         """
+        arm = _arm_value(arm)
         now = utcnow().isoformat()
         with self.connect() as conn:
             if exclusive:
@@ -322,10 +350,11 @@ class Store:
                     live = _pid_alive(row["pid"]) and row["pid"] != os.getpid()
                     if row["status"] == RUN_CLAIMING or live:
                         raise ActiveRunExists(dict(row))
+            arm = arm or _inherited_arm(conn, bead_id, parent_run_id)
             conn.execute(
                 "INSERT INTO runs (run_id, bead_id, thread_id, recipe, repo, worktree, branch,"
-                " status, stage, started_at, updated_at, log_dir, pid, parent_run_id, base_commit)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " status, stage, started_at, updated_at, log_dir, pid, parent_run_id, base_commit, arm)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     bead_id,
@@ -342,8 +371,22 @@ class Store:
                     os.getpid(),
                     parent_run_id,
                     base_commit,
+                    arm,
                 ),
             )
+
+    def set_run_arm(self, run_id: str, arm: str | None) -> str | None:
+        """Assign the run's memory-holdout arm once; the arm it ends up with.
+
+        Write-once: a run that already has an arm keeps it, so a resume (same
+        row) or a repeated assignment never moves it to the other arm.
+        `unknown`/None writes nothing."""
+        value = _arm_value(arm)
+        with self.connect() as conn:
+            if value is not None:
+                conn.execute("UPDATE runs SET arm = ? WHERE run_id = ? AND arm IS NULL", (value, run_id))
+            row = conn.execute("SELECT arm FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return row["arm"] if row else None
 
     def discard_claiming_run(self, run_id: str) -> None:
         """The bd claim was lost: nothing else can reference this row yet."""
@@ -961,7 +1004,12 @@ class Store:
         role: str,
         iteration: int,
         result: AgentResult,
+        retrieved_keys: Sequence[str] | None = None,
+        attempt_id: str | None = None,
     ) -> None:
+        """Move the call into the ledger. `retrieved_keys` are the lesson keys
+        its prompt carried (None: unknown, written as NULL); `attempt_id` names
+        the logical call it belongs to (see `memory_exposure`)."""
         record = AgentCallRecord(
             run_id=run_id,
             bead_id=bead_id,
@@ -986,7 +1034,8 @@ class Store:
             conn.execute(
                 "INSERT INTO agent_calls (run_id, bead_id, role, runner, model, prompt_hash,"
                 " prefix_hash, started_at, ended_at, duration_s, exit_code, ok, usage_json,"
-                " log_path, iteration, structured_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " log_path, iteration, structured_json, retrieved_keys, attempt_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     record.run_id,
                     record.bead_id,
@@ -1004,6 +1053,8 @@ class Store:
                     record.log_path,
                     record.iteration,
                     json.dumps(result.structured) if result.structured is not None else None,
+                    json.dumps(list(retrieved_keys)) if retrieved_keys is not None else None,
+                    attempt_id,
                 ),
             )
             usage = result.usage or {}
@@ -1018,6 +1069,32 @@ class Store:
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM agent_calls WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    def memory_exposure(self, repo: Path | str | None = None) -> dict[str, dict[str, int]]:
+        """Per lesson key: `calls`, the logical calls whose prompt carried it,
+        and `beads`, the distinct beads it was shown in.
+
+        A call chain (primary plus fallbacks), its timeout resumes and a
+        resume's replay of it share one `attempt_id` and count once; a row
+        without one (older than the column) counts on its own. Rows whose
+        harness never ran (`unavailable`) showed nothing to anyone, and rows
+        with NULL `retrieved_keys` are unknown, not empty: neither counts."""
+        query = (
+            "SELECT key.value AS lesson,"
+            " COUNT(DISTINCT COALESCE(agent_calls.attempt_id, 'row:' || agent_calls.id)) AS calls,"
+            " COUNT(DISTINCT agent_calls.bead_id) AS beads"
+            " FROM agent_calls, json_each(agent_calls.retrieved_keys) AS key"
+            " WHERE agent_calls.retrieved_keys IS NOT NULL"
+            " AND COALESCE(json_extract(agent_calls.usage_json, '$.unavailable'), 0) = 0"
+        )
+        params: tuple[Any, ...] = ()
+        if repo is not None:
+            query += " AND agent_calls.run_id IN (SELECT run_id FROM runs WHERE repo = ?)"
+            params = (str(repo),)
+        query += " GROUP BY key.value ORDER BY key.value"
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return {row["lesson"]: {"calls": int(row["calls"]), "beads": int(row["beads"])} for row in rows}
 
     def call_count(self, run_id: str, *, include_children: bool = False, cheap: bool = False) -> int:
         """Agent calls made by the run; with `include_children`, also those of
@@ -1215,6 +1292,30 @@ def _breaker_entry(row: sqlite3.Row) -> dict[str, Any]:
         "checked_at": col("checked_at"),
         "next_probe_at": col("next_probe_at"),
     }
+
+
+def _arm_value(arm: str | None) -> str | None:
+    """The `runs.arm` value for `arm`: a known arm, or None for unknown."""
+    if arm is None or arm == ARM_UNKNOWN:
+        return None
+    if arm not in RUN_ARMS:
+        raise ValueError(f"unknown run arm {arm!r}; expected one of {', '.join((*RUN_ARMS, ARM_UNKNOWN))}")
+    return arm
+
+
+def _inherited_arm(conn: sqlite3.Connection, bead_id: str, parent_run_id: str | None) -> str | None:
+    """The arm a new run starts with: its remediation parent's, else the one
+    the bead's latest earlier run has (a reroute cancels the run and the next
+    claim makes a new row). None when neither has one."""
+    if parent_run_id is not None:
+        row = conn.execute("SELECT arm FROM runs WHERE run_id = ?", (parent_run_id,)).fetchone()
+        if row is not None and row["arm"] is not None:
+            return row["arm"]
+    row = conn.execute(
+        "SELECT arm FROM runs WHERE bead_id = ? AND arm IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        (bead_id,),
+    ).fetchone()
+    return row["arm"] if row is not None else None
 
 
 def _ensure_columns(conn: sqlite3.Connection, migrations: dict[str, dict[str, str]]) -> None:

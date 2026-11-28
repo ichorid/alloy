@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from alloy import jobs
 from alloy.beads import META_COMPLEXITY_ESTIMATED, META_STAGE, Bead, BeadsClient
@@ -33,6 +33,7 @@ from alloy.models import (
     ProjectSnapshot,
     RunnerUnavailable,
     is_unavailable,
+    prompt_hash,
     timed_out,
     utcnow,
 )
@@ -109,6 +110,7 @@ class RunContext:
         iteration: int = 0,
         resume_session: str | None = None,
         fork_session: str | None = None,
+        retrieved_keys: Sequence[str] | None = None,
     ) -> AgentResult:
         """Run one harness, always inside this task's worktree, always recorded.
 
@@ -119,7 +121,17 @@ class RunContext:
         `resume_session` continues an earlier session of the primary runner;
         `fork_session` branches a new session off one. A fallback is a
         different harness and can do neither, so it always starts cold.
+
+        `retrieved_keys` are the lesson keys the prompt carries (None: no
+        retrieval, recorded as unknown). Every ledger row of this one logical
+        call -- fallbacks and timeout resumes included -- carries them and the
+        same `attempt_id`, which is derived from the run, role, iteration and
+        prompt, so a resume's replay of the call gets the same one too.
         """
+        exposure = {
+            "retrieved_keys": retrieved_keys,
+            "attempt_id": attempt_identity(self.run_id, role, iteration, prompt),
+        }
         # Runner circuit breaker: a harness that recently reported a usage,
         # spend or rate limit is skipped -- no ledger row, no budget -- and
         # the chain goes straight to its fallback. The last spec of the chain
@@ -145,6 +157,7 @@ class RunContext:
             iteration=iteration,
             resume_session=resume_session,
             fork_session=fork_session,
+            exposure=exposure,
         )
         # The primary and its fallbacks are one logical call: only the first
         # attempt that actually ran spends the run's agent-call budget.
@@ -180,6 +193,7 @@ class RunContext:
                 iteration=iteration,
                 resume_session=None,
                 chain_free=counted,
+                exposure=exposure,
             )
             counted = counted or not is_unavailable(result)
         return result
@@ -195,6 +209,7 @@ class RunContext:
         resume_session: str | None,
         fork_session: str | None = None,
         chain_free: bool = False,
+        exposure: Mapping[str, Any] | None = None,
     ) -> AgentResult:
         """One attempt of `spec`; a call Alloy stopped at the role's time limit
         then continues its own session (`limits.timeout_resumes` times, 1 by
@@ -215,6 +230,7 @@ class RunContext:
             resume_session=resume_session,
             fork_session=fork_session,
             chain_free=chain_free,
+            exposure=exposure,
         )
         limits = getattr(self.recipe, "limits", None)
         allowed = getattr(limits, "timeout_resumes", 0) if limits is not None else 0
@@ -239,6 +255,7 @@ class RunContext:
                 iteration=iteration,
                 resume_session=result.session_id,
                 chain_free=True,
+                exposure=exposure,
             )
         return result
 
@@ -500,6 +517,7 @@ class RunContext:
         resume_session: str | None = None,
         fork_session: str | None = None,
         chain_free: bool = False,
+        exposure: Mapping[str, Any] | None = None,
     ) -> AgentResult:
         """One harness invocation, visible in `inflight_calls` while it runs
         and moved into `agent_calls` in the same transaction when it ends."""
@@ -565,6 +583,7 @@ class RunContext:
                 role=role,
                 iteration=iteration,
                 result=result,
+                **(exposure or {}),
             )
             finished = True
         finally:
@@ -944,6 +963,13 @@ def _record_session(result: AgentResult, resume_session: str | None, fork_sessio
         result.usage["forked_from"] = fork_session
     if result.session_id:
         result.usage["session_id"] = result.session_id
+
+
+def attempt_identity(run_id: str, role: str, iteration: int, prompt: str) -> str:
+    """The stable id of one logical agent call (alloy-cgf.10): the same run,
+    role, iteration and prompt name the same call, whether it is a fallback,
+    a timeout resume or a resume's replay of a node that already ran it."""
+    return prompt_hash(f"{run_id}\0{role}\0{iteration}\0{prompt}")
 
 
 def timeout_resume_prompt(spec: RoleSpec) -> str:

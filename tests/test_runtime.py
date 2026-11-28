@@ -10,6 +10,7 @@ with distinct `call_id`s, and that a raised exception (including
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -386,3 +387,47 @@ async def test_primary_plus_fallback_chain_counts_as_one_agent_call(ctx_factory)
     assert len(ctx.store.agent_calls(ctx.run_id)) == 2
     assert ctx.store.call_count(ctx.run_id) == 1
     assert ctx.store.get_run(ctx.run_id)["agent_calls"] == 1
+
+
+# -- alloy-cgf.10: retrieved keys and a stable attempt identity -----------
+
+
+async def test_a_call_without_retrieved_keys_records_null_exposure(ctx_factory):
+    ctx = ctx_factory(_StaticRegistry(RecordingRunner("codex")))
+
+    await ctx.call("implement", RoleSpec.parse({"runner": "codex"}), "prompt")
+
+    row = ctx.store.agent_calls(ctx.run_id)[0]
+    assert row["retrieved_keys"] is None
+    assert row["attempt_id"]
+
+
+async def test_fallback_attempts_share_one_attempt_id_and_the_retrieved_keys(ctx_factory):
+    primary = RecordingRunner("codex", ok=False)
+    fallback = RecordingRunner("claude-write")
+    ctx = ctx_factory(_MappedRegistry({"codex": primary, "claude-write": fallback}))
+    spec = RoleSpec.parse({"runner": "codex", "fallback": {"runner": "claude-write", "model": "fable"}})
+
+    await ctx.call("implement", spec, "prompt", retrieved_keys=["lesson-a"])
+
+    rows = ctx.store.agent_calls(ctx.run_id)
+    assert len(rows) == 2
+    assert rows[0]["attempt_id"] == rows[1]["attempt_id"]
+    assert [json.loads(row["retrieved_keys"]) for row in rows] == [["lesson-a"], ["lesson-a"]]
+    assert ctx.store.memory_exposure() == {"lesson-a": {"calls": 1, "beads": 1}}
+
+
+async def test_a_replayed_call_keeps_its_attempt_id_and_a_new_call_gets_another(ctx_factory):
+    """A resume replays the interrupted node: same run, role, iteration and
+    prompt, so the same identity; a different iteration is a new call."""
+    ctx = ctx_factory(_StaticRegistry(RecordingRunner("codex")))
+    spec = RoleSpec.parse({"runner": "codex"})
+
+    await ctx.call("implement", spec, "prompt", iteration=1, retrieved_keys=["lesson-a"])
+    await ctx.call("implement", spec, "prompt", iteration=1, retrieved_keys=["lesson-a"])
+    await ctx.call("implement", spec, "prompt", iteration=2, retrieved_keys=["lesson-a"])
+
+    first, replay, later = ctx.store.agent_calls(ctx.run_id)
+    assert first["attempt_id"] == replay["attempt_id"]
+    assert later["attempt_id"] != first["attempt_id"]
+    assert ctx.store.memory_exposure() == {"lesson-a": {"calls": 2, "beads": 1}}
