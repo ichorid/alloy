@@ -159,6 +159,7 @@ memory:
   review_batching: false
   quarantine: false
   lesson_metadata: false
+  harvest_bounded: false
 roles:
   harvest:         {runner: claude, model: sonnet}
   memory_reviewer: {runner: claude, model: sonnet}
@@ -167,8 +168,8 @@ roles:
 The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
-0..100. Of them only `quarantine`, `lesson_metadata`, `review_batching` and
-`harvest_write_guard` change behaviour so far.
+0..100. Of them only `quarantine`, `lesson_metadata`, `review_batching`,
+`harvest_write_guard`, `harvest_bounded` and `retrieval` change behaviour so far.
 
 `review_batching: true` (memory-lifecycle P1.1) makes the review see the
 whole store. Instead of one prompt clipped to 12,000 characters, every
@@ -228,6 +229,19 @@ a human, and no lesson metadata is recorded. No text-similarity test waives
 this, so a negated or reworded lesson is never applied automatically. The
 harvest prompt gets one paragraph saying so. Off, the prompt and writes are
 as before.
+
+`harvest_bounded: true` (memory-lifecycle P1.3) bounds the harvest input.
+At run start Alloy picks, with the retrieval selector (scored against the
+bead's own text and the paths it names; metadata roles do not filter), at
+most 8 lessons and records their keys in graph state
+(`memory_harvest_keys`). The harvest prompt then lists every recorded lesson
+key under `## Recorded lesson keys` and only those 8 bodies under
+`## Relevant existing lessons`, plus one paragraph saying a lesson whose
+text is not shown must not be refined. A lesson not shown counts as not seen
+by `harvest_write_guard`, so a write to it becomes a proposal. It does not
+depend on `retrieval.enabled` or the holdout arm. A run or checkpoint
+without the recorded selection gets the legacy prompt with every body. Off,
+the prompt is as before.
 
 `quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
 memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,

@@ -110,15 +110,15 @@ def retrieve(
     memory: ProjectMemory,
     brief: str,
     paths: Iterable[str],
-    role: str,
+    role: str | None,
     k: int,
     max_chars: int,
     min_score: float,
 ) -> list[RetrievedLesson]:
     """At most ``k`` lessons for ``role``, best score first (ties by key),
     each scoring above zero and at least ``min_score``, whose rendered block
-    fits ``max_chars``; a lesson that does not fit is skipped. A pure
-    function of its arguments."""
+    fits ``max_chars``; a lesson that does not fit is skipped. ``role`` None
+    ignores metadata roles. A pure function of its arguments."""
     from alloy.memory_meta import body_version, lesson_metadata
 
     meta = lesson_metadata(memory)
@@ -140,7 +140,7 @@ def retrieve(
     scored: list[RetrievedLesson] = []
     for key in sorted(candidates):
         lesson_meta = meta.get(key)
-        if lesson_meta is not None and lesson_meta.roles and role not in lesson_meta.roles:
+        if role is not None and lesson_meta is not None and lesson_meta.roles and role not in lesson_meta.roles:
             continue
         hits = sum(1 / frequency[word] for word in words[key] & query)
         score = hits / (hits + 2)
@@ -160,6 +160,20 @@ def retrieve(
             continue
         chosen.append(lesson)
     return chosen
+
+
+HARVEST_LESSON_K = 8
+"""``memory.harvest_bounded``: lesson bodies the harvest prompt carries."""
+HARVEST_LESSON_MAX_CHARS = 8000
+
+
+def harvest_selection(memory: ProjectMemory, brief: str) -> list[str]:
+    """The keys of the at most ``HARVEST_LESSON_K`` lessons most relevant to
+    ``brief`` (and the paths it names) whose bodies the harvest prompt shows
+    (``memory.harvest_bounded``). Metadata roles do not filter: harvest may
+    refine a lesson meant for any role."""
+    picked = retrieve(memory, brief, brief_paths(brief), None, HARVEST_LESSON_K, HARVEST_LESSON_MAX_CHARS, 0.0)
+    return [lesson.key for lesson in picked]
 
 
 def _render(lessons: Iterable[RetrievedLesson | tuple[str, str]]) -> str:

@@ -22,6 +22,9 @@ class TddState(TypedDict, total=False):
     memory_retrieval: dict[str, Any] | None
     """memory.retrieval (alloy.memory_retrieval): the run's lesson selection,
     fixed at run start; absent (older checkpoints, retrieval off) = legacy."""
+    memory_harvest_keys: list[str]
+    """memory.harvest_bounded: the lessons whose bodies harvest is shown,
+    fixed at run start; absent (older checkpoints, switch off) = every body."""
     complexity: str
     complexity_source: str
     retries_on_tier: int
@@ -124,6 +127,7 @@ class FastTrackState(TypedDict, total=False):
     memory_lessons: dict[str, str]
     memory_regressions: dict[str, str]
     memory_retrieval: dict[str, Any] | None  # as TddState.memory_retrieval
+    memory_harvest_keys: list[str]  # as TddState.memory_harvest_keys
 
     iteration: int
     consiliums: int

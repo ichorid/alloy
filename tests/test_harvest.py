@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
 from test_memory_meta import FakeBeads
+from test_memory_retrieval import LESSONS as RETRIEVAL_LESSONS
+from test_memory_retrieval import _ctx as _retrieval_ctx
+from test_memory_retrieval import fake_workflow  # noqa: F401  (fixture)
 
 from alloy.config import ConfigError, MemorySpec
 from alloy.memory_meta import (
@@ -16,11 +20,19 @@ from alloy.memory_meta import (
     UNKNOWN_META,
     body_version,
     lesson_metadata,
+    make_lesson_meta,
     parse_lesson_sidecar,
+    render_lesson_sidecar,
 )
-from alloy.models import HarvestAnswer, HarvestMetaAnswer, Outcome, ProjectMemory
-from alloy.recipes import workflow_nodes
-from alloy.recipes.role_prompts import HARVEST_STATIC, HARVEST_WRITE_GUARD_NOTE, harvest_prompt
+from alloy.memory_retrieval import HARVEST_LESSON_K, harvest_selection
+from alloy.models import HarvestAnswer, HarvestMetaAnswer, Outcome, ProjectMemory, with_provenance
+from alloy.recipes import fast_track, tdd_loop, workflow_nodes
+from alloy.recipes.role_prompts import (
+    HARVEST_BOUNDED_NOTE,
+    HARVEST_STATIC,
+    HARVEST_WRITE_GUARD_NOTE,
+    harvest_prompt,
+)
 
 LESSON_TEXT = "Run the targeted slugify test before the suite."
 
@@ -338,3 +350,142 @@ def test_harvest_node_passes_the_guard_to_the_prompt(monkeypatch, enabled):
     node = workflow_nodes._make_node_harvest(ctx, lambda state, answer: None)
     asyncio.run(node({"iteration": 2}))
     assert (HARVEST_WRITE_GUARD_NOTE in seen["prompt"]) is enabled
+
+
+# -- bounded harvest input (alloy-cgf.12, plan P1.3, ``memory.harvest_bounded``) --
+
+DAY_HARVEST = date(2026, 11, 20)
+BRIEF = "# alloy-z: fix slugify\n\nslugify drops unicode; touch src/mypkg/slug.py."
+
+
+def _many_lessons(count: int = 30) -> dict[str, str]:
+    """``count`` lessons of ~300 characters; the ``slugify`` ones match BRIEF."""
+    raw = {}
+    for index in range(count):
+        topic = "slugify unicode" if index < 10 else f"docker layer{index} cache"
+        raw[f"alloy:lesson:l{index:02d}"] = with_provenance(
+            f"{topic} lesson {index}: " + "padding words here " * 15, "run-0", "alloy-0", DAY_HARVEST
+        )
+    return raw
+
+
+def test_harvest_bounded_switch_defaults_off_and_is_strict():
+    assert MemorySpec().harvest_bounded is False
+    assert MemorySpec.parse({}).harvest_bounded is False
+    assert MemorySpec.parse({"harvest_bounded": True}).harvest_bounded is True
+    with pytest.raises(ConfigError):
+        MemorySpec.parse({"harvest_bounded": "yes"})
+
+
+def test_harvest_lesson_k_is_eight():
+    assert HARVEST_LESSON_K == 8
+
+
+def test_harvest_selection_takes_at_most_k_relevant_lessons():
+    memory = ProjectMemory.from_raw(_many_lessons(), MemorySpec(max_items=100, max_chars=100_000))
+    picked = harvest_selection(memory, BRIEF)
+    assert len(picked) == HARVEST_LESSON_K
+    assert all(int(key[-2:]) < 10 for key in picked)
+    assert harvest_selection(memory, BRIEF) == picked
+
+
+def test_harvest_selection_ignores_metadata_roles():
+    raw = {
+        "alloy:lesson:slugify": with_provenance(STORED, "run-0", "alloy-0", DAY_HARVEST),
+        LESSON_META_KEY: render_lesson_sidecar(
+            {
+                "alloy:lesson:slugify": make_lesson_meta(
+                    kind="pitfall", paths=[], roles=["implement"], enforceable=False, body=STORED, at=DAY_HARVEST
+                )
+            }
+        ),
+    }
+    memory = ProjectMemory.from_raw(raw, MemorySpec())
+    assert harvest_selection(memory, "slugify test suite") == ["alloy:lesson:slugify"]
+
+
+def test_bounded_prompt_lists_every_key_but_only_selected_bodies():
+    lessons = {key: f"body of {key}" for key in ("alloy:lesson:a", "alloy:lesson:b", "alloy:lesson:c")}
+    prompt = harvest_prompt(
+        "evidence", existing_lessons={"alloy:lesson:b": lessons["alloy:lesson:b"]}, lesson_keys=sorted(lessons)
+    )
+    for key in lessons:
+        assert key in prompt
+    assert "body of alloy:lesson:b" in prompt
+    assert "body of alloy:lesson:a" not in prompt and "body of alloy:lesson:c" not in prompt
+    assert HARVEST_BOUNDED_NOTE in prompt
+    legacy = harvest_prompt("evidence", existing_lessons=lessons)
+    assert HARVEST_BOUNDED_NOTE not in legacy
+    assert harvest_prompt("evidence", existing_lessons=lessons, lesson_keys=None) == legacy
+
+
+def _node_prompt(monkeypatch, state, *, bounded: bool, guard: bool = False) -> str:
+    seen = {}
+
+    async def fake_classify(ctx, role, spec, prompt, *, model_cls, default, iteration=0):
+        seen["prompt"] = prompt
+        return default
+
+    monkeypatch.setattr(workflow_nodes, "classify", fake_classify)
+    monkeypatch.setattr(workflow_nodes, "_evidence_packet", lambda state, ctx, diff: "evidence")
+    ctx = SimpleNamespace(
+        recipe=SimpleNamespace(
+            memory=MemorySpec(harvest_bounded=bounded, harvest_write_guard=guard), role=lambda name: None
+        ),
+        diff=lambda: "",
+    )
+    asyncio.run(workflow_nodes._make_node_harvest(ctx, lambda state, answer: None)(state))
+    return seen["prompt"]
+
+
+def test_harvest_node_bounded_prompt_is_smaller(monkeypatch):
+    memory = ProjectMemory.from_raw(_many_lessons(), MemorySpec(max_items=100, max_chars=100_000))
+    lessons = tdd_loop.existing_lessons(memory)
+    selected = harvest_selection(memory, BRIEF)
+    legacy = _node_prompt(monkeypatch, {"iteration": 2, "memory_lessons": lessons}, bounded=False)
+    bounded = _node_prompt(
+        monkeypatch,
+        {"iteration": 2, "memory_lessons": lessons, "memory_harvest_keys": selected},
+        bounded=True,
+    )
+    assert all(key in bounded for key in lessons)
+    assert sum(body in bounded for body in lessons.values()) == len(selected) == HARVEST_LESSON_K
+    assert all(body in legacy for body in lessons.values())
+    assert len(bounded) < len(legacy) / 2
+
+
+def test_harvest_node_without_selection_in_state_is_legacy(monkeypatch):
+    lessons = {"alloy:lesson:a": "b"}
+    legacy = _node_prompt(monkeypatch, {"iteration": 2, "memory_lessons": lessons}, bounded=False)
+    assert _node_prompt(monkeypatch, {"iteration": 2, "memory_lessons": lessons}, bounded=True) == legacy
+
+
+def test_guarded_write_to_a_key_not_shown_becomes_a_proposal():
+    beads = NoteBeads({LESSON_KEY: _stored()})
+    state = {**_seen_state(), "memory_harvest_keys": []}
+    new = STORED + " Also lint."
+    _harvest(beads, state, _lesson(new))
+    assert beads.store[LESSON_KEY] == _stored()
+    assert _proposal(beads)["new_content"] == new
+
+
+def test_guarded_write_to_a_shown_key_is_written():
+    beads = NoteBeads({LESSON_KEY: _stored()})
+    state = {**_seen_state(), "memory_harvest_keys": [LESSON_KEY]}
+    new = STORED + " Also lint."
+    _harvest(beads, state, _lesson(new))
+    assert beads.store[LESSON_KEY].startswith(new + " [alloy run=run-2")
+
+
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_initial_state_records_the_harvest_selection_only_when_on(project, alloy_home, tmp_path, fake_workflow, graph):  # noqa: F811
+    fake_workflow.configure({}, memories=RETRIEVAL_LESSONS)
+    off = graph.initial_state(_retrieval_ctx(project, alloy_home, tmp_path, fake_workflow, memory=MemorySpec()))
+    assert "memory_harvest_keys" not in off
+    on = graph.initial_state(
+        _retrieval_ctx(
+            project, alloy_home, tmp_path, fake_workflow, memory=MemorySpec(harvest_bounded=True), run_id="r-2"
+        )
+    )
+    assert on["memory_harvest_keys"] == ["alloy:lesson:slugify-spaces"]
+    assert "memory_retrieval" not in on

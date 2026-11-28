@@ -345,7 +345,7 @@ class RetrievalSpec:
         )
 
 
-_MEMORY_SWITCHES = ("harvest_write_guard", "review_batching", "quarantine", "lesson_metadata")
+_MEMORY_SWITCHES = ("harvest_write_guard", "review_batching", "quarantine", "lesson_metadata", "harvest_bounded")
 """Memory-lifecycle switches under `memory:`; each defaults to false (legacy)."""
 
 
@@ -368,6 +368,9 @@ class MemorySpec:
     lesson_metadata: bool = False
     """P2.1: harvest classifies each repo lesson (kind, paths, roles,
     enforceable) into the ``alloy:meta:lessons`` sidecar."""
+    harvest_bounded: bool = False
+    """P1.3: harvest sees every lesson key but only the bodies of at most
+    ``HARVEST_LESSON_K`` lessons the retrieval selector picks at run start."""
 
     @classmethod
     def parse(cls, raw: dict[str, Any] | None) -> "MemorySpec":

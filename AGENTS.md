@@ -251,6 +251,10 @@ lesson only if the agent was shown its body, the body is unchanged at write
 time and the new text keeps it and adds to it. Any other change, or a lost
 race, is stored as `alloy:review:proposal:<key>` instead.
 
+With `memory.harvest_bounded: true` the harvest prompt lists every lesson key
+but shows the text of only the 8 lessons most relevant to the bead, picked
+once at run start by the retrieval selector; off, it shows every body.
+
 With `memory.retrieval: {enabled: true, k, max_chars, min_score}` each run
 picks, once at start, the lessons most relevant to the bead's own text (and
 the paths it names) for each worker role, stores that selection before any

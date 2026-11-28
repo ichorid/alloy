@@ -959,6 +959,14 @@ stored as a proposal for the memory review instead."""
 """Appended to the harvest instructions with ``memory.harvest_write_guard`` on."""
 
 
+HARVEST_BOUNDED_NOTE = """
+
+Every recorded lesson key is listed, but only the lessons most relevant to this
+task are shown with their text. Do not refine a lesson whose text is not shown;
+choose a new key instead."""
+"""Appended to the harvest instructions with ``memory.harvest_bounded`` on."""
+
+
 def harvest_prompt(
     evidence: str,
     *,
@@ -966,17 +974,26 @@ def harvest_prompt(
     existing_lessons: dict[str, str] | None = None,
     lesson_metadata: bool = False,
     write_guard: bool = False,
+    lesson_keys: list[str] | None = None,
 ) -> str:
+    """``lesson_keys`` None: ``existing_lessons`` is every lesson (legacy).
+    Otherwise (``memory.harvest_bounded``) ``lesson_keys`` is every recorded
+    key and ``existing_lessons`` only the bodies shown."""
     lessons = "\n".join(f"- {key}: {body}" for key, body in sorted((existing_lessons or {}).items()))
     guidance = human_note.strip()
-    volatile = (
-        f"{evidence}\n\n"
-        + (f"## Human guidance\n{guidance}\n\n" if guidance else "")
-        + f"## Existing repository lessons\n{lessons or '(none)'}"
-    )
+    if lesson_keys is None:
+        lesson_section = f"## Existing repository lessons\n{lessons or '(none)'}"
+    else:
+        keys = "\n".join(f"- {key}" for key in sorted(lesson_keys))
+        lesson_section = (
+            f"## Recorded lesson keys\n{keys or '(none)'}\n\n## Relevant existing lessons\n{lessons or '(none)'}"
+        )
+    volatile = f"{evidence}\n\n" + (f"## Human guidance\n{guidance}\n\n" if guidance else "") + lesson_section
     static = HARVEST_META_STATIC if lesson_metadata else HARVEST_STATIC
     if write_guard:
         static += HARVEST_WRITE_GUARD_NOTE
+    if lesson_keys is not None:
+        static += HARVEST_BOUNDED_NOTE
     return assemble(static, "", "", "", volatile).text
 
 

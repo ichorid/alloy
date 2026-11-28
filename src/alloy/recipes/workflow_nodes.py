@@ -1440,14 +1440,17 @@ def _make_node_harvest(ctx, remember_lesson):
         with_meta = ctx.recipe.memory.lesson_metadata
         model_cls = HarvestMetaAnswer if with_meta else HarvestAnswer
         default = model_cls(scope="none")
+        lessons = state.get("memory_lessons") or {}
+        selected = state.get("memory_harvest_keys")
         try:
             spec = ctx.recipe.role("harvest")
             prompt = harvest_prompt(
                 _evidence_packet(state, ctx, ctx.diff()),
                 human_note=state.get("human_note", ""),
-                existing_lessons=state.get("memory_lessons") or {},
+                existing_lessons=harvest_shown_lessons(lessons, selected),
                 lesson_metadata=with_meta,
                 write_guard=ctx.recipe.memory.harvest_write_guard,
+                lesson_keys=None if not isinstance(selected, list) else sorted(lessons),
             )
         except Exception:
             log.warning("harvest skipped", exc_info=True)
@@ -1470,6 +1473,15 @@ def _make_node_harvest(ctx, remember_lesson):
     return harvest
 
 
+def harvest_shown_lessons(lessons: dict[str, str], selected: Any) -> dict[str, str]:
+    """The run-start lesson bodies the harvest prompt shows: every one in
+    ``lessons`` (legacy), or with a recorded bounded selection
+    (``memory_harvest_keys``, ``memory.harvest_bounded``) only the selected."""
+    if not isinstance(selected, list):
+        return lessons
+    return {key: lessons[key] for key in selected if key in lessons}
+
+
 def _make_node_remember_lesson(ctx):
     def remember_lesson(state: TddState, answer: HarvestAnswer) -> None:
         """Persist a repo-scoped lesson when memory is on, bd is bound, the
@@ -1488,7 +1500,8 @@ def _make_node_remember_lesson(ctx):
         if not key or not body:
             return
         today = utcnow().date()
-        if not _write_lesson(ctx, key, body, (state.get("memory_lessons") or {}).get(key), today):
+        shown = harvest_shown_lessons(state.get("memory_lessons") or {}, state.get("memory_harvest_keys"))
+        if not _write_lesson(ctx, key, body, shown.get(key), today):
             return
         try:
             ctx.beads.note(
