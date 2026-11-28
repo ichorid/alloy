@@ -54,7 +54,9 @@ path. The bead texts are authoritative where they are more precise.
    promise names with `--after`; `--attention` includes `promise-due`.
 7. **Brief** `alloy manager brief`: ledger, open promises, owner questions,
    attention events of the last 2 h with recall, decisions without `--why`
-   in the last 24 h, latest pre-compact snapshot, and the watches to re-arm
+   in the last 24 h, latest pre-compact snapshot, the manager's own memory
+   (`kind: process` lessons and `alloy:operator:*` keys, which worker
+   retrieval never offers; `project-memory.md`), and the watches to re-arm
    (the Monitor command and the two cron schedules). Bounded output; exit 0
    and print nothing when there is no `.alloy` root.
 8. **Snapshot** `alloy manager snapshot` (PreCompact hook) writes

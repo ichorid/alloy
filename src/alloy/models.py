@@ -1577,6 +1577,11 @@ def format_calibration(body: str) -> str:
 LESSON_KEY_PREFIX = f"{_MEMORY_LESSON_PREFIX}:"
 """Namespace of the repo-level lessons the harvest role writes."""
 
+OPERATOR_KEY_PREFIX = "alloy:operator:"
+"""Namespace of the operator's (manager's) own memory: how to run Alloy on
+this repository. Never retrieved for a worker role; ``alloy manager brief``
+shows it (memory-lifecycle E2)."""
+
 HARVEST_SCOPES: tuple[str, ...] = ("repo", "task", "none")
 HarvestScope = Literal["repo", "task", "none"]
 

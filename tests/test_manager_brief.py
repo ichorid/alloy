@@ -9,6 +9,7 @@ from datetime import timedelta
 import pytest
 from typer.testing import CliRunner
 
+import alloy.cli as cli_module
 from alloy.cli import app
 from alloy.engine import Engine
 from alloy.events import EventLog
@@ -24,6 +25,9 @@ def cli(monkeypatch):
         pytest.fail("The manager brief must not initialize an Engine")
 
     monkeypatch.setattr(Engine, "__init__", unexpected_engine)
+    # The manager-memory section reads `bd memories`; these tests are about
+    # the ledger and the feed (tests/test_manager_memory.py covers memory).
+    monkeypatch.setattr(cli_module, "_brief_memories", lambda repo: {})
     runner = CliRunner()
 
     def invoke(*args, stdin=None):

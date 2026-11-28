@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 from alloy.events import EVENT_HAND_LANDED, EventLog
 from alloy.manager_memory import ManagerLedger, candidates, outcome
@@ -32,3 +32,93 @@ def test_a_promise_after_a_bead_is_due_when_it_is_hand_landed(tmp_path):
     due = list(ledger.promise_due(record, stamp, announced=set()))
 
     assert [event["promise_id"] for event in due] == [promise]
+
+
+# -- E2 (alloy-cgf.15): the manager's own memory ------------------------------
+
+
+def _manager_memories():
+    from alloy.memory_meta import LESSON_META_KEY, make_lesson_meta, render_lesson_sidecar
+    from alloy.models import with_provenance
+
+    day = date(2026, 11, 20)
+    process = "reroute after two judge retries instead of resuming"
+    return {
+        "conv": "use pathlib",
+        "alloy:lesson:reroute-early": with_provenance(process, "r-1", "t-1", day),
+        "alloy:lesson:slug-pitfall": with_provenance("slugify needs NFKD first", "r-2", "t-2", day),
+        "alloy:operator:tentura-window": "restart the scheduler only\nbetween beads",
+        "alloy:meta:embed": "[]",
+        LESSON_META_KEY: render_lesson_sidecar(
+            {
+                "alloy:lesson:reroute-early": make_lesson_meta(
+                    kind="process", paths=[], roles=[], enforceable=False, body=process, at=day
+                ),
+                "alloy:lesson:slug-pitfall": make_lesson_meta(
+                    kind="pitfall", paths=[], roles=[], enforceable=False, body="slugify needs NFKD first", at=day
+                ),
+            }
+        ),
+    }
+
+
+def test_manager_memory_rows_are_process_lessons_and_operator_keys():
+    from alloy.manager_brief import manager_memory_rows
+
+    rows = manager_memory_rows(_manager_memories())
+
+    assert rows == EXPECTED_ROWS
+    assert manager_memory_rows({"conv": "x", "alloy:lesson:a": "y"}) == []
+
+
+def test_brief_shows_manager_memory_read_from_beads(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import alloy.cli as cli_module
+    from alloy.cli import app
+
+    seen = []
+
+    def memories(repo):
+        seen.append(repo)
+        return _manager_memories()
+
+    monkeypatch.setattr(cli_module, "_brief_memories", memories)
+    ledger = ManagerLedger(tmp_path / "manager-state.json")
+    ledger.add("promise", "check the landing")
+
+    stdout = CliRunner().invoke(app, ["manager", "brief", "--root", str(tmp_path)], catch_exceptions=False).stdout
+
+    lines = stdout.splitlines()
+    heading = lines.index("Manager memory")
+    assert lines[heading + 1 : heading + 3] == EXPECTED_ROWS
+    assert "slug-pitfall" not in stdout and "use pathlib" not in stdout
+    assert lines[-1] == "Memory informs; the guard decides."
+    assert len(seen) == 1
+
+
+EXPECTED_ROWS = [
+    "  alloy:lesson:reroute-early (process): reroute after two judge retries instead of resuming",
+    "  alloy:operator:tentura-window: restart the scheduler only between beads",
+]
+
+
+def test_brief_reports_unreadable_beads_memory_and_still_renders(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import alloy.cli as cli_module
+    from alloy.beads import BeadsError
+    from alloy.cli import app
+
+    def broken(repo):
+        raise BeadsError("bd memories --json failed (exit 1): locked")
+
+    monkeypatch.setattr(cli_module, "_brief_memories", broken)
+    ManagerLedger(tmp_path / "manager-state.json").add("promise", "check the landing")
+
+    stdout = CliRunner().invoke(app, ["manager", "brief", "--root", str(tmp_path)], catch_exceptions=False).stdout
+
+    lines = stdout.splitlines()
+    heading = lines.index("Manager memory")
+    assert lines[heading + 1].startswith("  Error: bd memories")
+    assert "check the landing" in stdout

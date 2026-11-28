@@ -256,6 +256,15 @@ retrieval selection stays `treated`. The holdout arm gets exactly the legacy
 memory block and no `## Retrieved lessons` block. With N 0, or retrieval off,
 no arm is assigned (`unknown`).
 
+Manager and worker memory are separate (memory-lifecycle E2). Lessons whose
+metadata says `kind: process` (how Alloy or the operator works) and every
+`alloy:operator:*` key are the manager's memory: `retrieval` never offers
+them to a worker role (the harvest input, which may refine any lesson, still
+sees process lessons), and `alloy manager brief` lists them under `Manager
+memory`, one line each (provenance stripped, at most 20), read with `bd
+memories` from the repository. The pinned block is unchanged: with
+`retrieval` off every prompt is as before.
+
 `alloy memory stats [--since T] [--json]` (memory-lifecycle P2.3) reads the
 call ledger: per lesson key, `calls` (logical calls whose prompt carried it;
 fallbacks and resume replays of one call count once) and `beads` (distinct

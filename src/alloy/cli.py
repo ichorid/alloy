@@ -1031,6 +1031,17 @@ def manager_snapshot(
     typer.echo(summary if summary is not None else "No Alloy state directory to snapshot.")
 
 
+def _brief_memories(repo: Path) -> dict[str, str]:
+    """Project memories for the brief's manager-memory section, read from the
+    Beads database ``repo`` resolves to; none when there is no database."""
+    try:
+        return bd.BeadsClient(repo=repo, timeout_s=15.0).memories()
+    except bd.BeadsError as exc:
+        if "no beads database" in str(exc):
+            return {}
+        raise
+
+
 @manager_app.command(name="brief")
 def manager_brief(
     repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption, hook: bool = HookOption
@@ -1045,7 +1056,8 @@ def manager_brief(
         typer.echo(f"Alloy state error: {exc}")
         return
     if present:
-        typer.echo(render_manager_brief(state_root))
+        beads_repo = (repo or Path.cwd()).resolve()
+        typer.echo(render_manager_brief(state_root, lambda: _brief_memories(beads_repo)))
 
 
 @manager_app.command(name="install-hooks")

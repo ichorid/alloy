@@ -541,3 +541,39 @@ async def test_fast_track_reads_the_snapshot(project, alloy_home, fake_workflow,
         assert "memory_retrieval" not in final
         for call in implements:
             assert RETRIEVAL_HEADER not in call["prompt"]
+
+
+def test_worker_retrieval_never_offers_process_lessons_or_operator_keys():
+    """E2 (alloy-cgf.15): lessons of kind ``process`` and ``alloy:operator:*``
+    keys are the manager's memory; no worker role ever retrieves them, however
+    well they match the brief."""
+    process_body = "slugify beads should be rerouted to the fast-track recipe after one judge retry"
+    lessons = {
+        **LESSONS,
+        "alloy:lesson:slugify-process": _lesson(process_body),
+        "alloy:operator:slugify-routing": _lesson("slugify helper beads go to the cheap tier"),
+        LESSON_META_KEY: render_lesson_sidecar(
+            {
+                "alloy:lesson:slugify-process": make_lesson_meta(
+                    kind="process",
+                    paths=["mypkg/*.py"],
+                    roles=["implement", "judge"],
+                    enforceable=False,
+                    body=process_body,
+                    at=DAY,
+                )
+            }
+        ),
+    }
+    memory = ProjectMemory.from_raw(lessons, ON)
+    manager_only = {"alloy:lesson:slugify-process", "alloy:operator:slugify-routing"}
+
+    for role in RETRIEVAL_ROLES:
+        keys = {lesson.key for lesson in memory.retrieve(BRIEF, brief_paths(BRIEF), role, 10, 8000, 0.0)}
+        assert not keys & manager_only, role
+        assert "alloy:lesson:slugify-spaces" in keys, role
+    snapshot = build_snapshot(memory, BRIEF, ON.retrieval)
+    assert not set(snapshot["lessons"]) & manager_only
+    for role in RETRIEVAL_ROLES:
+        block = render_retrieved(snapshot, role)
+        assert "slugify-process" not in block and "alloy:operator:" not in block

@@ -20,7 +20,9 @@ body, each weighted by 1/(number of lessons containing it), give ``h``; the
 text score is ``h / (h + 2)``. A lesson whose metadata globs
 (``alloy:meta:lessons``) match a path named in the brief gains 0.5. The score
 is capped at 1. A lesson whose metadata names roles is offered only to those
-roles. Quarantined lessons are never retrieved.
+roles. Quarantined lessons are never retrieved, and no worker role is ever
+offered the manager's memory (``manager_only``: lessons of kind ``process``
+and ``alloy:operator:*`` keys; memory-lifecycle E2).
 """
 
 from __future__ import annotations
@@ -32,10 +34,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from alloy.models import LESSON_KEY_PREFIX, quote_memory_text
+from alloy.models import LESSON_KEY_PREFIX, OPERATOR_KEY_PREFIX, quote_memory_text
 
 if TYPE_CHECKING:
     from alloy.config import RetrievalSpec
+    from alloy.memory_meta import LessonMeta
     from alloy.models import ProjectMemory
 
 log = logging.getLogger("alloy.memory_retrieval")
@@ -106,6 +109,22 @@ def _path_match(paths: Iterable[str], globs: Iterable[str]) -> bool:
     return False
 
 
+def manager_only(key: str, meta: LessonMeta | None) -> bool:
+    """Whether ``key`` is the manager's memory rather than a worker's: an
+    ``alloy:operator:*`` key, or a lesson whose metadata says ``process``."""
+    return key.startswith(OPERATOR_KEY_PREFIX) or (meta is not None and meta.kind == "process")
+
+
+def _offered(key: str, meta: LessonMeta | None, role: str | None) -> bool:
+    """Whether a worker ``role`` may see the lesson: never the manager's
+    memory, and only the roles its metadata names. ``role`` None: always."""
+    if role is None:
+        return True
+    if manager_only(key, meta):
+        return False
+    return meta is None or not meta.roles or role in meta.roles
+
+
 def retrieve(
     memory: ProjectMemory,
     brief: str,
@@ -117,8 +136,10 @@ def retrieve(
 ) -> list[RetrievedLesson]:
     """At most ``k`` lessons for ``role``, best score first (ties by key),
     each scoring above zero and at least ``min_score``, whose rendered block
-    fits ``max_chars``; a lesson that does not fit is skipped. ``role`` None
-    ignores metadata roles. A pure function of its arguments."""
+    fits ``max_chars``; a lesson that does not fit is skipped. A worker
+    ``role`` is never offered ``manager_only`` lessons; ``role`` None (the
+    harvest input) ignores metadata roles and kinds. A pure function of its
+    arguments."""
     from alloy.memory_meta import body_version, lesson_metadata
 
     meta = lesson_metadata(memory)
@@ -140,7 +161,7 @@ def retrieve(
     scored: list[RetrievedLesson] = []
     for key in sorted(candidates):
         lesson_meta = meta.get(key)
-        if role is not None and lesson_meta is not None and lesson_meta.roles and role not in lesson_meta.roles:
+        if not _offered(key, lesson_meta, role):
             continue
         hits = sum(1 / frequency[word] for word in words[key] & query)
         score = hits / (hits + 2)
