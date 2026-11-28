@@ -6,9 +6,10 @@ A hand landing is a durable operation, one per bead, with the id
     started    the row exists; the decision's identity (id, timestamp, last
                attention signature) is frozen in it
     decided    the `hand-land` decision is in the manager journal (once)
-    closed     one SQLite transaction booked the bead's active run `done`
-               (with the commit, without a `done` event) and queued the bd
-               note, stage and close in the outbox
+    closed     one SQLite transaction booked the bead's active or failed
+               run `done` (with the commit, without a `done` event) and
+               queued the bd note, stage and close in the outbox, each
+               fenced on the bd owner the landing started with (none too)
     reconciled the outbox is delivered, bd says closed, and the one
                `hand-landed` event is in the feed
 
@@ -17,16 +18,24 @@ left. The next `alloy manager land`, `alloy reconcile --apply` or scheduler
 start finishes an unfinished operation, also after the bead is closed. A
 repeat call on a finished operation is a no-op. Nothing is inferred from a
 `bd close` or from commit messages without this command.
+
+Claims and landings exclude each other in the store: a claim is refused
+while the bead has an unfinished landing, and a landing is refused when a
+run appeared after its validation read. Finishers hold one lock, and the
+decision and the `hand-landed` event are written once per operation id,
+fsynced, with a failed write stopping the operation short of `reconciled`.
 """
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import re
 import subprocess
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from alloy import beads as bd
 from alloy.engine import Engine, EngineError
@@ -44,7 +53,7 @@ from alloy.store import (
     RUN_FAILED,
     RUN_RUNNING,
     RUN_WAITING_HUMAN,
-    TERMINAL_RUN_STATUSES,
+    LandingRaced,
 )
 
 log = logging.getLogger("alloy.hand_land")
@@ -56,10 +65,13 @@ STATE_RECONCILED = LANDING_RECONCILED
 
 ACTION = "hand-land"
 DECISIONS_FILE = "manager-decisions.jsonl"
+LOCK_FILE = "hand-land.lock"
 
 _OPEN_STATUSES = (bd.STATUS_READY, "in_progress")
 _LANDABLE_RUNS = (RUN_WAITING_HUMAN, RUN_FAILED, RUN_RUNNING, RUN_CLAIMING)
 _ACTIVE_RUNS = (RUN_WAITING_HUMAN, RUN_RUNNING, RUN_CLAIMING)
+# Runs a landing settles `done`: the active ones and a failed one.
+_SETTLED_RUNS = (*_ACTIVE_RUNS, RUN_FAILED)
 _CLOSABLE = [
     bd.STATUS_READY,
     "in_progress",
@@ -93,21 +105,28 @@ def land(engine: Engine, bead_id: str, *, why: str, commit: str | None = None) -
     if existing is not None:
         return _repeat(engine, existing, commit)
 
+    # Read before validating: a claim that lands after this read is a run
+    # `start_landing` does not know, and refuses the landing over.
+    known_runs = [record["run_id"] for record in engine.store.runs_for_bead(bead_id)]
     bead = engine.beads.show(bead_id)
     run = _eligible_run(engine, bead)
     sha = _resolve_commit(engine.repo, bead_id, commit)
     pending = DecisionLog(_journal_path(engine)).capture(bead_id, engine.store.events)
     op_id = f"{bead_id}@{sha}"
     owner = bead.metadata.get(bd.META_RUN_ID)
-    op = engine.store.start_landing(
-        op_id=op_id,
-        bead_id=bead_id,
-        sha=sha,
-        run_id=run["run_id"] if run is not None else None,
-        owner_run_id=str(owner) if owner else None,
-        why=why.strip(),
-        decision=asdict(pending),
-    )
+    try:
+        op = engine.store.start_landing(
+            op_id=op_id,
+            bead_id=bead_id,
+            sha=sha,
+            run_id=run["run_id"] if run is not None else None,
+            owner_run_id=str(owner) if owner else None,
+            why=why.strip(),
+            decision=asdict(pending),
+            known_run_ids=known_runs,
+        )
+    except LandingRaced as exc:
+        raise LandingError(f"{exc}; not landing it (`alloy cancel {bead_id}` stops that run)") from exc
     if op["op_id"] != op_id:  # another call recorded its own landing first
         return _repeat(engine, op, sha)
     result = LandResult(finish(engine, op), noop=False)
@@ -129,7 +148,17 @@ def _repeat(engine: Engine, op: dict[str, Any], commit: str | None) -> LandResul
 
 
 def finish(engine: Engine, op: dict[str, Any]) -> dict[str, Any]:
-    """Drive `op` to `reconciled` from whatever state it is in."""
+    """Drive `op` to `reconciled` from whatever state it is in.
+
+    Finishers (`land`, `alloy reconcile --apply`, scheduler start) are
+    serialized per Alloy home, and each reads the operation's state again
+    once it holds the lock: delivery and the two projections are never
+    driven by two processes at once."""
+    with _finish_lock(engine):
+        return _finish(engine, _reload(engine, op))
+
+
+def _finish(engine: Engine, op: dict[str, Any]) -> dict[str, Any]:
     if op["state"] == STATE_STARTED:
         _decide(engine, op)
         op = _reload(engine, op)
@@ -167,26 +196,37 @@ def _decide(engine: Engine, op: dict[str, Any]) -> None:
         "guidance": None,
         "extra": {"commit": op["sha"], "operation": op["op_id"]},
     }
-    DecisionLog(_journal_path(engine)).append_once(record)
+    try:
+        DecisionLog(_journal_path(engine)).append_once(record)
+    except OSError as exc:
+        raise LandingError(
+            f"hand-landing {op['op_id']}: could not record the decision ({exc}); `alloy reconcile --apply` retries"
+        ) from exc
     engine.store.advance_landing(op["op_id"], STATE_STARTED, STATE_DECIDED)
 
 
 def _close(engine: Engine, op: dict[str, Any]) -> None:
     run = engine.store.get_run(op["run_id"]) if op.get("run_id") else None
-    if run is not None and run["status"] in TERMINAL_RUN_STATUSES:
-        run = None
+    if run is not None and run["status"] not in _SETTLED_RUNS:
+        run = None  # settled meanwhile (done, cancelled): nothing left to book
     if run is not None:
         try:
             engine._refuse_if_live(op["bead_id"], run)
         except EngineError as exc:
             raise LandingError(f"hand-landing {op['op_id']} is waiting: {exc}") from exc
+    # Every row is fenced on the owner bd had when the landing started --
+    # also when there was none: a claim stamped since then wins.
+    owner = {"expect_owner": op.get("owner_run_id")}
     outbox = [
-        ("note", {"text": f"alloy: hand-landed by the manager on commit {op['sha']}: {op['why']}"}),
-        ("metadata", {"values": {bd.META_STAGE: "finished"}}),
-        ("status", {"status": bd.STATUS_DONE, "if_status_in": _CLOSABLE}),
+        ("note", {"text": f"alloy: hand-landed by the manager on commit {op['sha']}: {op['why']}", **owner}),
+        ("metadata", {"values": {bd.META_STAGE: "finished"}, **owner}),
+        ("status", {"status": bd.STATUS_DONE, "if_status_in": _CLOSABLE, **owner}),
     ]
-    if engine.store.close_landing(op, run=run, run_fields=_landed_run_fields(op), outbox=outbox):
-        return
+    try:
+        if engine.store.close_landing(op, run=run, run_fields=_landed_run_fields(op), outbox=outbox):
+            return
+    except LandingRaced as exc:
+        raise LandingError(f"hand-landing {op['op_id']} is waiting: {exc}") from exc
     if _reload(engine, op)["state"] != STATE_DECIDED:
         return  # a concurrent finisher closed it
     raise LandingError(f"hand-landing {op['op_id']}: run {op['run_id']} changed meanwhile; run the command again")
@@ -203,19 +243,24 @@ def _deliver(engine: Engine, op: dict[str, Any]) -> None:
 
 
 def _announce(engine: Engine, op: dict[str, Any]) -> None:
-    if any(
-        event.get("event") == EVENT_HAND_LANDED and event.get("operation") == op["op_id"]
-        for event in engine.store.events.read()
-    ):
-        return
-    engine.store.events.emit(
-        EVENT_HAND_LANDED,
-        bead=op["bead_id"],
-        run=op.get("run_id"),
-        reason=op["why"],
-        operation=op["op_id"],
-        commit=op["sha"],
-    )
+    """The one `hand-landed` event, keyed by the operation id: written once
+    (serialized check-and-append), and acknowledged -- a failed write raises,
+    so the operation is not booked `reconciled` without its event."""
+    try:
+        engine.store.events.emit_once(
+            EVENT_HAND_LANDED,
+            key="operation",
+            bead=op["bead_id"],
+            run=op.get("run_id"),
+            reason=op["why"],
+            operation=op["op_id"],
+            commit=op["sha"],
+        )
+    except OSError as exc:
+        raise LandingError(
+            f"hand-landing {op['op_id']}: could not write the hand-landed event ({exc}); "
+            "`alloy reconcile --apply` retries"
+        ) from exc
 
 
 # -- helpers -------------------------------------------------------------------
@@ -227,6 +272,15 @@ def _reload(engine: Engine, op: dict[str, Any]) -> dict[str, Any]:
 
 def _journal_path(engine: Engine) -> Path:
     return engine.paths.root / DECISIONS_FILE
+
+
+@contextmanager
+def _finish_lock(engine: Engine) -> Iterator[None]:
+    path = engine.paths.root / LOCK_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def _landed_run_fields(op: dict[str, Any]) -> dict[str, Any]:
@@ -250,8 +304,9 @@ def _reconcile_bead(engine: Engine, bead_id: str) -> None:
 
 
 def _eligible_run(engine: Engine, bead: bd.Bead) -> dict[str, Any] | None:
-    """The active run the landing books done (None: no run to settle), or
-    LandingError when the bead is not something a hand landing may close."""
+    """The run the landing books done -- an active one, or a failed one
+    (None: no run to settle) -- or LandingError when the bead is not
+    something a hand landing may close."""
     if bead.status == bd.STATUS_DONE:
         raise LandingError(
             f"{bead.id} is already closed (dismissed or closed by hand) and has no hand-landing; nothing to land"
@@ -269,7 +324,7 @@ def _eligible_run(engine: Engine, bead: bd.Bead) -> dict[str, Any] | None:
             f"{bead.id} is '{bead.status}' and {last}; a hand landing takes an open or in-progress bead, "
             "or one whose run needs a human, stalled or failed"
         )
-    return record if record is not None and record["status"] in _ACTIVE_RUNS else None
+    return record if record is not None and record["status"] in _SETTLED_RUNS else None
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:

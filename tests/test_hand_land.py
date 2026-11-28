@@ -319,3 +319,192 @@ def test_a_dead_run_after_a_reopen_is_still_booked_cancelled(engine, beads_proje
     _cancel_run(engine, engine.store.get_run(later))
 
     assert engine.store.get_run(later)["status"] == "cancelled"
+
+
+# -- review3 cluster A: fencing, durable projections, failed runs --------------
+
+
+def _run_rows(engine: Engine, bead: str) -> list[dict]:
+    return engine.store.runs_for_bead(bead)
+
+
+def test_a_claim_between_validation_and_start_refuses_the_landing(engine, beads_project, monkeypatch):
+    """Finding 1: an unowned open bead is claimed by the scheduler's real
+    claim path after `land` validated it but before the operation exists."""
+    bead = bd_create(beads_project, "open work")
+    sha = _commit(beads_project, f"{bead}: open work")
+    resolve = hand_land._resolve_commit
+    claimed: list[str] = []
+
+    def claim_then_resolve(*args, **kwargs):
+        run_id, _reverts, _bead = engine._claim(engine.beads.show(bead), "tdd-loop")
+        claimed.append(run_id)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(hand_land, "_resolve_commit", claim_then_resolve)
+    with pytest.raises(LandingError):
+        land(engine, bead, why="landed", commit=sha)
+
+    assert claimed
+    assert engine.store.landing_for_bead(bead) is None
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING and shown.metadata.get(bd.META_RUN_ID) == claimed[0]
+    assert engine.store.get_run(claimed[0])["status"] == RUN_RUNNING
+    assert not _terminal_events(engine, bead)
+
+
+@pytest.mark.parametrize("step", ["_decide", "_close", "_deliver"])
+def test_a_started_landing_refuses_a_scheduler_claim(engine, beads_project, monkeypatch, step):
+    """Finding 1: once the landing exists, a claim of the (initially unowned)
+    bead through Alloy's claim path is refused, so the landing never closes
+    newly claimed live work."""
+    from alloy.engine import EngineError
+
+    bead = bd_create(beads_project, "open work")
+    sha = _commit(beads_project, f"{bead}: open work")
+    original = getattr(hand_land, step)
+    refused: list[str] = []
+
+    def claim_then_step(*args, **kwargs):
+        if not refused:
+            try:
+                engine._claim(engine.beads.show(bead), "tdd-loop")
+            except EngineError as exc:
+                refused.append(str(exc))
+            else:
+                refused.append("")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(hand_land, step, claim_then_step)
+    land(engine, bead, why="done by hand", commit=sha)
+
+    assert refused and refused[0], "the claim must be refused while the landing is unfinished"
+    assert all(row["status"] != RUN_RUNNING for row in _run_rows(engine, bead))
+    _assert_landed(engine, bead, None, sha)
+
+
+def test_delivery_is_fenced_when_an_unowned_bead_gets_an_owner(engine, beads_project, monkeypatch):
+    """Finding 1: ownership absent at the start is part of the fence. A claim
+    that reaches bd outside this store (another Alloy home, a manual claim)
+    before delivery makes the landing's rows fenced off, not a blind close."""
+    bead = bd_create(beads_project, "open work")
+    sha = _commit(beads_project, f"{bead}: open work")
+    deliver = hand_land._deliver
+
+    def foreign_claim_then_deliver(*args, **kwargs):
+        assert engine.beads.claim(bead, expect=engine.beads.show(bead).status, run_id="foreign-run")
+        return deliver(*args, **kwargs)
+
+    monkeypatch.setattr(hand_land, "_deliver", foreign_claim_then_deliver)
+    with pytest.raises(LandingError, match="not closed"):
+        land(engine, bead, why="landed", commit=sha)
+
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING
+    assert shown.metadata.get(bd.META_RUN_ID) == "foreign-run"
+    assert shown.metadata.get(bd.META_STAGE) != "finished"
+    assert engine.store.landing_for_bead(bead)["state"] != hand_land.STATE_RECONCILED
+    assert not _terminal_events(engine, bead)
+
+
+def test_concurrent_recoveries_project_one_decision_and_one_event(engine, beads_project, monkeypatch):
+    """Finding 2: two recoveries of the same unfinished operation, both past
+    their duplicate checks before either writes, still leave one journal line
+    and one `hand-landed` event."""
+    import threading
+
+    from alloy.events import EventLog
+
+    bead, run_id, sha = _parked(engine, beads_project)
+    with monkeypatch.context() as patch:
+        patch.setattr(hand_land, "_decide", lambda *_: (_ for _ in ()).throw(RuntimeError("crash")))
+        with pytest.raises(RuntimeError):
+            land(engine, bead, why="landed")
+    assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_STARTED
+
+    barriers = {name: threading.Barrier(2) for name in ("events", "decisions")}
+
+    def rendezvous(name, original):
+        def read(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if threading.current_thread() is not threading.main_thread():
+                try:
+                    barriers[name].wait(timeout=3)
+                except threading.BrokenBarrierError:
+                    pass
+            return result
+
+        return read
+
+    monkeypatch.setattr(EventLog, "read", rendezvous("events", EventLog.read))
+    monkeypatch.setattr(DecisionLog, "read", rendezvous("decisions", DecisionLog.read))
+    errors: list[BaseException] = []
+
+    def recover():
+        try:
+            recover_landings(engine, [bead])
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=recover) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    monkeypatch.undo()
+
+    assert not errors, errors
+    lines = (engine.paths.root / "manager-decisions.jsonl").read_text().splitlines()
+    assert len([line for line in lines if json.loads(line).get("bead") == bead]) == 1
+    raw_events = [json.loads(line) for line in engine.store.events.path.read_text().splitlines()]
+    assert [e["event"] for e in raw_events if e.get("bead") == bead and e["event"] in TERMINAL] == [EVENT_HAND_LANDED]
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_a_failed_event_write_does_not_reconcile_the_landing(engine, beads_project):
+    """Finding 2: the `hand-landed` event is an acknowledged write. A write
+    failure leaves the operation unfinished; recovery writes it once."""
+    bead, run_id, sha = _parked(engine, beads_project)
+    events = engine.store.events.path
+    events.chmod(0o444)
+    try:
+        with pytest.raises(LandingError, match="hand-landed event"):
+            land(engine, bead, why="landed")
+        assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_CLOSED
+        assert not _terminal_events(engine, bead)
+    finally:
+        events.chmod(0o644)
+
+    recover_landings(engine, [bead])
+
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_a_failed_run_is_settled_done_without_a_done_event(engine, beads_project):
+    """Finding 8: a hand landing of a bead whose run failed books that run
+    done on the landing commit, with `hand-landed` its only terminal event."""
+    from alloy.store import RUN_FAILED
+
+    bead = bd_create(beads_project, "failed work")
+    run_id = f"run-{bead}"
+    engine.beads.claim(bead, run_id=run_id)
+    engine.store.create_run(
+        run_id=run_id,
+        bead_id=bead,
+        thread_id=run_id,
+        recipe="tdd-loop",
+        repo=engine.repo,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )
+    assert engine.store.finish_run(run_id, status=RUN_FAILED, outcome="failed", reason="checks red")
+    engine.beads.set_status(bead, bd.STATUS_FAILED)
+    sha = _commit(beads_project, f"{bead}: fixed by hand")
+    finished_before = engine.store.finished_runs_since_last_review()
+
+    land(engine, bead, why="fixed by hand after the failure")
+
+    _assert_landed(engine, bead, run_id, sha)
+    assert not [e for e in engine.store.events.read() if e.get("bead") == bead and e["event"] == "done"]
+    assert engine.store.finished_runs_since_last_review() == finished_before

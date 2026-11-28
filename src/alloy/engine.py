@@ -44,6 +44,7 @@ from alloy.store import (
     RUN_RUNNING,
     RUN_WAITING_HUMAN,
     ActiveRunExists,
+    LandingInProgress,
     Store,
 )
 from alloy.worktree import Worktree, WorktreeError, WorktreeManager
@@ -189,7 +190,7 @@ class Engine:
                 log_dir=None,
                 exclusive=True,
             )
-        except ActiveRunExists as exc:
+        except (ActiveRunExists, LandingInProgress) as exc:
             raise EngineError(f"{bead_id}: {exc}") from exc
         # A bead already `implementing` with no live row (a takeover: its
         # owner's row is terminal or gone) is claimed the same way, CAS'd on

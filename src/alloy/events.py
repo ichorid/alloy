@@ -118,6 +118,36 @@ class EventLog:
             pass  # the feed is a courtesy; it must never fail a run
         return record
 
+    def emit_once(
+        self,
+        event: str,
+        *,
+        key: str,
+        bead: str,
+        run: str | None = None,
+        reason: str = "",
+        **extra: Any,
+    ) -> bool:
+        """Append the event unless the feed already has an `event` record with
+        the same `extra[key]`; True when written. Unlike `emit`, this is an
+        acknowledged write for a durable operation's projection: the check
+        and the append are serialized (`append_unique`), the line is fsynced,
+        and an OSError is raised, never swallowed."""
+        record: dict[str, Any] = {
+            "ts": utcnow().isoformat(),
+            "event": event,
+            "bead": bead,
+            "run": run,
+            "reason": reason,
+            **extra,
+        }
+        value = extra[key]
+        return append_unique(
+            self.path,
+            record,
+            lambda existing: existing.get("event") == event and existing.get(key) == value,
+        )
+
     def read(
         self,
         *,
@@ -167,6 +197,37 @@ class EventLog:
                         yield record
                 continue
             sleep(interval)
+
+
+def append_unique(path: Path, record: dict[str, Any], exists: Callable[[dict[str, Any]], bool]) -> bool:
+    """Append `record` as one JSON line to `path` unless a line already
+    satisfies `exists`; True when written.
+
+    The scan and the append happen under an exclusive `flock` of the file, so
+    two writers of the same uniquely keyed record (concurrent recoveries of
+    one operation) cannot both pass the check. Plain `O_APPEND` writers that
+    take no lock are unaffected. The write is flushed and fsynced before
+    returning; any failure raises OSError."""
+    import fcntl
+
+    line = json.dumps(record, default=str, separators=(",", ":")).encode() + b"\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        data = handle.read()
+        for raw in data.splitlines():
+            try:
+                existing = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(existing, dict) and exists(existing):
+                return False
+        # A torn last line (a crashed writer) must not swallow this record.
+        handle.write((b"\n" if data and not data.endswith(b"\n") else b"") + line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return True
 
 
 def _parse(line: str) -> dict[str, Any] | None:

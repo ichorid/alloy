@@ -24,6 +24,11 @@ remaining window needs two foreign writes (a reopen *and* a new claim)
 landing between that read and this write, versus "any time during an
 outage" before.
 
+A payload may carry `expect_owner` (a run id, or null for "no owner"): the
+row is then delivered only while bd's `alloy_run_id` is exactly that, for
+any kind. This lets a writer with no run of its own (a hand landing of an
+unowned bead) fence against a claim that arrives later.
+
 A `status` payload may give `if_status_in` (a list) instead of `if_status`:
 the status read for the ownership check is then CAS-guarded on whichever of
 those it is -- for a transition that is right from several states (a cancel
@@ -103,6 +108,23 @@ def _view(beads: BeadsClient, bead_id: str, views: dict[str, _BeadView]) -> _Bea
     return view
 
 
+def _fence(row: dict[str, Any], payload: dict[str, Any], view: _BeadView) -> str | None:
+    """Why `row` must not be delivered to a bead bd says `view` of; None
+    when it may."""
+    if "expect_owner" in payload and view.owner != payload["expect_owner"]:
+        # An exact owner fence, *including* "no owner": a hand landing that
+        # found the bead unowned must not write once any claim stamped it.
+        # Applies to every kind (a landing note on someone else's live work
+        # is wrong too).
+        return f"bd belongs to run {view.owner}, the write expected {payload['expect_owner']}"
+    run_id = row.get("run_id")
+    # No stamp at all (a bead no Alloy claim ever touched) has no newer owner
+    # to protect; any *other* stamp does.
+    if run_id and row["kind"] in _FENCED_KINDS and view.owner is not None and view.owner != run_id:
+        return f"from run {run_id}, bd now belongs to run {view.owner}"
+    return None
+
+
 def _deliver_one(
     store: Store, beads: BeadsClient, row: dict[str, Any], views: dict[str, _BeadView] | None = None
 ) -> DeliveryResult:
@@ -113,20 +135,12 @@ def _deliver_one(
     run_id = row.get("run_id")
     try:
         view: _BeadView | None = None
-        if run_id and kind in _FENCED_KINDS:
+        if "expect_owner" in payload or (run_id and kind in _FENCED_KINDS):
             view = _view(beads, bead_id, views)
-            # No stamp at all (a bead no Alloy claim ever touched) has no
-            # newer owner to protect; any *other* stamp does.
-            if view.owner is not None and view.owner != run_id:
+            fence = _fence(row, payload, view)
+            if fence is not None:
                 store.mark_bd_delivered(row["id"])
-                log.info(
-                    "%s: outbox #%s (%s) from run %s fenced off: bd now belongs to run %s; not delivered",
-                    bead_id,
-                    row["id"],
-                    kind,
-                    run_id,
-                    view.owner,
-                )
+                log.info("%s: outbox #%s (%s) fenced off: %s; not delivered", bead_id, row["id"], kind, fence)
                 return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=True, fenced=True)
         if kind == "status":
             return _deliver_status(store, beads, row, payload, view, views)

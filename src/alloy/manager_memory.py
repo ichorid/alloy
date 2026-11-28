@@ -27,6 +27,7 @@ from alloy.events import (
     EVENT_NEEDS_HUMAN,
     EVENT_PROMISE_DUE,
     EventLog,
+    append_unique,
     parse_timestamp,
 )
 from alloy.metrics_command import _ID, _NUMBER, needs_human_cause
@@ -216,11 +217,11 @@ class DecisionLog:
     def append_once(self, record: Mapping[str, Any]) -> bool:
         """Append `record` unless its id is already journaled; True when
         written. Raises OSError: a durable operation must not advance past a
-        decision it failed to record."""
-        if any(existing.get("id") == record["id"] for existing in self.read()):
-            return False
-        self._write(record)
-        return True
+        decision it failed to record. The duplicate check and the append are
+        one serialized, fsynced step (`append_unique`): concurrent recoveries
+        of the same operation write one line."""
+        decision_id = record["id"]
+        return append_unique(self.path, dict(record), lambda existing: existing.get("id") == decision_id)
 
     def _write(self, record: Mapping[str, Any]) -> None:
         line = json.dumps(record, default=str, separators=(",", ":")) + "\n"

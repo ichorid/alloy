@@ -215,6 +215,20 @@ class ActiveRunExists(RuntimeError):
         self.record = record
 
 
+class LandingInProgress(RuntimeError):
+    """`create_claiming_run(exclusive=True)` found an unfinished hand landing
+    of the bead: claims and landings are mutually exclusive."""
+
+    def __init__(self, op: dict[str, Any]) -> None:
+        super().__init__(f"hand-landing {op['op_id']} ({op['state']}) of {op['bead_id']} is unfinished")
+        self.op = op
+
+
+class LandingRaced(RuntimeError):
+    """`start_landing`/`close_landing` found a run that claimed the bead after
+    the landing's validation read: the landing must not close it."""
+
+
 # Columns added after the first release. `CREATE TABLE IF NOT EXISTS` never
 # alters an existing table, so each is added on open when missing. Keep this
 # additive: a column is never renamed or dropped here.
@@ -367,12 +381,19 @@ class Store:
 
         `arm` is inherited as in `create_run`: a reroute's fresh claim keeps
         the bead's arm.
+
+        Under the same lock, `exclusive=True` also refuses with
+        `LandingInProgress` while the bead has a hand landing short of
+        `reconciled` (`start_landing` refuses the other order).
         """
         arm = _arm_value(arm)
         now = utcnow().isoformat()
         with self.connect() as conn:
             if exclusive:
                 conn.execute("BEGIN IMMEDIATE")
+                landing = _latest_landing(conn, bead_id)
+                if landing is not None and landing["state"] != LANDING_RECONCILED:
+                    raise LandingInProgress(landing)
                 for row in conn.execute(
                     "SELECT * FROM runs WHERE bead_id = ? AND status IN (?, ?) ORDER BY started_at",
                     (bead_id, RUN_CLAIMING, RUN_RUNNING),
@@ -561,15 +582,32 @@ class Store:
         owner_run_id: str | None,
         why: str,
         decision: dict[str, Any],
+        known_run_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Insert the operation in state `started`, unless the bead already
         has one: that row is returned instead, so a racing second call sees
-        the first one's identity rather than recording a second landing."""
+        the first one's identity rather than recording a second landing.
+
+        `known_run_ids` are the bead's runs as the caller read them before
+        validating. Under the same lock `create_claiming_run` takes, a run
+        outside that set, any `claiming` row, or a `running` row with a live
+        pid raises `LandingRaced`: a claim that began after the validation
+        read is never closed by the landing."""
         now = utcnow().isoformat()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = _latest_landing(conn, bead_id)
             if row is None:
+                if known_run_ids is not None:
+                    known = set(known_run_ids)
+                    for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE bead_id = ?", (bead_id,)):
+                        if run_id not in known:
+                            raise LandingRaced(f"{bead_id} got run {run_id} after the landing checked it")
+                for live in conn.execute(
+                    "SELECT * FROM runs WHERE bead_id = ? AND status IN (?, ?)", (bead_id, RUN_CLAIMING, RUN_RUNNING)
+                ).fetchall():
+                    if live["status"] == RUN_CLAIMING or (_pid_alive(live["pid"]) and live["pid"] != os.getpid()):
+                        raise LandingRaced(f"{bead_id} is being claimed or run by run {live['run_id']}")
                 conn.execute(
                     "INSERT INTO landing_operations (op_id, bead_id, sha, run_id, owner_run_id, state, why,"
                     " decision_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -611,10 +649,22 @@ class Store:
         """One transaction: the operation `decided -> closed`, `run` (when
         given) settled with `run_fields` -- CAS'd on the status and pid read,
         and announced by no event of its own -- and the bd-facing `outbox`
-        rows. False, with nothing written, when either compare-and-set lost."""
+        rows. False, with nothing written, when either compare-and-set lost.
+
+        A failed `run` is settled the same way (it was already counted as a
+        finished run when it failed, so it is not counted again). Raises
+        `LandingRaced`, with nothing written, when a run other than `run`
+        that is not terminal started after the operation did."""
         try:
             with self.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                newer = conn.execute(
+                    "SELECT run_id FROM runs WHERE bead_id = ? AND run_id IS NOT ? AND started_at > ?"
+                    " AND status NOT IN (?, ?, ?)",
+                    (op["bead_id"], op.get("run_id"), op["created_at"], *sorted(TERMINAL_RUN_STATUSES)),
+                ).fetchone()
+                if newer is not None:
+                    raise LandingRaced(f"{op['bead_id']} got run {newer['run_id']} after the landing started")
                 cursor = conn.execute(
                     "UPDATE landing_operations SET state = ?, updated_at = ? WHERE op_id = ? AND state = ?",
                     (LANDING_CLOSED, utcnow().isoformat(), op["op_id"], LANDING_DECIDED),
@@ -627,6 +677,7 @@ class Store:
                         conn, run["run_id"], fields, {"status": run["status"], "pid": run.get("pid")}
                     ):
                         raise _Rollback
+                if run is not None and run["status"] not in TERMINAL_RUN_STATUSES:
                     row = conn.execute(
                         "SELECT value FROM scheduler_meta WHERE key = ?", (META_FINISHED_RUNS_SINCE_REVIEW,)
                     ).fetchone()
