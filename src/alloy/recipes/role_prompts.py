@@ -951,12 +951,21 @@ For a repo lesson also classify it:
 )
 
 
+HARVEST_WRITE_GUARD_NOTE = """
+
+To refine an existing lesson, keep its text exactly and add to it. A lesson that
+rewrites, narrows or contradicts an existing lesson's text is not applied; it is
+stored as a proposal for the memory review instead."""
+"""Appended to the harvest instructions with ``memory.harvest_write_guard`` on."""
+
+
 def harvest_prompt(
     evidence: str,
     *,
     human_note: str = "",
     existing_lessons: dict[str, str] | None = None,
     lesson_metadata: bool = False,
+    write_guard: bool = False,
 ) -> str:
     lessons = "\n".join(f"- {key}: {body}" for key, body in sorted((existing_lessons or {}).items()))
     guidance = human_note.strip()
@@ -965,7 +974,10 @@ def harvest_prompt(
         + (f"## Human guidance\n{guidance}\n\n" if guidance else "")
         + f"## Existing repository lessons\n{lessons or '(none)'}"
     )
-    return assemble(HARVEST_META_STATIC if lesson_metadata else HARVEST_STATIC, "", "", "", volatile).text
+    static = HARVEST_META_STATIC if lesson_metadata else HARVEST_STATIC
+    if write_guard:
+        static += HARVEST_WRITE_GUARD_NOTE
+    return assemble(static, "", "", "", volatile).text
 
 
 MEMORY_REVIEW_STATIC = """You are reviewing project memory for a repository.

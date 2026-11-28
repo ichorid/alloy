@@ -167,8 +167,8 @@ roles:
 The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
-0..100. Of them only `quarantine`, `lesson_metadata` and `review_batching`
-change behaviour so far.
+0..100. Of them only `quarantine`, `lesson_metadata`, `review_batching` and
+`harvest_write_guard` change behaviour so far.
 
 `review_batching: true` (memory-lifecycle P1.1) makes the review see the
 whole store. Instead of one prompt clipped to 12,000 characters, every
@@ -212,6 +212,22 @@ updated lesson's entry for its new body and drops a forgotten lesson's
 entry. A lesson without an entry, or whose entry was recorded for another
 body (a crash between the two writes, a hand edit), reads as `kind=unknown`.
 Off, the harvest prompt, its schema and its writes are as before.
+
+`harvest_write_guard: true` (memory-lifecycle P1.2) makes every harvest
+write compare-before-write. Right before writing, Alloy reads the stored
+lesson. A new key is written if it is still absent. An existing key is
+written only if the harvest agent was shown its body at run start (not
+omitted or quarantined), that body still equals the stored body, and the new
+lesson keeps the stored text verbatim and adds to it. The write is then read
+back. Otherwise -- the body was not shown, changed or was removed since the
+run started, the lesson rewrites the stored text, or a concurrent write won
+the race -- nothing is overwritten: the lesson is stored as
+`alloy:review:proposal:<key>` (JSON: `action` `update`, `reason`,
+`new_content`, `source` `harvest`, `run`, `bead`) for the memory review or
+a human, and no lesson metadata is recorded. No text-similarity test waives
+this, so a negated or reworded lesson is never applied automatically. The
+harvest prompt gets one paragraph saying so. Off, the prompt and writes are
+as before.
 
 `quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
 memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,

@@ -1365,6 +1365,47 @@ def proposal_body(item: ReviewPlanItem) -> str:
     return json.dumps(payload)
 
 
+def harvest_write_conflict(stored: str | None, seen: str | None, lesson: str) -> str:
+    """Why a guarded harvest write of ``lesson`` must become a proposal
+    (``memory.harvest_write_guard``, plan P1.2); "" when it may be written.
+
+    ``stored`` is the raw content under the key read at write time (None when
+    absent), ``seen`` the body the harvest agent was shown at run start (None
+    when it was not shown). The write is clear only when the agent saw exactly
+    the stored body and the lesson keeps that text and adds to it; a new key
+    is clear when it is still absent. No text-similarity test is applied: any
+    other change to stored text is a replacement Alloy cannot tell from a
+    contradiction, so the memory review decides it."""
+
+    if stored is None:
+        return "" if seen is None else "the lesson was removed after the run started"
+    if seen is None:
+        return "the harvest agent was not shown the stored lesson"
+    body = parse_provenance(stored)[0].strip()
+    if seen.strip() != body:
+        return "the stored lesson changed after the run started"
+    if body not in lesson:
+        return "the lesson replaces the stored text"
+    return ""
+
+
+def harvest_proposal_body(lesson: str, reason: str, *, run_id: str, bead_id: str) -> str:
+    """The JSON stored under ``alloy:review:proposal:<key>`` for a guarded
+    harvest write that was not applied: the ``proposal_body`` fields plus
+    where the lesson came from."""
+
+    return json.dumps(
+        {
+            "action": "update",
+            "reason": f"harvest write not applied: {reason}",
+            "new_content": lesson,
+            "source": "harvest",
+            "run": run_id,
+            "bead": bead_id,
+        }
+    )
+
+
 def _carried_embeds(plan: ReviewPlan, *, quarantine: bool) -> set[str]:
     """Batched review: keys not re-sent (``plan.carried``) whose recorded
     verdict is ``embed`` stay embedded -- never generated memory under

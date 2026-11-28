@@ -14,6 +14,7 @@ from alloy.models import (
     CALIBRATION_KEY,
     CHECK_HINTS_KEY,
     CONTRADICTION_KEY_PREFIX,
+    PROPOSAL_KEY_PREFIX,
     AgentResult,
     Attempt,
     BugReport,
@@ -34,6 +35,8 @@ from alloy.models import (
     extract_bug_reports,
     format_calibration,
     format_check_hints,
+    harvest_proposal_body,
+    harvest_write_conflict,
     is_unavailable,
     next_level,
     parse_check_hints,
@@ -1443,6 +1446,7 @@ def _make_node_harvest(ctx, remember_lesson):
                 human_note=state.get("human_note", ""),
                 existing_lessons=state.get("memory_lessons") or {},
                 lesson_metadata=with_meta,
+                write_guard=ctx.recipe.memory.harvest_write_guard,
             )
         except Exception:
             log.warning("harvest skipped", exc_info=True)
@@ -1476,17 +1480,16 @@ def _make_node_remember_lesson(ctx):
             return
         if answer.confidence < ctx.recipe.memory.harvest_min_confidence:
             return
-        if state.get("outcome") not in (Outcome.DONE.value, Outcome.FAILED.value):
-            return
-        if state.get("iteration", 0) < 2:
+        if state.get("outcome") not in (Outcome.DONE.value, Outcome.FAILED.value) or state.get("iteration", 0) < 2:
             return
         key = answer.memory_key()
         body = answer.lesson.strip()
         if not key or not body:
             return
         today = utcnow().date()
+        if not _write_lesson(ctx, key, body, (state.get("memory_lessons") or {}).get(key), today):
+            return
         try:
-            ctx.beads.remember(key, with_provenance(body, ctx.run_id, ctx.bead.id, today))
             ctx.beads.note(
                 ctx.bead.id,
                 f"alloy: run {ctx.run_id} harvested repository lesson {key} (confidence {answer.confidence:.2f})",
@@ -1498,6 +1501,49 @@ def _make_node_remember_lesson(ctx):
             _remember_lesson_meta(ctx.beads, key, body, answer, today)
 
     return remember_lesson
+
+
+def _write_lesson(ctx, key: str, body: str, seen: str | None, today) -> bool:
+    """Write a harvested lesson: directly (legacy), or through the write guard
+    with ``memory.harvest_write_guard`` on. True when the lesson was written."""
+    if ctx.recipe.memory.harvest_write_guard:
+        return _guarded_lesson_write(ctx, key, body, seen, today)
+    try:
+        ctx.beads.remember(key, with_provenance(body, ctx.run_id, ctx.bead.id, today))
+    except Exception:
+        log.warning("could not remember %s", key, exc_info=True)
+        return False
+    return True
+
+
+def _guarded_lesson_write(ctx, key: str, body: str, seen: str | None, today) -> bool:
+    """Compare-before-write for a harvested lesson (``memory.harvest_write_guard``):
+    read the stored content, write only when ``harvest_write_conflict`` finds
+    none, then read it back. A conflict, or a lost race (the read-back is not
+    what was written), stores the lesson as ``alloy:review:proposal:<key>``
+    instead. True when the lesson itself was written."""
+    content = with_provenance(body, ctx.run_id, ctx.bead.id, today)
+    try:
+        reason = harvest_write_conflict(ctx.beads.memories().get(key), seen, body)
+        if not reason:
+            ctx.beads.remember(key, content)
+            if ctx.beads.memories().get(key) == content:
+                return True
+            reason = "another write to the lesson won the race"
+    except Exception:
+        log.warning("could not remember %s", key, exc_info=True)
+        return False
+    proposal = PROPOSAL_KEY_PREFIX + key
+    try:
+        ctx.beads.remember(proposal, harvest_proposal_body(body, reason, run_id=ctx.run_id, bead_id=ctx.bead.id))
+        ctx.beads.note(
+            ctx.bead.id,
+            f"alloy: run {ctx.run_id} stored harvested lesson {key} as {proposal} ({reason})",
+        )
+    except Exception:
+        log.warning("could not store %s", proposal, exc_info=True)
+    log.info("harvest proposed %s: %s", key, reason)
+    return False
 
 
 def _remember_lesson_meta(beads, key: str, body: str, answer: HarvestMetaAnswer, today) -> None:

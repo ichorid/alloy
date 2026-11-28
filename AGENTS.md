@@ -246,6 +246,11 @@ byte-budgeted batches, re-sends only entries changed since their last review
 (coverage in `alloy:meta:review-coverage`), keeps unchanged entries' embeds,
 and lists near-duplicate clusters as advice only, never as a forget.
 
+With `memory.harvest_write_guard: true` a harvest overwrites an existing
+lesson only if the agent was shown its body, the body is unchanged at write
+time and the new text keeps it and adds to it. Any other change, or a lost
+race, is stored as `alloy:review:proposal:<key>` instead.
+
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every
 agent call. The `prefix` column of `alloy logs` shows the truncated hash: if
