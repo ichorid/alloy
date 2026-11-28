@@ -523,7 +523,7 @@ def _make_node_prove_red(ctx):
         back with the facts, a bounded number of times, then a human."""
         ctx.set_stage("baseline")
         checks = [CheckRequest.model_validate(c) for c in state.get("baseline_checks", [])]
-        results = [await ctx.run_check(check) for check in checks]
+        results = [await ctx.run_check(check, origin="loop") for check in checks]
         update: dict[str, Any] = {
             "baseline": [r.model_dump(mode="json") for r in results],
             "stage": "baseline",

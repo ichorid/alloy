@@ -24,6 +24,7 @@ from alloy.config import Limits, RecipeConfig, RoleSpec, resolve_max_agent_calls
 from alloy.limits import breaker, harness_for_runner, parse_retry_at
 from alloy.limits.retry import parse_limit
 from alloy.models import (
+    CHECK_ORIGINS,
     UNAVAILABLE_KEY,
     AgentResult,
     CheckRequest,
@@ -685,7 +686,9 @@ class RunContext:
 
     # -- deterministic work -----------------------------------------------
 
-    async def run_check(self, request: CheckRequest, *, timeout_s: float | None = None) -> CheckResult:
+    async def run_check(
+        self, request: CheckRequest, *, timeout_s: float | None = None, origin: str = "unknown"
+    ) -> CheckResult:
         """Run one check -- or, when this run already saw the exact same
         command pass against the same worktree fingerprint, return that
         passing result again (`cached=True`) without spending wall time.
@@ -693,7 +696,9 @@ class RunContext:
         Only passes are reused, and only when the check itself left the tree
         as it found it; a failure always re-runs. `timeout_s` overrides
         `verification.max_command_timeout_minutes` for an operator-declared
-        command (a `script` recipe's own `timeout_minutes`)."""
+        command (a `script` recipe's own `timeout_minutes`). `origin` (`loop`
+        or `gate`) is recorded on an executed result; a cached result keeps
+        the origin of the execution it reuses (`CheckResult.origin`)."""
         index = len(list(self.log_dir.glob("check-*.log"))) if self.log_dir.is_dir() else 0
         path = getattr(self.worktree, "path", None)
         before = await asyncio.to_thread(tree_fingerprint, path) if path is not None else ""
@@ -710,6 +715,7 @@ class RunContext:
         )
         after = await asyncio.to_thread(tree_fingerprint, path) if path is not None else ""
         result.fingerprint = after
+        result.origin = origin if origin in CHECK_ORIGINS else "unknown"
         if result.ok and before and after == before:
             try:
                 self.store.cache_check(self.run_id, request.command, before, result.model_dump(mode="json"))

@@ -104,7 +104,7 @@ def _make_node_prepare(ctx: RunContext):
         index = int(state.get("prepare_index", 0) or 0)
         ctx.set_stage("prepare", iteration=state.get("iteration", 1))
         spec = ctx.recipe.prepare[index]
-        result = await ctx.run_check(_request(spec, "build"), timeout_s=_timeout_s(spec))
+        result = await ctx.run_check(_request(spec, "build"), timeout_s=_timeout_s(spec), origin="loop")
         record = result.model_dump(mode="json")
         if not result.ok:
             return {
@@ -145,13 +145,13 @@ def _make_node_check(ctx: RunContext):
                 limit_hit=breach,
             )
         timeout_s = _timeout_s(spec)
-        first = await ctx.run_check(_request(spec, "regression"), timeout_s=timeout_s)
+        first = await ctx.run_check(_request(spec, "regression"), timeout_s=timeout_s, origin="loop")
         records = [first.model_dump(mode="json")]
         if first.ok:
             return {"checks": records, "last_check": records[-1], "check_index": index + 1, **_passed("check")}
         # One isolated rerun: a suite that is red once and green on its own is
         # flaky, not broken -- recorded, never silently swallowed.
-        rerun = await ctx.run_check(_request(spec, "regression"), timeout_s=timeout_s)
+        rerun = await ctx.run_check(_request(spec, "regression"), timeout_s=timeout_s, origin="loop")
         records.append(rerun.model_dump(mode="json"))
         if not rerun.ok:
             return {

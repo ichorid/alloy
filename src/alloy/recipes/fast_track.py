@@ -248,7 +248,7 @@ def _make_node_fast_run_check(ctx: RunContext):
         known = dict(state.get("known_red") or {})
         journal: list[str] = []
         for request in requests:
-            result = await ctx.run_check(request)
+            result = await ctx.run_check(request, origin="loop")
             result.iteration = iteration
             result, known, excused = await review_red_check(ctx, result, known, iteration)
             journal += excused

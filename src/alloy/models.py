@@ -378,6 +378,10 @@ class CheckRequest(BaseModel):
         return value if value in CHECK_KINDS else "custom"
 
 
+CHECK_ORIGINS: tuple[str, ...] = ("loop", "gate", "unknown")
+"""Where a check was executed (`CheckResult.origin`)."""
+
+
 class CheckResult(BaseModel):
     """What happened when a check ran: the exit code is the fact."""
 
@@ -412,6 +416,18 @@ class CheckResult(BaseModel):
     "pre-existing" or "flaky"; see `alloy.recipes.known_red`)."""
     all_excused: bool = False
     """Every failure is in `excused`: the check does not count as red."""
+    origin: str = "unknown"
+    """Where the command was executed: `loop` (the verification loop, a
+    baseline or a script recipe's checks), `gate` (the landing gate) or
+    `unknown` (a record written before this field existed). Set by the caller
+    of `verify.run_check`; a result served from the check cache keeps the
+    origin of the execution it reuses. Only `loop` results become learned
+    alloy:check-hints (`format_check_hints`)."""
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _known_origin(cls, value: Any) -> str:
+        return value if value in CHECK_ORIGINS else "unknown"
 
     @property
     def tail(self) -> str:  # legacy name for output_tail
@@ -1363,15 +1379,16 @@ MAX_CHECK_HINTS = 8
 
 
 def format_check_hints(checks: list[CheckResult]) -> str:
-    """One ``<kind>: <command>`` line per distinct runnable check, most recent
-    first (a command that ran twice keeps its latest kind), capped at
-    MAX_CHECK_HINTS. Empty when nothing was runnable."""
+    """One ``<kind>: <command>`` line per distinct runnable loop check, most
+    recent first (a command that ran twice keeps its latest kind), capped at
+    MAX_CHECK_HINTS. Empty when nothing was runnable. Landing-gate and
+    unknown-origin results (`CheckResult.origin`) are never learned."""
 
     lines: list[str] = []
     seen: set[str] = set()
     for check in reversed(checks):
         command = check.command.strip()
-        if not check.runnable or not command or command in seen:
+        if check.origin != "loop" or not check.runnable or not command or command in seen:
             continue
         seen.add(command)
         lines.append(f"{check.kind}: {command}")

@@ -183,7 +183,7 @@ def _make_node_landing_gate(ctx):
         for spec in selected:
             request = CheckRequest(command=spec.cmd, purpose=spec.purpose or LANDING_GATE_PURPOSE, kind="regression")
             timeout_s = spec.timeout_minutes * 60 if spec.timeout_minutes is not None else None
-            result = await ctx.run_check(request, timeout_s=timeout_s)
+            result = await ctx.run_check(request, timeout_s=timeout_s, origin="gate")
             result.iteration = iteration
             records.append(result.model_dump(mode="json"))
             if result.ok:

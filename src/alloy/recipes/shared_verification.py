@@ -606,7 +606,7 @@ def _make_check_nodes(ctx, _implementer):
             if records and ctx.wall_time_breach():
                 # The rest of a batch waits: verifier_step's gate stops the run.
                 break
-            result = await ctx.run_check(request)
+            result = await ctx.run_check(request, origin="loop")
             result.iteration = iteration
             result, known, excused = await review_red_check(ctx, result, known, iteration)
             journal += excused
