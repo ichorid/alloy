@@ -1207,7 +1207,7 @@ def memory_hygiene(memory: ProjectMemory, ttl_days: int, today: date) -> list[Re
       count as oldest; equal dates tie-break on key order.
     """
 
-    entries = memory.entries
+    entries = {key: entry for key, entry in memory.entries.items() if key not in _REVIEW_PROTECTED_KEYS}
     items: dict[str, ReviewPlanItem] = {}
 
     def forget(key: str, reason: str) -> None:
@@ -1237,7 +1237,7 @@ def merge_review_plan(
     taken = {item.key for item in items}
     if verdicts is not None:
         for verdict in verdicts.verdicts:
-            if verdict.key not in known_keys or verdict.key in taken:
+            if verdict.key not in known_keys or verdict.key in taken or verdict.key in _REVIEW_PROTECTED_KEYS:
                 continue
             taken.add(verdict.key)
             items.append(
@@ -1277,6 +1277,13 @@ EMBED_STALE_KEY = "alloy:meta:embed-stale"
 """Meta flag set when the embedded block may lag the memory set; the scheduler
 treats it as a due trigger for review + embed and clears it once applied."""
 
+LESSON_META_KEY = "alloy:meta:lessons"
+"""Lesson metadata sidecar (``alloy.memory_meta``): versioned JSON keyed by
+lesson key. Never rendered, embedded or listed (``alloy:meta:`` prefix); the
+review neither sees it nor may forget or rewrite it."""
+
+_REVIEW_PROTECTED_KEYS = frozenset({LESSON_META_KEY})
+
 _EMBED_EXCLUDED_PREFIXES = _META_KEY_PREFIXES
 _EMBED_EXCLUDED_KEYS = frozenset({"alloy:calibration"})
 
@@ -1302,6 +1309,12 @@ class ReviewApply(BaseModel):
 
 def _embeddable(key: str) -> bool:
     return not (key in _EMBED_EXCLUDED_KEYS or key.startswith(_EMBED_EXCLUDED_PREFIXES))
+
+
+def _unprotected(items: list[ReviewPlanItem]) -> list[ReviewPlanItem]:
+    """``items`` without those on keys no review may touch (the lesson
+    metadata sidecar)."""
+    return [item for item in items if item.key not in _REVIEW_PROTECTED_KEYS]
 
 
 def proposal_body(item: ReviewPlanItem) -> str:
@@ -1330,7 +1343,7 @@ def plan_review_apply(
 
     apply = ReviewApply(completed=plan.completed)
     embed: set[str] = set()
-    for item in plan.items:
+    for item in _unprotected(plan.items):
         alloy_owned = item.key.startswith(MEMORY_OWNER_PREFIX)
         if item.action == "embed":
             if not _embeddable(item.key):
@@ -1486,6 +1499,37 @@ class HarvestAnswer(BaseModel):
 
         key = self.key.strip().removeprefix(LESSON_KEY_PREFIX).strip()
         return f"{LESSON_KEY_PREFIX}{key}" if key else ""
+
+
+LESSON_KINDS: tuple[str, ...] = ("convention", "pitfall", "check", "process", "unknown")
+"""Lesson kinds in ``alloy:meta:lessons``. ``convention``: how this repository
+does things; ``pitfall``: a trap that cost a run time; ``check``: which check
+to run, and how; ``process``: how Alloy or the operator works (kept away from
+worker roles, E2); ``unknown``: not classified (every lesson without
+metadata)."""
+
+
+class HarvestMetaAnswer(HarvestAnswer):
+    """``HarvestAnswer`` plus the lesson metadata (``memory.lesson_metadata``).
+    The fields are taken as given and validated by ``alloy.memory_meta``, so a
+    malformed value costs the metadata, never the lesson."""
+
+    kind: Any = None
+    paths: Any = None
+    roles: Any = None
+    enforceable: Any = None
+
+    @classmethod
+    def schema_for_agents(cls) -> dict[str, Any]:
+        schema = HarvestAnswer.schema_for_agents()
+        schema["properties"] |= {
+            "kind": {"type": "string", "enum": list(LESSON_KINDS)},
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "roles": {"type": "array", "items": {"type": "string"}},
+            "enforceable": {"type": "boolean"},
+        }
+        schema["required"] = [*schema["required"], "kind", "paths", "roles", "enforceable"]
+        return schema
 
 
 MAX_CHECK_HINTS = 8

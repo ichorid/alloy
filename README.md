@@ -582,7 +582,7 @@ Alloy never rewrites it. What Alloy writes:
 | `alloy:calibration` | per-tier run statistics, shown only to the complexity estimator |
 | `alloy:regression:<area>` | regression areas, injected role-specifically |
 | `alloy:default:recipe` | the recipe the scheduler uses when a bead names none |
-| `alloy:meta:*` | bookkeeping: last review date, embed set, stale-embed flag |
+| `alloy:meta:*` | bookkeeping: last review date, embed set, stale-embed flag, lesson metadata (`alloy:meta:lessons`) |
 | `alloy:review:*` | reviewer contradictions and pending proposals |
 
 `alloy:meta:*`, `alloy:review:*`, `alloy:regression:*`, `alloy:calibration` and

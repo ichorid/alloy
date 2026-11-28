@@ -158,6 +158,7 @@ memory:
   harvest_write_guard: false
   review_batching: false
   quarantine: false
+  lesson_metadata: false
 roles:
   harvest:         {runner: claude, model: sonnet}
   memory_reviewer: {runner: claude, model: sonnet}
@@ -166,7 +167,25 @@ roles:
 The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
-0..100. Of them only `quarantine` changes behaviour so far.
+0..100. Of them only `quarantine` and `lesson_metadata` change behaviour so far.
+
+`lesson_metadata: true` (memory-lifecycle P2.1) asks the harvest role to
+classify each repo lesson: `kind` (`convention`, `pitfall`, `check`,
+`process`, `unknown`), `paths` (up to 8 repository-relative globs, at most
+200 characters each, no absolute paths or `..`), `roles` (worker roles) and
+`enforceable`. Alloy validates the answer (invalid values are dropped or read
+`unknown`) and records it, after the lesson body, in the sidecar
+`alloy:meta:lessons`: versioned JSON (v1) keyed by lesson key with the
+`body_version` (content hash) of the body it describes, at most 64 KiB (over
+the bound the oldest `unknown`-kind entries go first, then the oldest of the
+rest). The provenance trailer is unchanged. The sidecar is written only by
+`alloy.memory_meta.update_lesson_meta` (read, compare, write, verify, three
+attempts); it is never rendered, listed or embedded, the review does not see
+it and cannot forget or rewrite it, and an applied review re-records an
+updated lesson's entry for its new body and drops a forgotten lesson's
+entry. A lesson without an entry, or whose entry was recorded for another
+body (a crash between the two writes, a hand edit), reads as `kind=unknown`.
+Off, the harvest prompt, its schema and its writes are as before.
 
 `quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
 memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,

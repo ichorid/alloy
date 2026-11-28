@@ -9,6 +9,7 @@ from langgraph.types import Send, interrupt
 
 from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERED_IN_RUN, META_REFINED
 from alloy.config import RoleSpec
+from alloy.memory_meta import make_lesson_meta, update_lesson_meta
 from alloy.models import (
     CALIBRATION_KEY,
     CHECK_HINTS_KEY,
@@ -23,6 +24,7 @@ from alloy.models import (
     ContextPacket,
     Critique,
     HarvestAnswer,
+    HarvestMetaAnswer,
     JudgeDecision,
     Outcome,
     RefinedSpec,
@@ -1431,13 +1433,16 @@ def _make_node_harvest(ctx, remember_lesson):
         it as alloy:lesson:<key> when it clears the bar. Runs after `finish`
         and never touches `outcome`: a failed or malformed answer, or one
         below the bar, writes nothing."""
-        default = HarvestAnswer(scope="none")
+        with_meta = ctx.recipe.memory.lesson_metadata
+        model_cls = HarvestMetaAnswer if with_meta else HarvestAnswer
+        default = model_cls(scope="none")
         try:
             spec = ctx.recipe.role("harvest")
             prompt = harvest_prompt(
                 _evidence_packet(state, ctx, ctx.diff()),
                 human_note=state.get("human_note", ""),
                 existing_lessons=state.get("memory_lessons") or {},
+                lesson_metadata=with_meta,
             )
         except Exception:
             log.warning("harvest skipped", exc_info=True)
@@ -1447,7 +1452,7 @@ def _make_node_harvest(ctx, remember_lesson):
             "harvest",
             spec,
             prompt,
-            model_cls=HarvestAnswer,
+            model_cls=model_cls,
             default=default,
             iteration=state.get("iteration", 0),
         )
@@ -1479,16 +1484,39 @@ def _make_node_remember_lesson(ctx):
         body = answer.lesson.strip()
         if not key or not body:
             return
+        today = utcnow().date()
         try:
-            ctx.beads.remember(key, with_provenance(body, ctx.run_id, ctx.bead.id, utcnow().date()))
+            ctx.beads.remember(key, with_provenance(body, ctx.run_id, ctx.bead.id, today))
             ctx.beads.note(
                 ctx.bead.id,
                 f"alloy: run {ctx.run_id} harvested repository lesson {key} (confidence {answer.confidence:.2f})",
             )
         except Exception:
             log.warning("could not remember %s", key, exc_info=True)
+            return
+        if ctx.recipe.memory.lesson_metadata and isinstance(answer, HarvestMetaAnswer):
+            _remember_lesson_meta(ctx.beads, key, body, answer, today)
 
     return remember_lesson
+
+
+def _remember_lesson_meta(beads, key: str, body: str, answer: HarvestMetaAnswer, today) -> None:
+    """Record the harvested lesson's validated metadata in ``alloy:meta:lessons``
+    after its body is written. A failure leaves the lesson without metadata,
+    which reads as ``kind=unknown``."""
+    meta = make_lesson_meta(
+        kind=answer.kind,
+        paths=answer.paths,
+        roles=answer.roles,
+        enforceable=answer.enforceable,
+        body=body,
+        at=today,
+    )
+    try:
+        if not update_lesson_meta(beads, lambda entries: {**entries, key: meta}):
+            log.warning("lesson metadata for %s not recorded", key)
+    except Exception:
+        log.warning("could not record lesson metadata for %s", key, exc_info=True)
 
 
 def _context_from(result) -> ContextPacket:

@@ -24,12 +24,14 @@ from alloy.memory_embed import (
     render_embed_block,
     splice_managed_block,
 )
+from alloy.memory_meta import rebase_after_review
 from alloy.models import (
     EMBED_STALE_KEY,
     MEMORY_REVIEW_LABEL,
     ProjectMemory,
     ReviewApply,
     ReviewPlan,
+    parse_provenance,
     plan_review_apply,
     review_bead_text,
 )
@@ -157,7 +159,13 @@ async def review_plan(
 
 
 def apply_review(
-    engine: Engine, plan: ReviewPlan, run_id: str, *, today: date, quarantine: bool = False
+    engine: Engine,
+    plan: ReviewPlan,
+    run_id: str,
+    *,
+    today: date,
+    quarantine: bool = False,
+    memory: ProjectMemory | None = None,
 ) -> dict[str, Any]:
     """Execute the plan: alloy-owned forgets/updates, proposal memories for
     human-owned keys plus one open alloy-memory-review task bead listing
@@ -165,7 +173,9 @@ def apply_review(
     the result is False when the review was incomplete: the embed set and
     ``alloy:meta:last-review`` were then left as they were. ``quarantine``
     (``memory.quarantine``) turns embed verdicts on generated memory into
-    proposals."""
+    proposals. ``memory`` is the snapshot the plan was made from: when it
+    holds the ``alloy:meta:lessons`` sidecar, entries of updated lessons are
+    re-recorded for their new body and those of forgotten lessons dropped."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
@@ -177,6 +187,12 @@ def apply_review(
         engine.beads.forget(key)
     for key, content in apply.remembers:
         engine.beads.remember(key, content)
+    rebase_after_review(
+        engine.beads,
+        memory,
+        updated={key: parse_provenance(content)[0] for key, content in apply.remembers},
+        forgotten=apply.forgets,
+    )
     review_bead: str | None = None
     created = False
     if apply.proposals:

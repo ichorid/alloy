@@ -10,6 +10,7 @@ from typing import Any
 from alloy.diffs import clip_diff_per_file
 from alloy.models import (
     CONTRADICTION_KEY_PREFIX,
+    LESSON_META_KEY,
     MEMORY_RENDER_HEADER,
     Attempt,
     BugReport,
@@ -934,12 +935,28 @@ already recorded. Return a structured answer with scope, key, lesson and confide
 Choose a short snake_case key when scope is repo. Prefer updating an existing lesson
 key when the new insight refines the same theme."""
 
+HARVEST_META_STATIC = (
+    HARVEST_STATIC
+    + """
+
+For a repo lesson also classify it:
+- kind: "convention" (how this repository does things), "pitfall" (a trap that
+  cost this run time), "check" (which check to run, and how), "process" (how
+  Alloy or the operator works, not the code) or "unknown"
+- paths: up to 8 repository-relative globs the lesson concerns (e.g.
+  "src/alloy/recipes/*.py"); [] when it concerns the whole repository
+- roles: the roles that need it, from context, critic, estimate, implement,
+  judge, scope, synthesize, tests, triage, verifier; [] for every role
+- enforceable: true when a test, lint rule or check could enforce it instead"""
+)
+
 
 def harvest_prompt(
     evidence: str,
     *,
     human_note: str = "",
     existing_lessons: dict[str, str] | None = None,
+    lesson_metadata: bool = False,
 ) -> str:
     lessons = "\n".join(f"- {key}: {body}" for key, body in sorted((existing_lessons or {}).items()))
     guidance = human_note.strip()
@@ -948,7 +965,7 @@ def harvest_prompt(
         + (f"## Human guidance\n{guidance}\n\n" if guidance else "")
         + f"## Existing repository lessons\n{lessons or '(none)'}"
     )
-    return assemble(HARVEST_STATIC, "", "", "", volatile).text
+    return assemble(HARVEST_META_STATIC if lesson_metadata else HARVEST_STATIC, "", "", "", volatile).text
 
 
 MEMORY_REVIEW_STATIC = """You are reviewing project memory for a repository.
@@ -1046,6 +1063,8 @@ def memory_review_prompt(
     entries = memory.entries
     rows: list[str] = []
     for key in sorted(entries):
+        if key == LESSON_META_KEY:
+            continue
         entry = entries[key]
         if entry.owner == "alloy":
             provenance = (
