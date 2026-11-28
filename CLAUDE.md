@@ -75,11 +75,14 @@ alloy manager promise "<text>"                     # record a promise
 alloy manager ask-owner <bead> "<question>"        # record an owner question
 alloy manager done <id>                           # close a promise or owner question
 alloy manager land <bead> --why "<reason>"        # close a bead on a hand-made commit [--commit <sha>]
-alloy manager candidates                          # review recurring decisions and their outcomes
+alloy manager candidates                          # recurring decisions and outcomes, then "Attention signatures"
+alloy memory stats [--since 7d]                   # lesson exposure; first-pass/iterations/check min per arm
+alloy memory promote-candidates                   # enforceable lessons seen in >=3 beads (report only)
 ```
 
 Pass `--why` with the reason for every `alloy resume`, `alloy cancel` and `alloy reroute`.
 Record every "I will check later" with `alloy manager promise` and every owner-only question with `alloy manager ask-owner`, in the same turn; chat does not survive compaction, the ledger does. Land work committed by hand with `alloy manager land <bead> --why "<reason>" [--commit <sha>]` (one decision, one `hand-landed` event; a repeat is a no-op, `alloy reconcile --apply` finishes a crashed one), not `bd close`.
+In each grooming sweep read `alloy manager candidates` (its `Attention signatures` table counts recurring stops, such as `needs-human:max_wall_time`, with no recorded decision) and `alloy memory promote-candidates`; a lesson that keeps recurring belongs in a test, lint rule or check, written by hand (memory tiers and the lesson lifecycle: `docs/plans/project-memory.md`).
 Remembered decisions never authorize owner-only decisions.
 
 ## Build & Test

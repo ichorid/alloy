@@ -168,3 +168,42 @@ def test_manager_memory_section_is_identical_in_both_skill_copies():
     assert canonical, f"{SKILL.relative_to(REPO_ROOT)} is missing ## Manager memory"
     assert cursor, f"{CURSOR_SKILL.relative_to(REPO_ROOT)} is missing ## Manager memory"
     assert canonical == cursor
+
+
+PROJECT_MEMORY_PLAN = REPO_ROOT / "docs/plans/project-memory.md"
+
+
+def _section(document: Path, heading: str) -> str:
+    text = "\n" + document.read_text(encoding="utf-8")
+    _, found, body = text.partition(f"\n{heading}\n")
+    return body.partition("\n## ")[0] if found else ""
+
+
+def test_project_memory_plan_documents_tiers_and_lesson_lifecycle():
+    """alloy-cgf.16 (memory-lifecycle E3): four tiers and the lesson lifecycle."""
+    section = _section(PROJECT_MEMORY_PLAN, "## Memory tiers")
+    assert section, "docs/plans/project-memory.md is missing ## Memory tiers"
+    for tier in ("working", "episodic", "semantic", "procedural"):
+        assert f"**{tier}**" in section.lower(), f"tier {tier!r} is not documented"
+    assert "candidate -> active -> promoted | retired" in section
+    for state in ("candidate", "active", "promoted", "retired"):
+        assert re.search(rf"^- `{state}`", section, re.M), f"lifecycle state {state!r} is not explained"
+    assert "no new store" in section.lower()
+
+
+@pytest.mark.parametrize(
+    "document",
+    [AGENTS_MD, CLAUDE_MD, SKILL, CURSOR_SKILL],
+    ids=["agents", "claude", "canonical-skill", "cursor-skill"],
+)
+def test_memory_lifecycle_commands_are_documented(document):
+    """alloy-cgf.16: hand landing, the candidates events table and the memory reports."""
+    text = document.read_text(encoding="utf-8")
+    required_text = (
+        "alloy manager land",
+        "Attention signatures",
+        "alloy memory stats",
+        "alloy memory promote-candidates",
+    )
+    missing = [phrase for phrase in required_text if phrase not in text]
+    assert not missing, f"{document.relative_to(REPO_ROOT)} is missing {missing}"

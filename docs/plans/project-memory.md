@@ -296,6 +296,53 @@ Acceptance still gets no memory block, and memory never changes limits,
 landing-gate checks or guard decisions. Off, every prompt and file is as
 before.
 
+## Memory tiers
+
+What Alloy remembers sits in four tiers (memory-lifecycle E3). Each tier is
+a store that already exists; there is no new store.
+
+- **Working**: one run's state. The LangGraph checkpoint (graph state,
+  including the run-start memory snapshot, `memory_harvest_keys` and the
+  retrieval selection) and the `memory_retrievals` row written before the
+  first agent call. It lives as long as the run and its resumes.
+- **Episodic**: what happened. The Alloy store (`runs` with the holdout
+  `arm`, `agent_calls` with `retrieved_keys`, `landing_operations`),
+  `events.jsonl`, the manager's `manager-decisions.jsonl` and the check
+  logs. Read by `alloy logs`, `alloy manager candidates` (decisions, and its
+  `Attention signatures` table) and `alloy memory stats`; never copied into
+  lessons.
+- **Semantic**: what is true about the repository. Beads memories: human
+  keys, `alloy:lesson:*`, `alloy:check-hints`, `alloy:calibration`,
+  `alloy:regression:*`, with lesson metadata in `alloy:meta:lessons`. Read
+  into prompts as the pinned block and, with `retrieval` on, the
+  `## Retrieved lessons` block.
+- **Procedural**: how work is done, enforced or always shown. Instruction
+  files (`AGENTS.md`, `CLAUDE.md` and their embedded block), the skills,
+  recipe checks and the landing gate, and the repository's own tests and
+  lint rules.
+
+A harvested lesson moves through candidate -> active -> promoted | retired.
+The state is where the lesson lives, not a stored field. Apart from harvest
+writes and review verdicts, a human makes every move; Alloy has no automatic
+lifecycle transition (hit-based TTL is deferred).
+
+- `candidate`: proposed, not in use. A harvest that may not overwrite a
+  lesson (`harvest_write_guard`) or an `embed` verdict on generated memory
+  (`quarantine`) becomes an `alloy:review:proposal:<key>` for the review or
+  a human; a quarantined lesson stays in bd but reaches no prompt.
+- `active`: an `alloy:lesson:*` key in the store that is not quarantined.
+  It feeds harvest and the review, and worker prompts through `retrieval`
+  (never `kind: process` lessons, which are manager memory and appear in
+  `alloy manager brief`).
+- `promoted`: moved up to the procedural tier. `alloy memory
+  promote-candidates` lists enforceable lessons shown in at least 3 distinct
+  beads with a suggested mechanism (test, lint rule, check); a human writes
+  that mechanism, or copies the lesson into a human-owned key to embed, then
+  retires the lesson.
+- `retired`: gone from the store, by a review `forget` verdict, `ttl_days`
+  hygiene or `bd forget`. `alloy memory stats` still shows its exposure,
+  marked `(gone)`.
+
 ## Non-goals
 
 - Memory never changes limits, never bypasses `guard`, never commits.
