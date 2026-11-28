@@ -65,6 +65,7 @@ from alloy.models import JudgeDecision as JudgeDecision
 from alloy.models import Outcome as Outcome
 from alloy.models import ProjectMemory as ProjectMemory
 from alloy.models import ReviewPlan as ReviewPlan
+from alloy.models import ReviewVerdict as ReviewVerdict
 from alloy.models import ReviewVerdicts as ReviewVerdicts
 from alloy.models import TestsOutput as TestsOutput
 from alloy.models import TestsReview as TestsReview
@@ -77,6 +78,7 @@ from alloy.models import memory_hygiene as memory_hygiene
 from alloy.models import merge_review_plan as merge_review_plan
 from alloy.models import next_level as next_level
 from alloy.models import parse_check_hints as parse_check_hints
+from alloy.models import reviewable_key as reviewable_key
 from alloy.models import update_calibration as update_calibration
 from alloy.models import utcnow as utcnow
 from alloy.models import with_provenance as with_provenance
@@ -172,7 +174,6 @@ from alloy.recipes.workflow_nodes import _make_node__first_available as _make_no
 from alloy.recipes.workflow_nodes import _make_node__park as _make_node__park
 from alloy.recipes.workflow_nodes import _make_node_critic as _make_node_critic
 from alloy.recipes.workflow_nodes import _make_node_estimate as _make_node_estimate
-from alloy.recipes.workflow_nodes import _make_node_refine as _make_node_refine
 from alloy.recipes.workflow_nodes import _make_node_finish as _make_node_finish
 from alloy.recipes.workflow_nodes import _make_node_gather_context as _make_node_gather_context
 from alloy.recipes.workflow_nodes import _make_node_guard as _make_node_guard
@@ -183,7 +184,7 @@ from alloy.recipes.workflow_nodes import _make_node_prove_red as _make_node_prov
 from alloy.recipes.workflow_nodes import (
     _make_node_record_memory_contradictions as _make_node_record_memory_contradictions,
 )
-from alloy.recipes.workflow_nodes import _make_node_start_final_pass as _make_node_start_final_pass
+from alloy.recipes.workflow_nodes import _make_node_refine as _make_node_refine
 from alloy.recipes.workflow_nodes import _make_node_remember_calibration as _make_node_remember_calibration
 from alloy.recipes.workflow_nodes import _make_node_remember_check_hints as _make_node_remember_check_hints
 from alloy.recipes.workflow_nodes import _make_node_remember_lesson as _make_node_remember_lesson
@@ -195,6 +196,7 @@ from alloy.recipes.workflow_nodes import _make_node_route_after_prove_red as _ma
 from alloy.recipes.workflow_nodes import _make_node_route_after_review as _make_node_route_after_review
 from alloy.recipes.workflow_nodes import _make_node_route_after_tests as _make_node_route_after_tests
 from alloy.recipes.workflow_nodes import _make_node_route_after_triage as _make_node_route_after_triage
+from alloy.recipes.workflow_nodes import _make_node_start_final_pass as _make_node_start_final_pass
 from alloy.recipes.workflow_nodes import _make_node_synthesize as _make_node_synthesize
 from alloy.recipes.workflow_nodes import _make_node_triage as _make_node_triage
 from alloy.recipes.workflow_nodes import _make_node_write_tests as _make_node_write_tests
@@ -214,6 +216,8 @@ async def review_memory(ctx: RunContext, memory: ProjectMemory, *, today: date) 
     spec = ctx.recipe.memory
     hygiene = memory_hygiene(memory, spec.ttl_days, today)
     planned = ReviewPlan(items=hygiene)
+    if spec.review_batching:
+        return await _review_memory_batched(ctx, memory, planned, today=today)
     prompt = memory_review_prompt(
         memory,
         planned,
@@ -233,6 +237,81 @@ async def review_memory(ctx: RunContext, memory: ProjectMemory, *, today: date) 
         log.warning("memory_reviewer: %s; plan is hygiene only", default.reason)
         return merge_review_plan(hygiene, None, set(memory.entries), reviewer_reason=default.reason)
     return merge_review_plan(hygiene, answer, set(memory.entries))
+
+
+async def _review_memory_batched(
+    ctx: RunContext, memory: ProjectMemory, planned: ReviewPlan, *, today: date
+) -> ReviewPlan:
+    """The batched review (alloy-cgf.7, ``memory.review_batching``): every
+    reviewable entry not decided by hygiene and changed since its last
+    review goes, whole, to one of several byte-budgeted reviewer calls.
+    Verdicts count only for the keys of the batch that gave them; a failed
+    batch leaves its keys unreviewed (the review is then incomplete)."""
+    from alloy import memory_review as mr
+    from alloy.recipes.role_prompts import memory_review_batch_context, memory_review_batch_prompt
+
+    spec = ctx.recipe.memory
+    hygiene = planned.items
+    decided = planned.keys()
+    previous = mr.load_coverage(memory)
+    pending = sorted(key for key in memory.entries if reviewable_key(key) and key not in decided)
+    carried = [key for key in pending if previous.get(key, {}).get("digest") == mr.entry_digest(memory, key)]
+    to_send = [key for key in pending if key not in set(carried)]
+    duplicates = mr.near_duplicate_clusters({key: memory.entries[key].body for key in pending})
+    section = mr.REVIEW_CONTEXT_SECTION_BYTES
+    context = memory_review_batch_context(
+        planned,
+        embedded_block=embedded_memory_block(ctx.worktree.path, spec.instruction_files),
+        tree_summary=repo_tree_summary(ctx.worktree.path),
+        section_chars=section,
+    )
+    overhead = sum(len(text.encode("utf-8")) for text in context.values()) + section + 400
+    budget = max(mr.REVIEW_BATCH_BYTES - overhead, mr.REVIEW_MIN_ENTRY_BYTES)
+    rows = {key: mr.review_row(memory, memory.entries[key]) for key in to_send}
+    batches = mr.pack_batches([(key, rows[key]) for key in to_send], budget)
+
+    verdicts: list[ReviewVerdict] = []
+    reviewed: set[str] = set()
+    failure = ""
+    for index, batch in enumerate(batches, 1):
+        keys = set(batch)
+        prompt = memory_review_batch_prompt(
+            [rows[key] for key in batch],
+            batch=index,
+            batches=len(batches),
+            context=context,
+            duplicates=[cluster for cluster in duplicates if keys.intersection(cluster)],
+            section_chars=section,
+        )
+        default = ReviewVerdicts(verdicts=[])
+        answer = await classify(
+            ctx,
+            "memory_reviewer",
+            ctx.recipe.role("memory_reviewer"),
+            prompt,
+            model_cls=ReviewVerdicts,
+            default=default,
+        )
+        if answer is default:
+            log.warning("memory_reviewer batch %d/%d: %s", index, len(batches), default.reason)
+            failure = failure or default.reason or "memory_reviewer gave no answer"
+            continue
+        reviewed |= keys
+        verdicts.extend(verdict for verdict in answer.verdicts if verdict.key in keys)
+
+    plan = merge_review_plan(
+        hygiene,
+        ReviewVerdicts(verdicts=verdicts),
+        set(memory.entries),
+        reviewer_reason=failure,
+        reviewer_ok=not failure,
+        covered=set(carried),
+    )
+    plan.batches = len(batches)
+    plan.carried = carried
+    plan.duplicates = duplicates
+    plan.coverage = mr.review_coverage_after(memory, plan, previous, reviewed=reviewed, today=today)
+    return plan
 
 
 def existing_lessons(memory: ProjectMemory | None) -> dict[str, str]:

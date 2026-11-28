@@ -10,8 +10,8 @@ from typing import Any
 from alloy.diffs import clip_diff_per_file
 from alloy.models import (
     CONTRADICTION_KEY_PREFIX,
-    LESSON_META_KEY,
     MEMORY_RENDER_HEADER,
+    REVIEW_PROTECTED_KEYS,
     Attempt,
     BugReport,
     CheckRequest,
@@ -984,6 +984,27 @@ Return one verdict per remaining key:
 
 Give a one-sentence reason for each. Do not invent keys."""
 
+MEMORY_REVIEW_BATCH_STATIC = """You are reviewing project memory for a repository.
+You are read-only: do not modify any file and do not run bd.
+
+The store is reviewed in batches. This batch lists some of the stored
+memories, each whole, with its owner (alloy or human) and, for alloy-owned
+entries, the run, bead and date that wrote it. Some carry a contradiction
+flag recorded by an earlier run. Deterministic hygiene has already decided
+the keys listed under "Already planned"; do not repeat them.
+
+Return one verdict per memory listed in this batch, and only for those:
+- "keep" -- still accurate and worth its place in every prompt
+- "update" -- keep, but with new_content replacing the body
+- "forget" -- stale, wrong, duplicated, or too task-specific to keep
+- "embed" -- durable enough to live in the repository's instruction files
+
+"Possible near-duplicates" lists keys whose wording overlaps. It is advice,
+not a decision: judge each entry on its own, and merge two only by updating
+one and forgetting the other when they really say the same thing.
+
+Give a one-sentence reason for each. Do not invent keys."""
+
 TREE_SUMMARY_LIMIT = 200
 _TREE_SKIP_DIRS = frozenset(
     {
@@ -1063,7 +1084,7 @@ def memory_review_prompt(
     entries = memory.entries
     rows: list[str] = []
     for key in sorted(entries):
-        if key == LESSON_META_KEY:
+        if key in REVIEW_PROTECTED_KEYS:
             continue
         entry = entries[key]
         if entry.owner == "alloy":
@@ -1083,6 +1104,46 @@ def memory_review_prompt(
         f"## Repository tree\n{tree_summary or '(empty)'}"
     )
     return assemble(MEMORY_REVIEW_STATIC, "", "", "", clip(volatile, 12000)).text
+
+
+def memory_review_batch_context(
+    planned: ReviewPlan,
+    *,
+    embedded_block: str,
+    tree_summary: str,
+    section_chars: int,
+) -> dict[str, str]:
+    """The batch-independent context sections of a batched review prompt,
+    each clipped to ``section_chars``."""
+    already = "\n".join(f"- {item.key}: {item.action} -- {item.reason}" for item in planned.items)
+    return {
+        "already": clip(already, section_chars) or "(none)",
+        "embedded": clip(embedded_block, section_chars) or "(none)",
+        "tree": clip(tree_summary, section_chars) or "(empty)",
+    }
+
+
+def memory_review_batch_prompt(
+    rows: list[str],
+    *,
+    batch: int,
+    batches: int,
+    context: dict[str, str],
+    duplicates: list[list[str]],
+    section_chars: int,
+) -> str:
+    """One batch of the batched review (``memory.review_batching``): whole
+    entries, never clipped, plus the clipped context sections."""
+    clusters = "\n".join(f"- {', '.join(cluster)}" for cluster in duplicates)
+    volatile = (
+        f"## Memories (batch {batch} of {batches})\n{chr(10).join(rows) or '(none)'}\n\n"
+        f"## Already planned\n{context['already']}\n\n"
+        "## Possible near-duplicates (advisory; nothing is forgotten automatically)\n"
+        f"{clip(clusters, section_chars) or '(none)'}\n\n"
+        f"## Embedded block\n{context['embedded']}\n\n"
+        f"## Repository tree\n{context['tree']}"
+    )
+    return assemble(MEMORY_REVIEW_BATCH_STATIC, "", "", "", volatile).text
 
 
 def _render_check_hints(

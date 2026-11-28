@@ -1150,6 +1150,18 @@ class ReviewPlan(BaseModel):
     unreviewed: list[str] | None = None
     """Reviewable keys that got neither a hygiene item nor a reviewer
     verdict; None (not serialized) when there are none."""
+    batches: int | None = None
+    """Batched review (``memory.review_batching``): reviewer calls made;
+    None (not serialized) on the legacy single-prompt review."""
+    carried: list[str] | None = None
+    """Batched review: keys not re-sent because their body is unchanged since
+    their last review; their recorded verdict stands."""
+    duplicates: list[list[str]] | None = None
+    """Batched review: advisory token-Jaccard near-duplicate clusters shown to
+    the reviewer. Never turned into a forget."""
+    coverage: dict[str, dict[str, Any]] | None = Field(default=None, exclude=True)
+    """Batched review: the ``alloy:meta:review-coverage`` entries to store on
+    apply; None on the legacy review (nothing is stored)."""
 
     def keys(self) -> set[str]:
         return {item.key for item in self.items}
@@ -1228,10 +1240,15 @@ def merge_review_plan(
     known_keys: set[str],
     *,
     reviewer_reason: str = "",
+    reviewer_ok: bool | None = None,
+    covered: set[str] | frozenset[str] = frozenset(),
 ) -> ReviewPlan:
     """Hygiene items first, then the reviewer's verdicts on keys the snapshot
     knows and hygiene has not already decided. ``verdicts`` is None when the
-    reviewer failed or answered malformed: the plan is then hygiene only."""
+    reviewer failed or answered malformed: the plan is then hygiene only.
+    ``reviewer_ok`` overrides that reading (a batched review where only some
+    batches answered); ``covered`` keys need no verdict (unchanged since
+    their last review)."""
 
     items = list(hygiene)
     taken = {item.key for item in items}
@@ -1249,10 +1266,10 @@ def merge_review_plan(
                     new_content=verdict.new_content,
                 )
             )
-    unreviewed = sorted(key for key in known_keys if _embeddable(key) and key not in taken)
+    unreviewed = sorted(key for key in known_keys if reviewable_key(key) and key not in taken and key not in covered)
     return ReviewPlan(
         items=items,
-        reviewer_ok=verdicts is not None,
+        reviewer_ok=verdicts is not None if reviewer_ok is None else reviewer_ok,
         reviewer_reason=reviewer_reason,
         unreviewed=unreviewed or None,
     )
@@ -1282,7 +1299,14 @@ LESSON_META_KEY = "alloy:meta:lessons"
 lesson key. Never rendered, embedded or listed (``alloy:meta:`` prefix); the
 review neither sees it nor may forget or rewrite it."""
 
-_REVIEW_PROTECTED_KEYS = frozenset({LESSON_META_KEY})
+REVIEW_COVERAGE_KEY = "alloy:meta:review-coverage"
+"""Per-entry review coverage (``alloy.memory_review``, ``memory.review_batching``):
+versioned JSON, key -> digest of the body last reviewed, its verdict and
+date. Never rendered or embedded; the review neither sees it nor may forget
+or rewrite it."""
+
+_REVIEW_PROTECTED_KEYS = frozenset({LESSON_META_KEY, REVIEW_COVERAGE_KEY})
+REVIEW_PROTECTED_KEYS = _REVIEW_PROTECTED_KEYS
 
 _EMBED_EXCLUDED_PREFIXES = _META_KEY_PREFIXES
 _EMBED_EXCLUDED_KEYS = frozenset({"alloy:calibration"})
@@ -1311,6 +1335,20 @@ def _embeddable(key: str) -> bool:
     return not (key in _EMBED_EXCLUDED_KEYS or key.startswith(_EMBED_EXCLUDED_PREFIXES))
 
 
+REVIEW_COVERAGE_VERSION = 1
+
+
+def review_coverage_body(entries: dict[str, dict[str, Any]]) -> str:
+    """The JSON stored under ``alloy:meta:review-coverage``."""
+    return json.dumps({"v": REVIEW_COVERAGE_VERSION, "entries": entries}, sort_keys=True)
+
+
+def reviewable_key(key: str) -> bool:
+    """Whether a review must give ``key`` a verdict (not bookkeeping,
+    calibration or a protected key)."""
+    return _embeddable(key) and key not in _REVIEW_PROTECTED_KEYS
+
+
 def _unprotected(items: list[ReviewPlanItem]) -> list[ReviewPlanItem]:
     """``items`` without those on keys no review may touch (the lesson
     metadata sidecar)."""
@@ -1325,6 +1363,30 @@ def proposal_body(item: ReviewPlanItem) -> str:
     if item.new_content is not None:
         payload["new_content"] = item.new_content
     return json.dumps(payload)
+
+
+def _carried_embeds(plan: ReviewPlan, *, quarantine: bool) -> set[str]:
+    """Batched review: keys not re-sent (``plan.carried``) whose recorded
+    verdict is ``embed`` stay embedded -- never generated memory under
+    ``quarantine``, which only a human proposal may embed."""
+    coverage = plan.coverage or {}
+    decided = plan.keys()
+    return {
+        key
+        for key in plan.carried or []
+        if key not in decided
+        and (coverage.get(key) or {}).get("action") == "embed"
+        and _embeddable(key)
+        and not (quarantine and generated_memory(key))
+    }
+
+
+def _coverage_writes(plan: ReviewPlan) -> list[tuple[str, str]]:
+    """The ``alloy:meta:review-coverage`` write of a batched review; none on
+    the legacy review."""
+    if plan.coverage is None:
+        return []
+    return [(REVIEW_COVERAGE_KEY, review_coverage_body(plan.coverage))]
 
 
 def plan_review_apply(
@@ -1364,6 +1426,8 @@ def plan_review_apply(
             apply.forgets.append(item.key)
         elif item.new_content is not None:
             apply.remembers.append((item.key, with_provenance(item.new_content, run_id, bead_id, today)))
+    embed |= _carried_embeds(plan, quarantine=quarantine)
+    apply.remembers.extend(_coverage_writes(plan))
     attempt: dict[str, Any] = {"date": today.isoformat(), "completed": apply.completed}
     if apply.completed:
         apply.embed_keys = sorted(embed)

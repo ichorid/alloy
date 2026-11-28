@@ -690,6 +690,82 @@ async def test_scheduler_tick_skips_memory_review_while_a_run_is_active(
     assert scheduler.engine.store.get_run("busy")["status"] == RUN_RUNNING
 
 
+def _skip_logs(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("memory maintenance skipped:")]
+
+
+async def test_scheduler_logs_the_memory_maintenance_skip_reason_every_tick(
+    beads_project,
+    alloy_home,
+    fake_harnesses,
+    caplog,
+):
+    """alloy-cgf.7 (P1.1): before any guard changes, every tick that does not
+    run maintenance says why, so a starved review can be measured."""
+    _configure_memory_reviewer(fake_harnesses)
+    scheduler = _memory_scheduler(beads_project, alloy_home)
+    _seed_embed_memory(scheduler.engine)
+    recent = (MEMORY_CLOCK.date() - timedelta(days=1)).isoformat()
+    scheduler.engine.beads.remember(LAST_REVIEW_KEY, recent)
+    _seed_finished_runs_since_review(scheduler.engine.store, 5)
+
+    with caplog.at_level(logging.DEBUG, logger="alloy.scheduler"):
+        assert await scheduler.tick() is False
+        assert await scheduler.tick() is False
+
+    skips = _skip_logs(caplog)
+    assert len(skips) == 2
+    assert "not due" in skips[0].getMessage()
+    assert "1 days ago" in skips[0].getMessage()
+    assert "5 runs" in skips[0].getMessage()
+    # the first tick with a new reason is visible at INFO; repeats are DEBUG
+    assert [r.levelno for r in skips] == [logging.INFO, logging.DEBUG]
+    assert scheduler.memory_skip_reason is not None
+    assert scheduler.memory_skip_reason.startswith("not due")
+
+
+async def test_scheduler_logs_an_active_run_as_the_memory_skip_reason(
+    beads_project,
+    alloy_home,
+    fake_harnesses,
+    caplog,
+):
+    _configure_memory_reviewer(fake_harnesses)
+    scheduler = _memory_scheduler(beads_project, alloy_home)
+    scheduler.engine.store.create_run(
+        run_id="busy",
+        bead_id="other",
+        thread_id="other",
+        recipe="tdd-loop",
+        repo=beads_project,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="alloy.scheduler"):
+        assert await scheduler._memory_maintenance() is False
+
+    assert "run active" in _skip_logs(caplog)[0].getMessage()
+    assert "busy" in scheduler.memory_skip_reason
+
+
+async def test_scheduler_logs_the_same_day_guard_as_the_memory_skip_reason(
+    memory_scheduler_setup,
+    fake_harnesses,
+    caplog,
+):
+    scheduler, _agents = memory_scheduler_setup
+    scheduler.engine.beads.remember(LAST_REVIEW_KEY, (MEMORY_CLOCK.date() - timedelta(days=8)).isoformat())
+    assert await scheduler.tick() is True
+    assert scheduler.memory_skip_reason is None
+
+    with caplog.at_level(logging.DEBUG, logger="alloy.scheduler"):
+        assert await scheduler.tick() is False
+
+    assert "already ran today" in _skip_logs(caplog)[0].getMessage()
+
+
 async def test_scheduler_tick_skips_embed_and_notes_uncommitted_when_instruction_file_dirty(
     memory_scheduler_setup,
     fake_harnesses,

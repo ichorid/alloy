@@ -25,6 +25,7 @@ from alloy import beads as bd
 from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError, RunResult
 from alloy.events import EVENT_STALLED
+from alloy.memory_embed import last_review_date
 from alloy.memory_schedule import (
     MEMORY_REVIEW_RECIPE,
     apply_review,
@@ -118,6 +119,9 @@ class Scheduler:
     """(upstream, when read, subjects of upstream commits not in HEAD); reread
     at most every UPSTREAM_REREAD_SECONDS, not once per ready bead."""
     _park_failed: set[str] = field(default_factory=set, init=False)
+    memory_skip_reason: str | None = field(default=None, init=False)
+    """Why the last tick that reached memory maintenance did not run it; None
+    after a tick that ran it (alloy-cgf.7: measure starvation first)."""
 
     def __post_init__(self) -> None:
         if self.recipe_filter is not None:
@@ -442,33 +446,50 @@ class Scheduler:
 
     # -- memory maintenance (alloy-4ef.19) ----------------------------------
 
+    def _skip_memory_maintenance(self, reason: str) -> bool:
+        """Log why this tick does not run maintenance: at INFO when the reason
+        differs from the previous tick's, at DEBUG when it repeats."""
+        level = logging.DEBUG if reason == self.memory_skip_reason else logging.INFO
+        self.memory_skip_reason = reason
+        log.log(level, "memory maintenance skipped: %s", reason)
+        return False
+
     async def _memory_maintenance(self) -> bool:
         """Run `memory review --apply` then embed when due: at most once per
-        calendar day and never while a run is active. True if it ran."""
-        if self._running():
-            return False
+        calendar day and never while a run is active. True if it ran. Every
+        skip logs its reason (`_skip_memory_maintenance`)."""
+        running = self._running()
+        if running:
+            return self._skip_memory_maintenance(f"run active ({', '.join(run['run_id'] for run in running)})")
         store = self.engine.store
         today = self.clock().date()
         last_ran_day = _parse_day(store.last_memory_review_day())
         if last_ran_day == today:
-            return False  # once per calendar day; skip the bd read entirely
+            # once per calendar day; skip the bd read entirely
+            return self._skip_memory_maintenance(f"already ran today ({today.isoformat()})")
         try:
             config = self.engine.load_config(MEMORY_REVIEW_RECIPE)
             if not config.memory.enabled:
-                return False
+                return self._skip_memory_maintenance("memory disabled in the recipe")
             memory = ProjectMemory.from_raw(self.engine.beads.memories(), config.memory)
         except (ConfigError, bd.BeadsError) as exc:
-            log.debug("memory maintenance skipped: %s", exc)
-            return False
+            return self._skip_memory_maintenance(f"could not read memory: {exc}")
+        finished_runs = store.finished_runs_since_last_review()
         reason = review_due(
             memory,
             config.memory,
             today=today,
-            finished_runs=store.finished_runs_since_last_review(),
+            finished_runs=finished_runs,
             last_ran_day=last_ran_day,
         )
         if reason is None:
-            return False
+            reviewed = last_review_date(memory)
+            age = f"last review {(today - reviewed).days} days ago" if reviewed else "no completed review"
+            return self._skip_memory_maintenance(
+                f"not due ({age}, every {config.memory.review_every_days}; "
+                f"{finished_runs} runs since, every {config.memory.review_every_runs})"
+            )
+        self.memory_skip_reason = None
         log.info("memory review due: %s", reason)
         store.set_last_memory_review_day(today.isoformat())
         run_id = review_run_id()

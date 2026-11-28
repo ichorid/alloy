@@ -167,7 +167,33 @@ roles:
 The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
-0..100. Of them only `quarantine` and `lesson_metadata` change behaviour so far.
+0..100. Of them only `quarantine`, `lesson_metadata` and `review_batching`
+change behaviour so far.
+
+`review_batching: true` (memory-lifecycle P1.1) makes the review see the
+whole store. Instead of one prompt clipped to 12,000 characters, every
+reviewable entry that hygiene has not decided goes whole to the
+`memory_reviewer` in batches of about 24 KB (context sections clipped to
+3 KB each; an entry bigger than a batch is sent alone, unclipped), one call
+per batch; a verdict counts only for a key of its own batch. Per-entry
+coverage is kept in `alloy:meta:review-coverage` (versioned JSON, v1: key ->
+digest of the body and contradiction flag last reviewed, the verdict, the
+date): the next review re-sends only entries whose digest changed, the
+others keep their recorded verdict, and an unchanged entry recorded as
+`embed` stays in the embed set (subject to `quarantine`). A review with
+nothing changed completes without a reviewer call. A failed batch or a
+missing verdict leaves those keys unreviewed: the review is incomplete
+(embed set and `alloy:meta:last-review` unchanged) and the retry re-sends
+just them. Token-Jaccard near-duplicate clusters (>= 0.8) are listed in
+the batch prompt and in `alloy memory review --json` (`duplicates`) as
+advice; they are never forgotten automatically. The coverage key is never
+rendered, embedded or shown to the reviewer, which cannot forget it. Off,
+the review prompt and writes are as before.
+
+The scheduler logs why each tick did not run maintenance (`memory
+maintenance skipped: <reason>` -- run active, already ran today, memory
+disabled, memory unreadable, or not due with the last review's age and the
+run count): at INFO when the reason changes, at DEBUG when it repeats.
 
 `lesson_metadata: true` (memory-lifecycle P2.1) asks the harvest role to
 classify each repo lesson: `kind` (`convention`, `pitfall`, `check`,

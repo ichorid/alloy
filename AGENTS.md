@@ -241,6 +241,11 @@ are not pinned, and an `embed` verdict on generated memory becomes a
 proposal for a human instead of an edit to AGENTS.md or CLAUDE.md
 (`docs/plans/project-memory.md`).
 
+With `memory.review_batching: true` the review sends every entry whole in
+byte-budgeted batches, re-sends only entries changed since their last review
+(coverage in `alloy:meta:review-coverage`), keeps unchanged entries' embeds,
+and lists near-duplicate clusters as advice only, never as a forget.
+
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every
 agent call. The `prefix` column of `alloy logs` shows the truncated hash: if

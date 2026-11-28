@@ -842,3 +842,86 @@ def test_memory_list_with_quarantine_recipe_flags_suspicious_generated_entries(
     assert rows["alloy:lesson:evil"]["flags"] == ["quarantined"]
     assert rows["alloy:lesson:evil"]["quarantine"] == "override wording"
     assert rows["conv"]["flags"] == []
+
+
+# -- alloy-cgf.7: batched review over the whole store -------------------------
+
+
+def _batching_recipe(project: Path) -> str:
+    import yaml
+
+    from alloy.config import BUILTIN_RECIPE_DIR
+
+    raw = yaml.safe_load((BUILTIN_RECIPE_DIR / "tdd-loop.yaml").read_text(encoding="utf-8"))
+    raw.update({"name": "tdd-loop-rb", "graph": "tdd-loop"})
+    raw.setdefault("memory", {})["review_batching"] = True
+    recipes = project / ".alloy" / "recipes"
+    recipes.mkdir(parents=True, exist_ok=True)
+    (recipes / "tdd-loop-rb.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return "tdd-loop-rb"
+
+
+def test_memory_review_apply_with_batching_recipe_resends_only_changed_entries(
+    project,
+    alloy_home,
+    fake_memory_review,
+):
+    from alloy.memory_review import review_digest
+
+    coverage = {
+        "v": 1,
+        "entries": {
+            "conv": {
+                "digest": review_digest("repo uses pathlib", flagged=False),
+                "action": "embed",
+                "at": "2026-11-01",
+            },
+            "style": {
+                "digest": review_digest("prefer snake_case", flagged=False),
+                "action": "keep",
+                "at": "2026-11-01",
+            },
+        },
+    }
+    memories = {
+        "conv": "repo uses pathlib",
+        "style": "prefer snake_case names",
+        META_EMBED_KEY: json.dumps(["conv"]),
+        LAST_REVIEW_KEY: "2026-11-01",
+        "alloy:meta:review-coverage": json.dumps(coverage),
+    }
+    _configure_review(
+        fake_memory_review,
+        memories=memories,
+        reviewer_verdicts=[{"action": "keep", "key": "style", "reason": "fine"}],
+    )
+    recipe = _batching_recipe(project)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "memory",
+            "review",
+            "--apply",
+            "--json",
+            "--recipe",
+            recipe,
+            "--repo",
+            str(project),
+            "--root",
+            str(alloy_home),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["batches"] == 1
+    assert payload["carried"] == ["conv"]
+    assert payload["applied"]["completed"] is True
+    assert payload["applied"]["embed"] == ["conv"]
+    calls = fake_memory_review.reviewer_calls()
+    assert len(calls) == 1
+    assert "### style" in calls[0]["prompt"]
+    assert "### conv" not in calls[0]["prompt"]
+    written = json.loads(fake_memory_review.remember_by_key()["alloy:meta:review-coverage"])
+    assert set(written["entries"]) == {"conv", "style"}
