@@ -217,7 +217,7 @@ areas), `alloy:default:recipe` (scheduler default), `alloy:meta:*`
 else is human-owned: write it with `bd remember`, and Alloy leaves it alone.
 
 ```bash
-alloy memory list                          # inventory with owner, provenance, age and flags
+alloy memory list [--recipe R]             # inventory with owner, provenance, age and flags
 alloy memory review                        # read-only plan; nothing changes
 alloy memory review --apply                # apply alloy-owned verdicts
 alloy memory embed                         # splice the embed set into AGENTS.md and CLAUDE.md
@@ -233,6 +233,13 @@ hand-edit inside the markers — the next embed overwrites it. Review is due
 every 7 days or 20 runs (`review_every_days`, `review_every_runs`); the
 scheduler runs `alloy memory review --apply` then `alloy memory embed`, and
 skips the embed while an instruction file is dirty.
+
+With `memory.quarantine: true` in the recipe, generated memory with a URL,
+a credential-like string or override wording is quarantined (kept out of
+every prompt, flagged by `alloy memory list --recipe R`), generated lessons
+are not pinned, and an `embed` verdict on generated memory becomes a
+proposal for a human instead of an edit to AGENTS.md or CLAUDE.md
+(`docs/plans/project-memory.md`).
 
 Prompts are five layers in fixed order — static, project, run, task,
 volatile — and `prefix_hash` (sha256 of the first three) is recorded on every

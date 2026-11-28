@@ -377,7 +377,7 @@ def initial_state(ctx: RunContext) -> FastTrackState:
         run_id=ctx.run_id,
         title=ctx.bead.title,
         memory_block=memory.render() if memory is not None else "",
-        memory_check_hints=memory.body_of(CHECK_HINTS_KEY) if memory is not None else "",
+        memory_check_hints=memory.prompt_body(CHECK_HINTS_KEY) if memory is not None else "",
         memory_pinned_checks="",
         memory_calibration="",
         memory_keys=sorted(memory.entries) if memory is not None else [],

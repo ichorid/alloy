@@ -27,16 +27,24 @@ from alloy.models import (
 )
 
 
-def memory_list_impl(repo, root, json):
+def memory_list_impl(repo, root, json, recipe=None):
     """List every non-meta memory: key, owner, provenance, age in days and
-    flags (contradiction recorded, embedded, proposal pending)."""
+    flags (contradiction recorded, embedded, proposal pending and, when the
+    recipe's ``memory.quarantine`` is on, quarantined with its reason)."""
     engine = _engine(repo, root)
     try:
         memories = engine.beads.memories()
     except bd.BeadsError as exc:
         _fail(str(exc))
         return
-    memory = ProjectMemory.from_raw(memories, MemorySpec())
+    spec = MemorySpec()
+    if recipe is not None:
+        try:
+            spec = engine.load_config(recipe).memory
+        except ConfigError as exc:
+            _fail(str(exc))
+            return
+    memory = ProjectMemory.from_raw(memories, spec)
     rows = memory_inventory(memory, utcnow().date())
     if json:
         _emit(rows, True)
@@ -73,9 +81,9 @@ def _review_plan(engine: Engine, recipe_name: str, memory: ProjectMemory, run_id
         raise  # unreachable: _fail exits
 
 
-def _apply_review(engine: Engine, plan: ReviewPlan, run_id: str) -> dict[str, Any]:
+def _apply_review(engine: Engine, plan: ReviewPlan, run_id: str, *, quarantine: bool = False) -> dict[str, Any]:
     """Execute the plan (see memory_schedule.apply_review)."""
-    return apply_review(engine, plan, run_id, today=utcnow().date())
+    return apply_review(engine, plan, run_id, today=utcnow().date(), quarantine=quarantine)
 
 
 def _warn_incomplete_review(plan, applied) -> None:
@@ -141,7 +149,7 @@ def memory_review_impl(repo, root, recipe, apply, json):
     applied: dict[str, Any] | None = None
     if apply:
         try:
-            applied = _apply_review(engine, plan, run_id)
+            applied = _apply_review(engine, plan, run_id, quarantine=config.memory.quarantine)
         except bd.BeadsError as exc:
             _fail(str(exc))
             return

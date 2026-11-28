@@ -156,17 +156,22 @@ async def review_plan(
     return await review_memory(ctx, memory, today=today)
 
 
-def apply_review(engine: Engine, plan: ReviewPlan, run_id: str, *, today: date) -> dict[str, Any]:
+def apply_review(
+    engine: Engine, plan: ReviewPlan, run_id: str, *, today: date, quarantine: bool = False
+) -> dict[str, Any]:
     """Execute the plan: alloy-owned forgets/updates, proposal memories for
     human-owned keys plus one open alloy-memory-review task bead listing
     them (reused when already open), then the meta keys. ``completed`` in
     the result is False when the review was incomplete: the embed set and
-    ``alloy:meta:last-review`` were then left as they were."""
+    ``alloy:meta:last-review`` were then left as they were. ``quarantine``
+    (``memory.quarantine``) turns embed verdicts on generated memory into
+    proposals."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
         bead_id=MEMORY_REVIEW_BEAD,
         today=today,
+        quarantine=quarantine,
     )
     for key in apply.forgets:
         engine.beads.forget(key)

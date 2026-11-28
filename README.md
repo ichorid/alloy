@@ -599,7 +599,7 @@ bd remember --key check-hints "build: flutter build web --wasm && dart run tool/
 ```
 
 ```bash
-alloy memory list                 # inventory: key, owner, provenance, age, flags
+alloy memory list [--recipe R]    # inventory: key, owner, provenance, age, flags (quarantined too)
 alloy memory review               # read-only review plan (stale, contradicted, proposed)
 alloy memory review --apply       # execute the plan; only alloy-owned keys change
 alloy memory embed                # splice the embed set into AGENTS.md / CLAUDE.md

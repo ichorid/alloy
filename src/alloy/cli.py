@@ -821,8 +821,11 @@ def memory_list(
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    recipe: Optional[str] = typer.Option(
+        None, "--recipe", help="Recipe whose memory settings to use (memory.quarantine flags suspicious entries)"
+    ),
 ) -> None:
-    return memory_list_impl(repo, root, json)
+    return memory_list_impl(repo, root, json, recipe)
 
 
 @memory_app.command(name="review")

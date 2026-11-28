@@ -20,6 +20,7 @@ from alloy.models import (
     ProjectMemory,
     _embeddable,
     _embedded_keys,
+    generated_memory,
 )
 
 BEGIN_MARKER = "<!-- alloy:memory:begin -->"
@@ -27,10 +28,16 @@ END_MARKER = "<!-- alloy:memory:end -->"
 
 
 def embed_keys(memory: ProjectMemory) -> list[str]:
-    """Keys named by ``alloy:meta:embed`` that exist and may be embedded, sorted."""
+    """Keys named by ``alloy:meta:embed`` that exist and may be embedded, sorted.
+    With ``memory.quarantine`` generated memory is never embedded: it reaches
+    an instruction file only once a human copies it into a human-owned key."""
 
     named = _embedded_keys(memory.body_of(EMBED_KEY))
-    return sorted(key for key in named if key in memory.entries and _embeddable(key))
+    return sorted(
+        key
+        for key in named
+        if key in memory.entries and _embeddable(key) and not (memory.quarantine and generated_memory(key))
+    )
 
 
 def last_review_date(memory: ProjectMemory) -> date | None:

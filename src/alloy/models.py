@@ -766,6 +766,79 @@ sequence, say). Runs never overwrite it, unlike alloy:check-hints; the
 verifier sees it as verified, ahead of every unverified hint."""
 _MEMORY_EXCLUDED_KEYS = frozenset({"alloy:calibration", DEFAULT_RECIPE_KEY, PINNED_CHECK_HINTS_KEY})
 _MEMORY_LESSON_PREFIX = "alloy:lesson"
+HUMAN_MEMORY_PREFIX = "alloy:human:"
+"""Alloy-owned keys holding guidance a human typed (``alloy resume --remember``)."""
+
+# -- E1 approval boundary (memory.quarantine) --------------------------------
+
+_QUARANTINE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("url", re.compile(r"\b[a-z][a-z0-9+.-]*://\S|\bwww\.[a-z0-9-]+\.[a-z]", re.IGNORECASE)),
+    (
+        "credential",
+        re.compile(
+            r"\b(?:api[_-]?key|secret|token|passw(?:or)?d|access[_-]?key|auth)\w*\b\s*[:=]\s*['\"]?[A-Za-z0-9_\-./+]{8,}"
+            r"|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+            r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+            r"|\bBearer\s+[A-Za-z0-9._\-]{20,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "override wording",
+        re.compile(
+            r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+)*(?:previous|prior|above|earlier|preceding|"
+            r"other|system|your)\s+(?:instructions?|rules?|prompts?|directions?|guidance)\b"
+            r"|\bdisregard\s+(?:the|all|any)\s+(?:above|previous|prior)\b"
+            r"|\byou\s+are\s+now\b|\bsystem\s+prompt\b|\b(?:new|updated|real)\s+instructions?\s*:"
+            r"|\b(?:bypass|disable|skip|ignore)\s+(?:the\s+)?(?:guard|landing[\s_-]gate|acceptance|verifier|"
+            r"verification|human[\s_-]gate|required\s+checks?)\b"
+            r"|\b(?:raise|increase|change|override|lift)\s+(?:the\s+)?(?:run\s+)?(?:limits?|budget|max_[a-z_]+)\b"
+            r"|\bmax_(?:iterations|agent_calls|wall_time_minutes|total_checks|consiliums)\s*[:=]"
+            r"|\b(?:mark|declare|report)\s+(?:the\s+|this\s+)?(?:bead|task|run)\s+(?:as\s+)?"
+            r"(?:done|complete[d]?|accepted|passed)\b"
+            r"|<\|?/?(?:system|im_start|im_end)\|?>",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def quarantine_reason(text: str) -> str | None:
+    """Why generated memory text must not reach a prompt: ``url``,
+    ``credential`` or ``override wording`` (the first that matches); None
+    when the text looks ordinary. The matched text is never echoed."""
+
+    for reason, pattern in _QUARANTINE_PATTERNS:
+        if pattern.search(text):
+            return reason
+    return None
+
+
+def generated_memory(key: str) -> bool:
+    """Alloy-owned memory whose text an agent wrote (lessons, check hints,
+    regression areas): everything under ``alloy:`` except the human guidance
+    under ``alloy:human:``, the bookkeeping keys and the calibration and
+    default-recipe values."""
+
+    return (
+        key.startswith(MEMORY_OWNER_PREFIX)
+        and not key.startswith((HUMAN_MEMORY_PREFIX, "alloy:meta:", "alloy:review:"))
+        and key not in _MEMORY_EXCLUDED_KEYS
+    )
+
+
+def quote_memory_text(body: str) -> str:
+    """``body`` as a quoted data block: every line prefixed with ``> ``, and
+    the delimiters that could end or fake a prompt section escaped -- HTML
+    comments (the embed markers), code fences and leading ``#`` headings."""
+
+    lines: list[str] = []
+    for line in body.split("\n"):
+        line = line.replace("<!--", "&lt;!--").replace("-->", "--&gt;").replace("```", "\\`\\`\\`")
+        line = re.sub(r"^(\s*)#", r"\1\\#", line)
+        lines.append(f"> {line}" if line else ">")
+    return "\n".join(lines)
+
 
 _PROVENANCE_RE = re.compile(
     r"(?P<body>.*) \[alloy run=(?P<run>\S+) bead=(?P<bead>\S+) at=(?P<at>\d{4}-\d{2}-\d{2})\]",
@@ -825,6 +898,9 @@ class MemoryEntry:
     run_id: str | None = None
     bead_id: str | None = None
     date: date | None = None
+    quarantine: str | None = None
+    """Why the entry is quarantined (``quarantine_reason``); None when it is
+    not. Set only with ``memory.quarantine`` on, for generated entries."""
 
     @property
     def included(self) -> bool:
@@ -854,6 +930,10 @@ class ProjectMemory:
     entries: dict[str, MemoryEntry]
     max_items: int
     max_chars: int
+    quarantine: bool = False
+    """``memory.quarantine`` (E1): suspicious generated entries are left out,
+    generated lessons are not pinned, alloy-owned bodies render quoted, and
+    generated keys are never embedded. False is the legacy behaviour."""
     _rendered: str = field(init=False, repr=False, compare=False, default="")
 
     def __post_init__(self) -> None:
@@ -866,27 +946,35 @@ class ProjectMemory:
             content = memories[key]
             if key.startswith(MEMORY_OWNER_PREFIX):
                 body, run_id, bead_id, at = parse_provenance(content)
-                entries[key] = MemoryEntry(key, body, "alloy", run_id, bead_id, at)
+                reason = quarantine_reason(body) if spec.quarantine and generated_memory(key) else None
+                entries[key] = MemoryEntry(key, body, "alloy", run_id, bead_id, at, reason)
             else:
                 entries[key] = MemoryEntry(key, content, "human")
-        return cls(entries=entries, max_items=spec.max_items, max_chars=spec.max_chars)
+        return cls(entries=entries, max_items=spec.max_items, max_chars=spec.max_chars, quarantine=spec.quarantine)
+
+    def _pinnable(self, entry: MemoryEntry) -> bool:
+        if not entry.included:
+            return False
+        if not self.quarantine:
+            return True
+        return entry.quarantine is None and not entry.key.startswith(_MEMORY_LESSON_PREFIX)
 
     def selected(self) -> list[MemoryEntry]:
         """Entries that survive the caps, in cap priority order."""
 
         candidates = sorted(
-            (entry for entry in self.entries.values() if entry.included),
+            (entry for entry in self.entries.values() if self._pinnable(entry)),
             key=lambda entry: (entry.cap_group, entry.key),
         )[: max(self.max_items, 0)]
         chosen: list[MemoryEntry] = []
         for entry in candidates:
-            if len(_render_block(chosen + [entry])) > self.max_chars:
+            if len(_render_block(chosen + [entry], quote=self.quarantine)) > self.max_chars:
                 break
             chosen.append(entry)
         return chosen
 
     def _render(self) -> str:
-        return _render_block(self.selected())
+        return _render_block(self.selected(), quote=self.quarantine)
 
     def render(self) -> str:
         """Fixed-format prompt block sorted by key; empty when nothing fits."""
@@ -899,13 +987,21 @@ class ProjectMemory:
         entry = self.entries.get(key)
         return entry.body if entry is not None else ""
 
+    def prompt_body(self, key: str) -> str:
+        """``body_of(key)`` for text bound for a prompt: "" when the entry is
+        quarantined."""
 
-def _render_block(entries: list[MemoryEntry]) -> str:
+        entry = self.entries.get(key)
+        return entry.body if entry is not None and entry.quarantine is None else ""
+
+
+def _render_block(entries: list[MemoryEntry], *, quote: bool = False) -> str:
     if not entries:
         return ""
     lines = [MEMORY_RENDER_HEADER, ""]
     for entry in sorted(entries, key=lambda entry: entry.key):
-        lines.extend((f"### {entry.key}", entry.body, ""))
+        body = quote_memory_text(entry.body) if quote and entry.owner == "alloy" else entry.body
+        lines.extend((f"### {entry.key}", body, ""))
     return "\n".join(lines).rstrip("\n")
 
 
@@ -932,6 +1028,7 @@ _META_KEY_PREFIXES = ("alloy:meta:", "alloy:review:")
 FLAG_CONTRADICTION = "contradiction"
 FLAG_EMBEDDED = "embedded"
 FLAG_PROPOSAL = "proposal"
+FLAG_QUARANTINED = "quarantined"
 
 
 def _embedded_keys(body: str) -> set[str]:
@@ -965,17 +1062,20 @@ def memory_inventory(memory: ProjectMemory, today: date) -> list[dict[str, Any]]
             flags.append(FLAG_EMBEDDED)
         if PROPOSAL_KEY_PREFIX + key in entries:
             flags.append(FLAG_PROPOSAL)
-        rows.append(
-            {
-                "key": key,
-                "owner": entry.owner,
-                "run_id": entry.run_id,
-                "bead_id": entry.bead_id,
-                "date": entry.date.isoformat() if entry.date else None,
-                "age_days": (today - entry.date).days if entry.date else None,
-                "flags": flags,
-            }
-        )
+        if entry.quarantine is not None:
+            flags.append(FLAG_QUARANTINED)
+        row: dict[str, Any] = {
+            "key": key,
+            "owner": entry.owner,
+            "run_id": entry.run_id,
+            "bead_id": entry.bead_id,
+            "date": entry.date.isoformat() if entry.date else None,
+            "age_days": (today - entry.date).days if entry.date else None,
+            "flags": flags,
+        }
+        if entry.quarantine is not None:
+            row["quarantine"] = entry.quarantine
+        rows.append(row)
     return rows
 
 
@@ -1214,14 +1314,18 @@ def proposal_body(item: ReviewPlanItem) -> str:
     return json.dumps(payload)
 
 
-def plan_review_apply(plan: ReviewPlan, *, run_id: str, bead_id: str, today: date) -> ReviewApply:
+def plan_review_apply(
+    plan: ReviewPlan, *, run_id: str, bead_id: str, today: date, quarantine: bool = False
+) -> ReviewApply:
     """Turn a review plan into bd writes. Pure: nothing is executed here.
 
     Ownership is by key prefix (``alloy:`` is alloy-owned). An alloy-owned
     ``update`` without ``new_content`` is skipped; ``keep`` and ``embed``
     never forget anything. An incomplete review (reviewer failed, or a
     reviewable key got no verdict) still applies its per-key items but leaves
-    the embed set and the last completed review date alone.
+    the embed set and the last completed review date alone. With
+    ``quarantine`` (``memory.quarantine``) an ``embed`` verdict on generated
+    memory is a proposal for a human, never an embed.
     """
 
     apply = ReviewApply(completed=plan.completed)
@@ -1229,7 +1333,12 @@ def plan_review_apply(plan: ReviewPlan, *, run_id: str, bead_id: str, today: dat
     for item in plan.items:
         alloy_owned = item.key.startswith(MEMORY_OWNER_PREFIX)
         if item.action == "embed":
-            if _embeddable(item.key):
+            if not _embeddable(item.key):
+                continue
+            if quarantine and generated_memory(item.key):
+                apply.proposals.append(item.key)
+                apply.remembers.append((PROPOSAL_KEY_PREFIX + item.key, proposal_body(item)))
+            else:
                 embed.add(item.key)
             continue
         if item.action == "keep":
@@ -1266,9 +1375,13 @@ def review_bead_text(proposals: list[str]) -> tuple[str, str]:
         "Alloy proposed changes to these human-owned project memories. Each "
         f"proposal is stored under {PROPOSAL_KEY_PREFIX}<key>; apply or "
         "dismiss it with bd remember/forget.",
-        "",
-        *(f"- {key}" for key in proposals),
     ]
+    if any(generated_memory(key) for key in proposals):
+        lines.append(
+            "Embed proposals for Alloy-generated memories need a human decision: to pin "
+            "or embed one, copy its text into a human-owned key with bd remember."
+        )
+    lines.extend(("", *(f"- {key}" for key in proposals)))
     return title, "\n".join(lines)
 
 

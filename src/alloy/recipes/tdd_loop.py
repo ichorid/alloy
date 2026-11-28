@@ -236,10 +236,15 @@ async def review_memory(ctx: RunContext, memory: ProjectMemory, *, today: date) 
 
 
 def existing_lessons(memory: ProjectMemory | None) -> dict[str, str]:
-    """The live alloy:lesson:* entries, key -> provenance-stripped body."""
+    """The live alloy:lesson:* entries, key -> provenance-stripped body. A
+    quarantined lesson keeps its key but not its text."""
     if memory is None:
         return {}
-    return {key: entry.body for key, entry in memory.entries.items() if key.startswith(LESSON_KEY_PREFIX)}
+    return {
+        key: entry.body if entry.quarantine is None else f"(quarantined: {entry.quarantine})"
+        for key, entry in memory.entries.items()
+        if key.startswith(LESSON_KEY_PREFIX)
+    }
 
 
 # --------------------------------------------------------------------------
@@ -405,13 +410,15 @@ def initial_state(ctx: RunContext) -> TddState:
         run_id=ctx.run_id,
         title=ctx.bead.title,
         memory_block=memory.render() if memory is not None else "",
-        memory_check_hints=memory.body_of(CHECK_HINTS_KEY) if memory is not None else "",
+        memory_check_hints=memory.prompt_body(CHECK_HINTS_KEY) if memory is not None else "",
         memory_pinned_checks=memory.body_of(PINNED_CHECK_HINTS_KEY) if memory is not None else "",
         memory_calibration=memory.body_of(CALIBRATION_KEY) if memory is not None else "",
         memory_keys=sorted(memory.entries) if memory is not None else [],
         memory_lessons=existing_lessons(memory),
         memory_regressions={
-            key: entry.body for key, entry in memory.entries.items() if key.startswith(REGRESSION_KEY_PREFIX)
+            key: entry.body
+            for key, entry in memory.entries.items()
+            if key.startswith(REGRESSION_KEY_PREFIX) and entry.quarantine is None
         }
         if memory is not None
         else {},

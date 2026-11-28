@@ -166,7 +166,23 @@ roles:
 The lifecycle knobs are validated strictly: booleans must be YAML booleans,
 `retrieval.k` is an integer 1..10, `retrieval.max_chars` an integer 200..8000,
 `retrieval.min_score` a finite number 0..1, and `holdout_percent` an integer
-0..100. Parsing them does not yet change any behaviour.
+0..100. Of them only `quarantine` changes behaviour so far.
+
+`quarantine: true` is the approval boundary (memory-lifecycle E1). Generated
+memory (alloy-owned keys an agent wrote: lessons, `alloy:check-hints`,
+regression areas; not `alloy:human:*`) whose text has a URL, a
+credential-like string or override wording ("ignore previous instructions",
+"skip the landing gate", "raise the limits", ...) is quarantined: left out of
+the prompt block, the verifier's hints and the harvest input, kept in bd and
+flagged `quarantined` with its reason by `alloy memory list --recipe <r>`.
+Lessons are not pinned into the block at all. Alloy-owned bodies that do
+render are a quoted data block (`> ` lines, with HTML comments, code fences
+and leading `#` escaped). An `embed` verdict on generated memory becomes an
+`alloy:review:proposal:<key>` on the memory-review bead; it reaches an
+instruction file only after a human copies it into a human-owned key.
+Acceptance still gets no memory block, and memory never changes limits,
+landing-gate checks or guard decisions. Off, every prompt and file is as
+before.
 
 ## Non-goals
 
