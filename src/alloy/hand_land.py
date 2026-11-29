@@ -19,6 +19,14 @@ start finishes an unfinished operation, also after the bead is closed. A
 repeat call on a finished operation is a no-op. Nothing is inferred from a
 `bd close` or from commit messages without this command.
 
+A bead assigned to anyone but Alloy (an assignee other than none or an
+`alloy:<run>` takeover stamp) is refused unless the operator passes
+`--allow-assigned <assignee>` naming exactly that assignee: another Alloy
+home can take such a bead over without changing its status or assignee, so
+the close CAS cannot tell the takeover apart, and only an operator who named
+the human on purpose may close it. Every outbox row carries the allowed name
+and delivery checks it again on the assignee its close CAS asserts.
+
 Claims and landings exclude each other in the store: a claim is refused
 while the bead has an unfinished landing, and a landing is refused when a
 run appeared after its validation read. Finishers hold one lock, and the
@@ -94,9 +102,12 @@ class LandResult:
     noop: bool
 
 
-def land(engine: Engine, bead_id: str, *, why: str, commit: str | None = None) -> LandResult:
+def land(
+    engine: Engine, bead_id: str, *, why: str, commit: str | None = None, allow_assigned: str | None = None
+) -> LandResult:
     """Hand-land `bead_id` on `commit` (default: the one commit on the
-    current branch whose message names the bead)."""
+    current branch whose message names the bead). `allow_assigned` must
+    name the bead's assignee exactly when that is not Alloy's own."""
     if not why.strip():
         raise LandingError("--why must say why the bead is landed by hand")
     # A recorded operation decides first: its identity, not today's bead
@@ -109,6 +120,7 @@ def land(engine: Engine, bead_id: str, *, why: str, commit: str | None = None) -
     # `start_landing` does not know, and refuses the landing over.
     known_runs = [record["run_id"] for record in engine.store.runs_for_bead(bead_id)]
     bead = engine.beads.show(bead_id)
+    _check_assignee(bead, allow_assigned)
     run = _eligible_run(engine, bead)
     sha = _resolve_commit(engine.repo, bead_id, commit)
     pending = DecisionLog(_journal_path(engine)).capture(bead_id, engine.store.events)
@@ -124,6 +136,7 @@ def land(engine: Engine, bead_id: str, *, why: str, commit: str | None = None) -
             why=why.strip(),
             decision=asdict(pending),
             known_run_ids=known_runs,
+            allow_assigned=allow_assigned,
         )
     except LandingRaced as exc:
         raise LandingError(f"{exc}; not landing it (`alloy cancel {bead_id}` stops that run)") from exc
@@ -216,7 +229,8 @@ def _close(engine: Engine, op: dict[str, Any]) -> None:
             raise LandingError(f"hand-landing {op['op_id']} is waiting: {exc}") from exc
     # Every row is fenced on the owner bd had when the landing started --
     # also when there was none: a claim stamped since then wins.
-    owner = {"expect_owner": op.get("owner_run_id")}
+    # And on the assignee: Alloy's own, or the one the operator allowed.
+    owner = {"expect_owner": op.get("owner_run_id"), "allow_assigned": op.get("allow_assigned")}
     outbox = [
         ("note", {"text": f"alloy: hand-landed by the manager on commit {op['sha']}: {op['why']}", **owner}),
         ("metadata", {"values": {bd.META_STAGE: "finished"}, **owner}),
@@ -234,7 +248,18 @@ def _close(engine: Engine, op: dict[str, Any]) -> None:
 
 def _deliver(engine: Engine, op: dict[str, Any]) -> None:
     deliver_pending(engine.store, engine.beads, bead_id=op["bead_id"])
-    status = engine._bead_status(op["bead_id"])
+    try:
+        bead: bd.Bead | None = engine.beads.show(op["bead_id"])
+    except bd.BeadsError:
+        bead = None  # bd unreachable: reported as not closed below
+    status = bead.status if bead is not None else None
+    if bead is not None and status != bd.STATUS_DONE and not bd.is_alloy_assignee(bead.assignee):
+        if bead.assignee != op.get("allow_assigned"):
+            raise LandingError(
+                f"hand-landing {op['op_id']}: {op['bead_id']} is now assigned to {bead.assignee!r}, "
+                "so it was not closed; a bead assigned to anyone but Alloy is closed only with "
+                f"`--allow-assigned {bead.assignee}`"
+            )
     if status != bd.STATUS_DONE:
         raise LandingError(
             f"hand-landing {op['op_id']}: bd says {op['bead_id']} is {status!r}, not closed yet "
@@ -301,6 +326,25 @@ def _reconcile_bead(engine: Engine, bead_id: str) -> None:
         reconcile(engine, [bead_id], apply=True)
     except (EngineError, bd.BeadsError) as exc:  # the landing itself is complete
         log.warning("%s: reconcile after the hand landing failed: %s", bead_id, exc)
+
+
+def _check_assignee(bead: bd.Bead, allow_assigned: str | None) -> None:
+    """Refuse unless the assignee is Alloy's own and nothing else was
+    allowed, or exactly the one `allow_assigned` names."""
+    assignee = bead.assignee or ""
+    if allow_assigned is not None:
+        if allow_assigned != assignee:
+            shown = repr(assignee) if assignee else "nobody"
+            raise LandingError(
+                f"{bead.id} is assigned to {shown}, not {allow_assigned!r}; --allow-assigned must name "
+                "the current assignee exactly"
+            )
+        return
+    if not bd.is_alloy_assignee(assignee):
+        raise LandingError(
+            f"{bead.id} is assigned to {assignee!r}, not to Alloy; another Alloy home could have taken it "
+            f"over unseen. Pass `--allow-assigned {assignee}` to land it anyway"
+        )
 
 
 def _eligible_run(engine: Engine, bead: bd.Bead) -> dict[str, Any] | None:

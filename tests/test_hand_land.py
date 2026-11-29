@@ -650,7 +650,8 @@ def test_a_live_claiming_run_still_refuses_the_landing(engine, beads_project):
 #
 # The landing close is one bd CAS on status and assignee (no park). A takeover
 # by a *different* Alloy home of a bead a human is assigned to changes neither,
-# so it cannot be fenced: a documented known limitation (docs/plans/
+# so it cannot be fenced; such a bead is landed only with `--allow-assigned`
+# (cluster G below) and the rest is a documented known limitation (docs/plans/
 # memory-lifecycle.md, "Known limitations").
 
 
@@ -678,7 +679,7 @@ def test_a_human_assigned_bead_without_a_takeover_is_landed(engine, beads_projec
     _assign(engine, bead, "alice")
     writes = _status_writes(engine, monkeypatch)
 
-    land(engine, bead, why="landed", commit=sha)
+    land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
 
     assert writes == [(bd.STATUS_DONE, {"if_status": bd.STATUS_IMPLEMENTING, "if_assignee": "alice"})]
     shown = engine.beads.show(bead)
@@ -706,7 +707,7 @@ def test_a_reassigned_human_bead_is_not_closed(engine, beads_project, monkeypatc
 
     monkeypatch.setattr(outbox, "_fence", fence_then_reassign)
     with pytest.raises(LandingError, match="not closed"):
-        land(engine, bead, why="landed", commit=sha)
+        land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
 
     assert moved
     shown = engine.beads.show(bead)
@@ -758,20 +759,23 @@ def _race_foreign_close(engine: Engine, foreign: Engine, bead: str, moment: str,
 
 @pytest.mark.parametrize("assignee", ["", "alice"])
 @pytest.mark.parametrize("moment", ["before_the_stale_write", "after_the_stale_write"])
-def test_a_foreign_terminal_update_is_never_lost(engine, beads_project, tmp_path, monkeypatch, assignee, moment):
+def test_a_foreign_close_is_never_lost(engine, beads_project, tmp_path, monkeypatch, assignee, moment):
     """Review6 P1: another Alloy home takes the bead over after the stale
     landing's ownership read, then delivers its own `implementing -> closed`
     either before or right after the stale landing's next bd write. That
     update must land, or (only where the stale close itself landed the same
     terminal status) find the bead already closed -- never be consumed while
-    the bead is put back to `implementing`."""
+    the bead is put back to `implementing`. Only the foreign *close* is
+    covered here; a foreign `failed` after a stale close that landed is the
+    known limitation (the bead stays closed). alice's bead is landed with
+    `--allow-assigned alice`: without it the landing refuses up front."""
     bead, _run_id, sha = _stalled(engine, beads_project)
     if assignee:
         _assign(engine, bead, assignee)
     foreign = Engine.open(beads_project, tmp_path / "foreign-home")
     taken, delivered, stale_closes = _race_foreign_close(engine, foreign, bead, moment, monkeypatch)
     try:
-        land(engine, bead, why="landed", commit=sha)
+        land(engine, bead, why="landed", commit=sha, allow_assigned=assignee or None)
     except LandingError:
         pass
 
@@ -779,10 +783,134 @@ def test_a_foreign_terminal_update_is_never_lost(engine, beads_project, tmp_path
     assert not foreign.store.pending_bd_updates(bead)
     assert engine.beads.show(bead).status == bd.STATUS_DONE  # never lost
     if assignee and moment == "after_the_stale_write":
-        # Known limitation: the takeover changed neither status nor assignee,
-        # so the stale close landed; the foreign close finds it closed.
+        # Known limitation, reachable only because the operator allowed
+        # alice: the takeover changed neither status nor assignee, so the
+        # stale close landed; the foreign close finds it closed.
         assert any(stale_closes)
     else:
         assert not any(stale_closes)
         assert delivered[0].ok and not delivered[0].conflict  # landed, not consumed
         assert engine.beads.show(bead).metadata.get(bd.META_RUN_ID) == taken[0]
+
+
+# -- review7 cluster G: a foreign-assigned bead needs --allow-assigned ---------
+#
+# A takeover by another Alloy home of a bead a human is assigned to changes
+# neither status nor assignee, so the close CAS cannot see it. The landing
+# therefore refuses any bead assigned to someone other than Alloy (unassigned,
+# or an `alloy:<run>` takeover stamp) unless the operator names that exact
+# assignee with `--allow-assigned`; delivery checks it again inside the CAS.
+
+
+@pytest.mark.parametrize("allow", [None, "bob", "Alice", "alic"])
+def test_a_foreign_assigned_bead_is_refused(engine, beads_project, monkeypatch, allow):
+    bead, run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    writes = _status_writes(engine, monkeypatch)
+
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha, allow_assigned=allow)
+
+    assert writes == []
+    assert engine.store.landing_for_bead(bead) is None
+    assert engine.beads.show(bead).status == bd.STATUS_IMPLEMENTING
+    assert engine.store.get_run(run_id)["status"] == RUN_RUNNING
+    assert not _terminal_events(engine, bead)
+
+
+def test_a_matching_allow_assigned_lands_a_foreign_assigned_bead(engine, beads_project, monkeypatch):
+    bead, run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    writes = _status_writes(engine, monkeypatch)
+
+    land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
+
+    assert writes == [(bd.STATUS_DONE, {"if_status": bd.STATUS_IMPLEMENTING, "if_assignee": "alice"})]
+    assert engine.store.landing_for_bead(bead)["allow_assigned"] == "alice"
+    _assert_landed(engine, bead, run_id, sha)
+
+
+@pytest.mark.parametrize("assignee", ["", "alloy:run-elsewhere"])
+def test_allow_assigned_must_match_an_alloy_owned_or_empty_assignee_too(engine, beads_project, assignee):
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    if assignee:
+        _assign(engine, bead, assignee)
+
+    with pytest.raises(LandingError, match="--allow-assigned"):
+        land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
+    assert engine.store.landing_for_bead(bead) is None
+
+
+@pytest.mark.parametrize("assignee", ["", "alloy:run-elsewhere"])
+def test_unassigned_and_alloy_owned_beads_land_as_before(engine, beads_project, monkeypatch, assignee):
+    bead, run_id, sha = _stalled(engine, beads_project)
+    if assignee:
+        _assign(engine, bead, assignee)
+    writes = _status_writes(engine, monkeypatch)
+
+    land(engine, bead, why="landed", commit=sha)
+
+    assert writes == [(bd.STATUS_DONE, {"if_status": bd.STATUS_IMPLEMENTING, "if_assignee": assignee})]
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_a_stale_landing_of_a_human_assigned_bead_cannot_close_a_foreign_takeover(
+    engine, beads_project, tmp_path, monkeypatch
+):
+    """Review7 #1, the reported interleaving: alice's bead, a foreign Alloy
+    home takes it over (status and assignee unchanged) right after the stale
+    landing's ownership read. Without `--allow-assigned alice` the landing
+    refuses up front, so it never writes the close over the live takeover."""
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    foreign = Engine.open(beads_project, tmp_path / "foreign-home")
+    taken, _delivered, stale_closes = _race_foreign_close(engine, foreign, bead, "after_the_stale_write", monkeypatch)
+
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha)
+
+    assert not stale_closes and not taken
+    assert engine.beads.show(bead).status == bd.STATUS_IMPLEMENTING
+    # The foreign home's own takeover and close are untouched by the refusal.
+    run_id, _reverts, _bead = foreign._claim(foreign.beads.show(bead), "tdd-loop")
+    assert engine.beads.show(bead).metadata.get(bd.META_RUN_ID) == run_id
+
+
+def test_a_human_assignment_after_validation_fences_the_close(engine, beads_project, monkeypatch):
+    """alice takes the bead after `land` validated it unassigned: delivery
+    sees the foreign assignee and writes neither the stage nor the close."""
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    start_landing = engine.store.start_landing
+
+    def start_then_assign(**kwargs):
+        op = start_landing(**kwargs)
+        _assign(engine, bead, "alice")
+        return op
+
+    monkeypatch.setattr(engine.store, "start_landing", start_then_assign)
+    writes = _status_writes(engine, monkeypatch)
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha)
+
+    assert writes == []
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING and shown.assignee == "alice"
+    assert shown.metadata.get(bd.META_STAGE) != "finished"
+    assert engine.store.landing_for_bead(bead)["state"] != hand_land.STATE_RECONCILED
+
+
+def test_cli_manager_land_allow_assigned(engine, beads_project, alloy_home):
+    bead, run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    runner = CliRunner()
+    args = ["manager", "land", bead, "--why", "landed by hand", "--commit", sha, "--repo", str(beads_project)]
+    args += ["--root", str(alloy_home)]
+
+    refused = runner.invoke(app, args)
+    mismatch = runner.invoke(app, [*args, "--allow-assigned", "bob"])
+    landed = runner.invoke(app, [*args, "--allow-assigned", "alice"])
+
+    assert refused.exit_code != 0 and "alice" in refused.output
+    assert mismatch.exit_code != 0 and "alice" in mismatch.output
+    assert landed.exit_code == 0, landed.output
+    _assert_landed(engine, bead, run_id, sha)

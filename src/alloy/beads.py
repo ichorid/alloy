@@ -45,6 +45,16 @@ META_RUN_ID = "alloy_run_id"
 # can compare-and-set the assignee together with the status, not metadata, so
 # this is the owner change a later status write can be fenced on atomically.
 OWNER_ASSIGNEE_PREFIX = "alloy:"
+
+
+def is_alloy_assignee(assignee: str | None) -> bool:
+    """True for an assignee Alloy itself may have left: none at all, or the
+    `alloy:<run>` stamp of a takeover claim. Anything else is a human's (or
+    another tool's) assignment, which Alloy never overwrites and a hand
+    landing closes only when the operator names it (`--allow-assigned`)."""
+    return not assignee or assignee.startswith(OWNER_ASSIGNEE_PREFIX)
+
+
 META_WORKTREE = "alloy_worktree"
 META_BRANCH = "alloy_branch"
 META_STAGE = "alloy_stage"

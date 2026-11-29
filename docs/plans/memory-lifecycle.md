@@ -278,8 +278,15 @@ Hand landing (P0.3) fencing: a `status`/`close` outbox row puts the assignee see
 ownership read into the same `bd update` CAS as the status, and a takeover claim (bead
 already `implementing`) stamps `alloy:<run>` as the assignee in its claim CAS, so a takeover
 after that read makes the close lose. Ordinary claims leave the assignee alone. The close is that single CAS and nothing else:
-it never moves the bead through an intermediate status, so it cannot consume or undo another
-writer's terminal update. A same-store claim is excluded atomically by the landing/claim
+it never moves the bead through an intermediate status, so it never puts a bead back to an
+earlier status after another writer's update. Only a foreign *close* racing the stale
+landing is tested (`test_a_foreign_close_is_never_lost`); other terminal updates are not
+claimed safe (see Known limitations). A bead assigned to anyone but Alloy (an assignee other
+than none or an `alloy:<run>` stamp) is refused by `alloy manager land` with an error naming
+the assignee, unless `--allow-assigned <assignee>` names that assignee exactly; a mismatch is
+refused too. Every landing outbox row carries the allowed name, and delivery checks it against
+the assignee its ownership read saw, which is the assignee the close CAS asserts, so the check
+and the close are one `bd update`. A same-store claim is excluded atomically by the landing/claim
 exclusion in Alloy's own store (a started landing refuses the claim, a live claim refuses
 the landing). A human reassignment after the read changes the assignee and makes the close
 lose. What stays open is listed under Known limitations.
@@ -295,11 +302,23 @@ lose. What stays open is listed under Known limitations.
   design limitation of Beads, not something the lock can fix.
 - Stale landing close after a foreign takeover: Beads has no claim token, so the close can
   compare-and-set only the status and the assignee. A takeover by a *different* Alloy store
-  (another Alloy home, which the landing/claim exclusion cannot see) of a bead a human is
-  assigned to keeps both: the status stays `implementing` and the human assignment is never
-  overwritten. Landing between the landing's ownership read and its close CAS, such a takeover
-  is not seen and the stale close lands (the takeover's own later terminal update then finds
-  the bead closed). The same holds for a reopen and an ordinary claim both landing in that
-  window. Unassigned and `alloy:`-assigned beads are fenced (a takeover stamps
-  `alloy:<run>`), and so are same-store claims.
+  (another Alloy home, which the landing/claim exclusion cannot see) between the landing's
+  ownership read and its close CAS is missed in exactly two cases:
+  1. the assignee is empty or Alloy-owned (`alloy:<run>`), and the foreign store's claim
+     leaves the status and the assignee identical to what the read saw (for example a reopen
+     followed by an ordinary claim, which does not stamp, back to the same status; or a
+     foreign Alloy that does not stamp takeovers);
+  2. the operator passed `--allow-assigned <human>` for a human-assigned bead: a takeover of
+     it keeps the status `implementing` and never overwrites the human assignment. Without
+     the flag such a bead is refused, so this case needs the operator to name the assignee
+     on purpose.
+
+  In those cases the stale close lands. The foreign run's own later close then finds the
+  bead closed (tested). Any other later terminal update from it, such as `failed`, is
+  consumed as a CAS conflict and the bead stays wrongly closed (not tested, not prevented).
+  Same-store claims are always excluded.
+- Fix E's park-then-verify close (parking the bead at an intermediate status with an
+  `alloy_settle` marker) was replaced by the single CAS in fix F before this branch was merged.
+  E-era parked outbox rows never existed outside the `memlife` branch, so no migration handles
+  them.
 

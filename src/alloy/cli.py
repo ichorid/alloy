@@ -936,6 +936,11 @@ def manager_land(
     commit: Optional[str] = typer.Option(
         None, "--commit", help="Commit that lands it (default: the one commit on this branch naming the bead)"
     ),
+    allow_assigned: Optional[str] = typer.Option(
+        None,
+        "--allow-assigned",
+        help="Land a bead assigned to someone other than Alloy; must name the current assignee exactly",
+    ),
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
@@ -947,7 +952,7 @@ def manager_land(
 
     engine = _engine(repo, root)
     try:
-        result = land(engine, bead, why=why, commit=commit)
+        result = land(engine, bead, why=why, commit=commit, allow_assigned=allow_assigned)
     except (EngineError, bd.BeadsError) as exc:
         _fail(str(exc))
         return

@@ -151,7 +151,8 @@ CREATE TABLE IF NOT EXISTS landing_operations (
     why          TEXT NOT NULL,
     decision_json TEXT NOT NULL,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    allow_assigned TEXT
 );
 CREATE INDEX IF NOT EXISTS landing_operations_bead_idx ON landing_operations(bead_id);
 
@@ -256,6 +257,11 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         # replay of it) shares this id, so exposure counts it once. NULL on
         # rows from before the column: each such row is its own attempt.
         "attempt_id": "TEXT",
+    },
+    "landing_operations": {
+        # The foreign (non-Alloy) assignee the operator allowed the landing to
+        # close with `--allow-assigned`; NULL = none (review7 cluster G).
+        "allow_assigned": "TEXT",
     },
     "runner_breaker": {
         # Which window blocks the harness (5h/weekly/month/unknown) and where
@@ -583,6 +589,7 @@ class Store:
         why: str,
         decision: dict[str, Any],
         known_run_ids: Iterable[str] | None = None,
+        allow_assigned: str | None = None,
     ) -> dict[str, Any]:
         """Insert the operation in state `started`, unless the bead already
         has one: that row is returned instead, so a racing second call sees
@@ -614,8 +621,20 @@ class Store:
                         raise LandingRaced(f"{bead_id} is being claimed or run by run {live['run_id']}")
                 conn.execute(
                     "INSERT INTO landing_operations (op_id, bead_id, sha, run_id, owner_run_id, state, why,"
-                    " decision_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (op_id, bead_id, sha, run_id, owner_run_id, LANDING_STARTED, why, json.dumps(decision), now, now),
+                    " decision_json, created_at, updated_at, allow_assigned) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        op_id,
+                        bead_id,
+                        sha,
+                        run_id,
+                        owner_run_id,
+                        LANDING_STARTED,
+                        why,
+                        json.dumps(decision),
+                        now,
+                        now,
+                        allow_assigned,
+                    ),
                 )
                 row = _latest_landing(conn, bead_id)
         return row

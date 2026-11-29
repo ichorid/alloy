@@ -87,10 +87,13 @@ promises and owner questions, plus decisions without a reason since the
 previous snapshot, to `PATH/.alloy/manager-precompact.json`. The command skips
 the write if the state directory is missing.
 
-`alloy manager land <bead> --why "<reason>" [--commit <sha>]` closes a bead
-on work committed by hand (the commit defaults to the one commit on the current
-branch whose message names the bead). It refuses a closed (dismissed) bead, a
-live run owner and a commit HEAD does not contain. A durable operation
+`alloy manager land <bead> --why "<reason>" [--commit <sha>] [--allow-assigned <assignee>]`
+closes a bead on work committed by hand (the commit defaults to the one commit
+on the current branch whose message names the bead). It refuses a closed
+(dismissed) bead, a live run owner and a commit HEAD does not contain. It also
+refuses a bead assigned to anyone but Alloy (none, or an `alloy:<run>` stamp),
+because another Alloy home could have taken it over unseen, unless
+`--allow-assigned` names the current assignee exactly. A durable operation
 `<bead>@<sha>` moves started -> decided -> closed -> reconciled: one
 `hand-land` decision in the journal, the active run booked done with the
 commit (no `done` event), the bd close through the outbox, then one

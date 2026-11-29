@@ -26,13 +26,22 @@ its own `alloy:<run>` assignee in its claim CAS -- so a takeover landing
 after the ownership read makes the write lose. What remains open needs two
 foreign writes in that window (a reopen *and* an ordinary claim, which does
 not stamp), or a takeover of a bead a human is assigned to (never
-overwritten, so not fenced); `metadata`/`label` rows keep the read-only
-check.
+overwritten, so not fenced; a hand landing refuses such a bead unless the
+operator allowed that assignee, see `allow_assigned` below);
+`metadata`/`label` rows keep the read-only check.
 
 A payload may carry `expect_owner` (a run id, or null for "no owner"): the
 row is then delivered only while bd's `alloy_run_id` is exactly that, for
 any kind. This lets a writer with no run of its own (a hand landing of an
 unowned bead) fence against a claim that arrives later.
+
+A payload may carry `allow_assigned` (a foreign assignee's exact name, or
+null): the row is then delivered only while bd's assignee is Alloy's own
+(none, or an `alloy:<run>` stamp) or exactly that name. For a `status` row
+the assignee this read saw is the one the CAS asserts, so the check and the
+close are the same `bd update`. A hand landing uses it so that a human's
+bead -- which a foreign takeover cannot be fenced on -- is closed only when
+the operator named that human.
 
 A `status` payload may give `if_status_in` (a list) instead of `if_status`:
 the status read for the ownership check is then CAS-guarded on whichever of
@@ -48,7 +57,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from alloy.beads import META_RUN_ID, BeadsClient, BeadsError
+from alloy.beads import META_RUN_ID, BeadsClient, BeadsError, is_alloy_assignee
 from alloy.store import Store
 
 log = logging.getLogger("alloy.outbox")
@@ -116,6 +125,13 @@ def _view(beads: BeadsClient, bead_id: str, views: dict[str, _BeadView]) -> _Bea
     return view
 
 
+def _is_fenced(row: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """Whether `row` is checked against bd's current state before delivery."""
+    if "expect_owner" in payload or "allow_assigned" in payload:
+        return True
+    return bool(row.get("run_id")) and row["kind"] in _FENCED_KINDS
+
+
 def _fence(row: dict[str, Any], payload: dict[str, Any], view: _BeadView) -> str | None:
     """Why `row` must not be delivered to a bead bd says `view` of; None
     when it may."""
@@ -125,6 +141,9 @@ def _fence(row: dict[str, Any], payload: dict[str, Any], view: _BeadView) -> str
         # Applies to every kind (a landing note on someone else's live work
         # is wrong too).
         return f"bd belongs to run {view.owner}, the write expected {payload['expect_owner']}"
+    if "allow_assigned" in payload and not is_alloy_assignee(view.assignee):
+        if view.assignee != payload["allow_assigned"]:
+            return f"bd is assigned to {view.assignee!r}, not allowed by the write"
     run_id = row.get("run_id")
     # No stamp at all (a bead no Alloy claim ever touched) has no newer owner
     # to protect; any *other* stamp does.
@@ -140,10 +159,9 @@ def _deliver_one(
     payload = json.loads(row["payload_json"])
     bead_id = row["bead_id"]
     kind = row["kind"]
-    run_id = row.get("run_id")
     try:
         view: _BeadView | None = None
-        if "expect_owner" in payload or (run_id and kind in _FENCED_KINDS):
+        if _is_fenced(row, payload):
             view = _view(beads, bead_id, views)
             fence = _fence(row, payload, view)
             if fence is not None:
@@ -164,13 +182,7 @@ def _deliver_one(
         elif kind == "label":
             beads.add_label(bead_id, payload["label"], check=True)
         elif kind == "close":
-            if view is not None:  # fenced: owner and status checked in bd's own CAS
-                ok = beads.set_status(bead_id, "closed", if_status=view.status, if_assignee=view.assignee)
-                store.mark_bd_delivered(row["id"])
-                views.pop(bead_id, None)
-                return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=not ok)
-            beads.close(bead_id, check=True)
-            views.pop(bead_id, None)
+            return _deliver_close(store, beads, row, view, views)
         else:
             raise ValueError(f"unknown bd_outbox kind: {kind!r}")
         store.mark_bd_delivered(row["id"])
@@ -179,6 +191,20 @@ def _deliver_one(
         store.mark_bd_delivered(row["id"], error=str(exc))
         log.warning("%s: outbox #%s (%s) delivery failed, will retry: %s", bead_id, row["id"], kind, exc)
         return DeliveryResult(row["id"], bead_id, kind, ok=False, error=str(exc))
+
+
+def _deliver_close(
+    store: Store, beads: BeadsClient, row: dict[str, Any], view: _BeadView | None, views: dict[str, _BeadView]
+) -> DeliveryResult:
+    bead_id = row["bead_id"]
+    if view is not None:  # fenced: owner and status checked in bd's own CAS
+        ok = beads.set_status(bead_id, "closed", if_status=view.status, if_assignee=view.assignee)
+    else:
+        beads.close(bead_id, check=True)
+        ok = True
+    store.mark_bd_delivered(row["id"])
+    views.pop(bead_id, None)
+    return DeliveryResult(row["id"], bead_id, row["kind"], ok=True, conflict=not ok)
 
 
 def _deliver_status(
