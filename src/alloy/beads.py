@@ -41,6 +41,10 @@ CUSTOM_STATUSES = "implementing:wip,waiting-human:frozen,review-ready:active,fai
 # tell at a glance what is Alloy's.
 META_RECIPE = "alloy_recipe"
 META_RUN_ID = "alloy_run_id"
+# The assignee a takeover claim stamps (`claim(..., fence_assignee=...)`): bd
+# can compare-and-set the assignee together with the status, not metadata, so
+# this is the owner change a later status write can be fenced on atomically.
+OWNER_ASSIGNEE_PREFIX = "alloy:"
 META_WORKTREE = "alloy_worktree"
 META_BRANCH = "alloy_branch"
 META_STAGE = "alloy_stage"
@@ -111,6 +115,7 @@ class Bead(BaseModel):
     design: str = ""
     acceptance_criteria: str = ""
     status: str = ""
+    assignee: str | None = None
     priority: int = 2
     issue_type: str = "task"
     labels: list[str] = Field(default_factory=list)
@@ -486,7 +491,14 @@ class BeadsClient:
         """Register Alloy's execution statuses with Beads (idempotent)."""
         self._run(["config", "set", "status.custom", CUSTOM_STATUSES])
 
-    def claim(self, bead_id: str, *, expect: str = STATUS_READY, run_id: str | None = None) -> bool:
+    def claim(
+        self,
+        bead_id: str,
+        *,
+        expect: str = STATUS_READY,
+        run_id: str | None = None,
+        fence_assignee: str | None = None,
+    ) -> bool:
         """Move ready -> implementing, but only if nobody else got there first.
 
         `run_id`, when given, is stamped as `alloy_run_id` metadata in the
@@ -496,12 +508,20 @@ class BeadsClient:
         from bd's status alone, and a crash-recovery pass resolving one could
         silently promote the loser's row instead of the winner's.
 
+        `fence_assignee` (the assignee the caller read, "" for none) also
+        stamps `alloy:<run_id>` as the assignee, CAS'd on that read value: a
+        takeover of a bead already `implementing` changes no status, so this
+        is what lets a stale writer's status CAS (`set_status(...,
+        if_assignee=...)`) see that the bead changed hands.
+
         Returns False on a lost race rather than raising, so the scheduler can
         simply try the next bead.
         """
         args = ["update", bead_id, "-s", STATUS_IMPLEMENTING, "--if-status", expect]
         if run_id is not None:
             args += ["--set-metadata", f"{META_RUN_ID}={run_id}"]
+            if fence_assignee is not None:
+                args += ["-a", f"{OWNER_ASSIGNEE_PREFIX}{run_id}", "--if-assignee", fence_assignee]
         proc = self._run(args, check=False)
         if proc.returncode == 0:
             return True
@@ -509,10 +529,16 @@ class BeadsClient:
             return False
         raise BeadsError(f"claim of {bead_id} failed: {proc.stderr.strip()}")
 
-    def set_status(self, bead_id: str, status: str, *, if_status: str | None = None) -> bool:
+    def set_status(
+        self, bead_id: str, status: str, *, if_status: str | None = None, if_assignee: str | None = None
+    ) -> bool:
+        """`if_assignee` ("" = unassigned) is checked in the same `bd update`
+        as `if_status`; either mismatch writes nothing and returns False."""
         args = ["update", bead_id, "-s", status]
         if if_status:
             args += ["--if-status", if_status]
+        if if_assignee is not None:
+            args += ["--if-assignee", if_assignee]
         proc = self._run(args, check=False)
         if proc.returncode == 0:
             return True

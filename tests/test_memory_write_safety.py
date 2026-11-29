@@ -333,3 +333,95 @@ def test_evicted_coverage_is_sent_for_review_again():
     raw[REVIEW_COVERAGE_KEY] = review_coverage_body(entries)
     loaded = mr.load_coverage(ProjectMemory.from_raw(raw, MemorySpec(max_items=5000, max_chars=10**7)))
     assert set(loaded) < set(entries)
+
+
+# -- review4 cluster D: lock identity follows the Beads database, bounded wait ----
+
+
+def _worktree_of(repo, tmp_path):
+    """A second checkout (git worktree) that bd resolves to `repo`'s database."""
+    import subprocess
+
+    other = tmp_path / "second-checkout"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(other)], cwd=repo, check=True)
+    return other
+
+
+def test_two_checkouts_of_one_beads_database_share_the_lock(beads_project, tmp_path):
+    """Review4: two clients of one Beads database, bound to different
+    checkout paths, take one lock, not one each."""
+    from alloy.beads import BeadsClient
+
+    here, there = BeadsClient(repo=beads_project), BeadsClient(repo=_worktree_of(beads_project, tmp_path))
+    assert here.memories() == there.memories()  # one database
+    entered = threading.Event()
+
+    def other() -> None:
+        with memory_write_lock(there):
+            entered.set()
+
+    with memory_write_lock(here):
+        thread = threading.Thread(target=other, daemon=True)
+        thread.start()
+        assert not entered.wait(RIVAL_WAIT_S), "the other checkout's writer must wait for this lock"
+    thread.join(5)
+    assert entered.is_set()
+
+
+def test_a_held_lock_times_out_with_a_clear_error(tmp_path, monkeypatch):
+    """Review4: a suspended holder cannot block a writer forever."""
+    import pytest
+
+    from alloy import memory_lock
+
+    assert memory_lock.MEMORY_LOCK_TIMEOUT_S == 120
+    monkeypatch.setattr(memory_lock, "MEMORY_LOCK_TIMEOUT_S", 0.3)
+    beads = SimpleNamespace(repo=tmp_path)
+    errors: list[BaseException] = []
+
+    def other() -> None:
+        try:
+            with memory_write_lock(beads):
+                pass
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    with memory_write_lock(beads):
+        thread = threading.Thread(target=other, daemon=True)
+        thread.start()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], memory_lock.MemoryLockTimeout)
+    assert "memory-write.lock" in str(errors[0]) and "0.3" in str(errors[0])
+    with pytest.raises(memory_lock.MemoryLockTimeout):
+        raise errors[0]
+
+
+def test_legacy_apply_review_creates_nothing_in_the_checkout(beads_project, alloy_home):
+    """Review4: with every knob off, an applied review still works, and the
+    only file it adds is the lock, beside the Beads database (whose own
+    .gitignore ignores `*.lock`), not under the checkout's `.alloy/`."""
+    import subprocess
+
+    from alloy.engine import Engine
+    from alloy.memory_lock import memory_lock_path
+
+    engine = Engine.open(beads_project, alloy_home)
+    engine.beads.remember(LESSON_KEY, with_provenance(STORED, "run-1", "t-1", date(2026, 11, 1)))
+    before = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
+    ).stdout
+    plan = ReviewPlan(
+        items=[ReviewPlanItem(key=LESSON_KEY, action="forget", reason="stale", source="reviewer")], reviewer_ok=True
+    )
+
+    result = apply_review(engine, plan, "review-run", today=TODAY)
+
+    assert result["forgotten"] == [LESSON_KEY] and LESSON_KEY not in engine.beads.memories()
+    lock = memory_lock_path(engine.beads)
+    assert lock is not None and lock.is_file() and lock.parent == (beads_project / ".beads").resolve()
+    assert not (beads_project / ".alloy").exists()
+    after = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
+    ).stdout
+    assert set(after.splitlines()) - set(before.splitlines()) <= {"!! .beads/" + lock.name}

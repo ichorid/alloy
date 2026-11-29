@@ -198,7 +198,7 @@ class Engine:
         # which is what fences off any stale outbox row the old owner still
         # has pending (see `alloy.outbox`).
         try:
-            claimed = self.beads.claim(bead_id, expect=bead.status, run_id=run_id)
+            claimed = self.beads.claim(bead_id, expect=bead.status, run_id=run_id, fence_assignee=_takeover_fence(bead))
         except bd.BeadsError:
             # Unknown whether the claim landed (a timeout can still have
             # applied it). Clearing the pid hands the row to the stuck-claim
@@ -1203,6 +1203,22 @@ class Engine:
         if record is None:
             return None
         return read_checkpoint(self.paths.workflows_db, record["thread_id"])
+
+
+def _takeover_fence(bead: Bead) -> str | None:
+    """The assignee a claim of `bead` CASes on and replaces with its own
+    `alloy:<run>` token, or None to leave the assignee alone.
+
+    Only a takeover (the bead already `implementing`, so the claim changes no
+    status) stamps: that is the one ownership change a stale writer's status
+    CAS could not otherwise see. Ordinary claims stay as they were, and a
+    human's assignment is never overwritten."""
+    if bead.status != bd.STATUS_IMPLEMENTING:
+        return None
+    assignee = bead.assignee or ""
+    if assignee and not assignee.startswith(bd.OWNER_ASSIGNEE_PREFIX):
+        return None
+    return assignee
 
 
 def _budget_landed_outbox(landed: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:

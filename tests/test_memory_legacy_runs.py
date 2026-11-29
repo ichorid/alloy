@@ -129,6 +129,76 @@ def test_legacy_marker_wins_over_a_later_start(graph, project, alloy_home, tmp_p
     assert recovered.store.get_retrieval(recovered.run_id)["legacy"] is True
 
 
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_recovered_and_legacy_marked_starts_read_no_live_memory(graph, project, alloy_home, tmp_path, fake_workflow):
+    """Review4 #4: the recovery / legacy-marker check comes before any live
+    memory read; a legacy run's prompts are not rebuilt from current memory."""
+    fake_workflow.configure({}, memories=LESSONS)
+    recipe = load_recipe("fast-track") if graph is fast_track else None
+    recovered = replace(_ctx(project, alloy_home, tmp_path, fake_workflow, recipe=recipe), recovering=True)
+
+    state = graph.initial_state(recovered)
+
+    assert recovered.beads.memories_calls == 0
+    assert state["memory_block"] == "" and state["memory_keys"] == []
+    again = _ctx(project, alloy_home, tmp_path, fake_workflow, store=recovered.store, recipe=recipe)
+    graph.initial_state(again)  # the persisted marker, not `recovering`, decides now
+    assert again.beads.memories_calls == 0
+
+
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_retrieval_off_recovered_start_reads_memory_as_before(graph, project, alloy_home, tmp_path, fake_workflow):
+    """The legacy default is unchanged: with retrieval off a recovered start
+    reads and renders memory exactly as it always did."""
+    fake_workflow.configure({}, memories=LESSONS)
+    recipe = load_recipe("fast-track") if graph is fast_track else None
+    off = MemorySpec()
+    recovered = replace(_ctx(project, alloy_home, tmp_path, fake_workflow, recipe=recipe, memory=off), recovering=True)
+
+    state = graph.initial_state(recovered)
+
+    assert recovered.beads.memories_calls == 1
+    assert state["memory_keys"]
+
+
+@pytest.mark.parametrize("recipe", ["tdd-loop", "fast-track"])
+async def test_adopted_run_without_selection_reads_no_live_memory(
+    recipe, beads_project, alloy_home, fake_harnesses, monkeypatch
+):
+    """Review4 #4 on the engine's real adoption path: the adopted
+    checkpointless run never calls `bd memories`."""
+    fake_harnesses.configure(_graph_script(recipe))
+    bead_id = bd_create(beads_project, "add slugify", alloy_recipe=recipe)
+    engine = _engine_with_retrieval(beads_project, alloy_home, monkeypatch)
+    assert engine.beads.claim(bead_id, run_id="pre-2") is True
+    engine.store.create_claiming_run(
+        run_id="pre-2",
+        bead_id=bead_id,
+        thread_id="pre-2",
+        recipe=recipe,
+        repo=beads_project,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )
+    engine.store.update_run("pre-2", pid=dead_pid())
+    reads: list[str] = []
+    real = BeadsClient.memories
+
+    def counting(self):
+        reads.append("memories")
+        return real(self)
+
+    monkeypatch.setattr(BeadsClient, "memories", counting)
+
+    result = await engine.run(bead_id)
+
+    assert result.outcome == "done" and result.run_id == "pre-2"
+    assert reads == []
+    for prompt in _prompts(fake_harnesses):
+        assert SLUG_LESSON not in prompt
+
+
 async def test_checkpoint_written_without_retrieval_resumes_legacy(project, alloy_home, fake_workflow):
     """A real checkpoint written by a run without retrieval (the pre-upgrade
     shape), resumed after retrieval is turned on: no block, no live read."""
@@ -207,6 +277,67 @@ async def test_fast_track_run_records_retrieved_keys(project, alloy_home, fake_w
     implements = [keys for role, keys in _ledger_keys(harness.store, harness.run_id) if role == "implement"]
     assert implements and all(keys == [SLUG_KEY] for keys in implements)
     assert harness.store.memory_exposure()[SLUG_KEY]["calls"] >= 1
+
+
+TESTS_ONLY = "alloy:lesson:slugify-tests-only"
+WORKER_ONLY = "alloy:lesson:slugify-worker-only"
+
+
+def _role_split_lessons() -> dict[str, str]:
+    """Two lessons that both match the brief, one offered only to the tests
+    role and one only to the implementer and the verifier."""
+    from alloy.memory_meta import LESSON_META_KEY, make_lesson_meta, render_lesson_sidecar
+
+    bodies = {
+        TESTS_ONLY: "slugify helper tests must cover repeated spaces",
+        WORKER_ONLY: "slugify helper code must strip punctuation first",
+    }
+    roles = {TESTS_ONLY: ["tests"], WORKER_ONLY: ["implement", "verifier"]}
+    sidecar = {
+        key: make_lesson_meta(
+            kind="pitfall",
+            paths=["mypkg/*.py"],
+            roles=roles[key],
+            enforceable=False,
+            body=body,
+            at=test_memory_retrieval.DAY,
+        )
+        for key, body in bodies.items()
+    }
+    lessons = {key: with_provenance(body, "run-old", "t-0", test_memory_retrieval.DAY) for key, body in bodies.items()}
+    return {"conv": "use pathlib", **lessons, LESSON_META_KEY: render_lesson_sidecar(sidecar)}
+
+
+async def test_branched_sessions_record_the_keys_they_inherited(project, alloy_home, fake_workflow):
+    """Review4 #5: an implementer / verifier branched off the tests session
+    (fork, then resume) holds what the tests session received -- the tests
+    role's lessons -- and its resumed prompt carries no block of its own. The
+    ledger records those inherited keys, not the role's own selection."""
+    from test_session_branches import _codex_config, _scenario
+
+    fake_workflow.configure(_scenario(), memories=_role_split_lessons())
+    harness = make_harness(
+        project, alloy_home, bead=_bead(), beads=_beads(project, fake_workflow), config=_codex_config(memory=ON)
+    )
+    try:
+        final = await harness.start()
+    finally:
+        harness.close()
+
+    assert final["outcome"] == "done"
+    roles = final["memory_retrieval"]["roles"]
+    assert TESTS_ONLY in roles["tests"] and WORKER_ONLY not in roles["tests"]
+    assert WORKER_ONLY in roles["implement"] and TESTS_ONLY not in roles["implement"]
+    implement = fake_workflow.calls_for("implement")
+    verifier = fake_workflow.calls_for("verifier")
+    assert implement[0].get("fork") == "tests-thread" and verifier[0].get("fork") == "tests-thread"
+    for call in implement + verifier:
+        assert RETRIEVAL_HEADER not in call["prompt"]  # a branched prompt carries no block of its own
+    ledger = _ledger_keys(harness.store, harness.run_id)
+    branched = [keys for role, keys in ledger if role in ("implement", "verifier")]
+    assert len(branched) == len(implement) + len(verifier)
+    assert all(keys == roles["tests"] for keys in branched), ledger
+    assert harness.store.memory_exposure().get(WORKER_ONLY) is None
 
 
 async def test_retrieval_off_run_records_unknown_exposure(project, alloy_home, fake_workflow):

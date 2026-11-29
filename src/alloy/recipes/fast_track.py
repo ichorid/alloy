@@ -47,7 +47,7 @@ from alloy.recipes.shared_verification import (
     resumable_session,
 )
 from alloy.recipes.state import FastTrackState
-from alloy.recipes.tdd_loop import arm_memory, existing_lessons, flag_stale_embed_block, run_retrieval, with_retrieval
+from alloy.recipes.tdd_loop import arm_memory, existing_lessons, flag_stale_embed_block, run_memory, with_retrieval
 from alloy.recipes.workflow_nodes import (
     _make_node__capture_bugs,
     _make_node__dispatch_critics,
@@ -377,9 +377,8 @@ def build_graph(ctx: RunContext):
 
 
 def initial_state(ctx: RunContext) -> FastTrackState:
-    memory: ProjectMemory | None = ctx.project_memory()
+    memory, retrieval = run_memory(ctx)  # a legacy run reads no live memory
     flag_stale_embed_block(ctx, memory)
-    retrieval = run_retrieval(ctx, memory)
     return with_retrieval(ctx, memory, retrieval, _fast_track_initial_state(ctx, memory, arm_memory(memory, retrieval)))
 
 

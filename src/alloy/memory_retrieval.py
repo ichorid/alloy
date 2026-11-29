@@ -299,6 +299,45 @@ class RunRetrieval:
     holdout: bool = False
 
 
+def run_memory(ctx: Any) -> tuple[ProjectMemory | None, RunRetrieval]:
+    """The run-start memory snapshot and the run's retrieval, for both
+    graphs' ``initial_state``.
+
+    With ``memory.retrieval`` on, the legacy check comes first: a run that is
+    legacy/no-retrieval for good (a recovered run without a persisted
+    selection -- it gets the legacy marker now -- or a run that already has
+    the marker) reads no live memory at all, so nothing in its prompts is
+    rebuilt from today's memory. Every other run (and every run with
+    retrieval off, the legacy default) reads the snapshot once, as before,
+    and goes through ``run_retrieval``."""
+    legacy = _legacy_for_good(ctx)
+    if legacy is not None:
+        return None, legacy
+    memory = ctx.project_memory()
+    return memory, run_retrieval(ctx, memory)
+
+
+def _legacy_for_good(ctx: Any) -> RunRetrieval | None:
+    """``run_retrieval``'s answer for a legacy run, resolved from the store
+    alone; None when the run is not (known to be) legacy for good."""
+    from alloy.store import ARM_HOLDOUT
+
+    spec = ctx.recipe.memory
+    if not spec.enabled or not spec.retrieval.enabled:
+        return None
+    store = ctx.store
+    try:
+        stored = store.get_retrieval(ctx.run_id)
+        if stored is None and getattr(ctx, "recovering", False):
+            stored = store.save_retrieval(ctx.run_id, legacy_marker(LEGACY_RECOVERED))
+        if stored is None or _valid(stored):
+            return None
+        return RunRetrieval(None, store.set_run_arm(ctx.run_id, None) == ARM_HOLDOUT)
+    except Exception:
+        log.warning("%s: could not read the memory retrieval; resolving it with memory", ctx.run_id, exc_info=True)
+        return None
+
+
 def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> RunRetrieval:
     """The run's selection and arm, for ``initial_state`` -- resolved before
     anything renders the memory block.

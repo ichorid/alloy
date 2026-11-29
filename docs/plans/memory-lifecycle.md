@@ -244,3 +244,32 @@ reports without switches. Section 2's "every behaviour change has a switch" is r
 Harvest conflict (P1.2): the stored-body check is compare-before-write; a lost race becomes a
 proposal. A contradictory replacement is always a proposal for the review role (never an
 automatic overwrite).
+
+Memory write lock (review round 4). The guarded harvest write (`memory.harvest_write_guard`),
+the `alloy:meta:lessons` sidecar writer and an applied review take one `flock`
+(`alloy.memory_lock`). Its identity is the Beads database `bd context --json` names, not the
+checkout: `<beads dir>/alloy-memory-write.lock` for an embedded database (bd's own
+`.beads/.gitignore` ignores `*.lock`; nothing is added to the checkout), a per-user runtime
+file keyed by project id and database name for a server database, and
+`<repo>/.alloy/locks/memory-write.lock` only when bd names no database. Acquisition gives up
+after 120 s with `MemoryLockTimeout`, so a suspended holder cannot block writers forever.
+Residual limitation, accepted (no storage-level CAS: `bd` has none for memories): a writer
+that does not take the lock -- a direct `bd remember`/`bd forget` by a human or another tool,
+the legacy unguarded harvest write (`harvest_write_guard` off, the default), an Alloy on
+another machine sharing a server database -- can still land between our compare and our
+write. The read-back after the write catches only a rival that lands *after* our write; a
+rival value overwritten by ours is lost without a trace.
+Legacy runs (P2.2), precisely: with `memory.retrieval.enabled`, the legacy check (a persisted
+legacy marker, or a recovered run without a selection, which gets the marker) comes before
+any memory read in both graphs' `initial_state`; such a run renders no memory block at all.
+With retrieval off every run reads the run-start snapshot as before.
+Exposure (P2.3): a call records the lesson keys its session actually holds. A cold call holds
+its own task layer's keys; an implementer or verifier branched from (or resumed into) the
+tests session is sent a prompt without a task layer and holds the tests role's keys, which
+the `tests_session` record carries; a session record without them is unknown (`NULL`).
+Hand landing (P0.3) fencing: a `status`/`close` outbox row puts the assignee seen at its
+ownership read into the same `bd update` CAS as the status, and a takeover claim (bead
+already `implementing`) stamps `alloy:<run>` as the assignee in its claim CAS, so a takeover
+after that read makes the close lose. Ordinary claims leave the assignee alone; the window
+that remains needs a reopen and an ordinary claim both landing between the read and the
+write, or a takeover of a bead a human is assigned to.

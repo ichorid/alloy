@@ -207,7 +207,9 @@ def append_unique(path: Path, record: dict[str, Any], exists: Callable[[dict[str
     two writers of the same uniquely keyed record (concurrent recoveries of
     one operation) cannot both pass the check. Plain `O_APPEND` writers that
     take no lock are unaffected. The write is flushed and fsynced before
-    returning; any failure raises OSError."""
+    returning, and so is a line that is already there (an earlier append may
+    have been flushed and then failed its fsync); any failure raises
+    OSError."""
     import fcntl
 
     line = json.dumps(record, default=str, separators=(",", ":")).encode() + b"\n"
@@ -222,6 +224,9 @@ def append_unique(path: Path, record: dict[str, Any], exists: Callable[[dict[str
             except ValueError:
                 continue
             if isinstance(existing, dict) and exists(existing):
+                # Found is not durable: an earlier append can have been
+                # flushed and then failed its fsync. Sync before vouching.
+                os.fsync(handle.fileno())
                 return False
         # A torn last line (a crashed writer) must not swallow this record.
         handle.write((b"\n" if data and not data.endswith(b"\n") else b"") + line)

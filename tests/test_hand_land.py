@@ -508,3 +508,139 @@ def test_a_failed_run_is_settled_done_without_a_done_event(engine, beads_project
     _assert_landed(engine, bead, run_id, sha)
     assert not [e for e in engine.store.events.read() if e.get("bead") == bead and e["event"] == "done"]
     assert engine.store.finished_runs_since_last_review() == finished_before
+
+
+# -- review4 cluster D ----------------------------------------------------------
+
+
+def _stalled(engine: Engine, repo: Path, title: str = "stalled work") -> tuple[str, str, str]:
+    """A bead `implementing` for a run whose process is gone, plus its commit."""
+    bead = bd_create(repo, title)
+    run_id = f"run-{bead}"
+    assert engine.beads.claim(bead, run_id=run_id)
+    engine.store.create_run(
+        run_id=run_id,
+        bead_id=bead,
+        thread_id=run_id,
+        recipe="tdd-loop",
+        repo=engine.repo,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )
+    engine.store.update_run(run_id, status=RUN_RUNNING, pid=None)
+    return bead, run_id, _commit(repo, f"{bead}: {title}")
+
+
+def test_a_takeover_after_the_ownership_read_cannot_be_closed(engine, beads_project, tmp_path, monkeypatch):
+    """Review4 #1: another Alloy home takes the `implementing` bead over
+    (status unchanged, new owner) after delivery read and checked the owner
+    but before the status write. The close must lose, in bd's own CAS."""
+    from alloy import outbox
+
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    foreign = Engine.open(beads_project, tmp_path / "foreign-home")
+    fence = outbox._fence
+    taken: list[str] = []
+
+    def fence_then_takeover(row, payload, view):
+        verdict = fence(row, payload, view)
+        if verdict is None and row["kind"] == "status" and not taken:
+            run_id, _reverts, _bead = foreign._claim(foreign.beads.show(bead), "tdd-loop")
+            taken.append(run_id)
+        return verdict
+
+    monkeypatch.setattr(outbox, "_fence", fence_then_takeover)
+    with pytest.raises(LandingError, match="not closed"):
+        land(engine, bead, why="landed", commit=sha)
+
+    assert taken
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING
+    assert shown.metadata.get(bd.META_RUN_ID) == taken[0]
+    assert engine.store.landing_for_bead(bead)["state"] != hand_land.STATE_RECONCILED
+    assert not _terminal_events(engine, bead)
+
+
+def test_an_fsync_failure_after_the_event_append_is_not_reconciled(engine, beads_project, monkeypatch):
+    """Review4 #2: the event line is written and flushed, then fsync fails.
+    A retry finds that line; it must still sync it (and fail while syncing
+    fails) before the landing counts as reconciled."""
+    import os
+
+    from alloy import events as events_module
+
+    bead, run_id, sha = _parked(engine, beads_project)
+    target = os.path.realpath(engine.store.events.path)
+    real_fsync = os.fsync
+    failing = [True]
+
+    def fsync(fd):
+        if failing[0] and os.path.realpath(f"/proc/self/fd/{fd}") == target:
+            raise OSError(5, "simulated fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(events_module.os, "fsync", fsync)
+    with pytest.raises(LandingError, match="hand-landed event"):
+        land(engine, bead, why="landed")
+    assert [e["event"] for e in _terminal_events(engine, bead)] == [EVENT_HAND_LANDED]  # appended, not synced
+
+    with pytest.raises(LandingError, match="hand-landed event"):
+        recover_landings(engine, [bead])
+    assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_CLOSED
+
+    failing[0] = False
+    recover_landings(engine, [bead])
+    _assert_landed(engine, bead, run_id, sha)
+
+
+@pytest.mark.parametrize("landed_in_bd", [True, False])
+def test_a_dead_claiming_run_can_be_hand_landed(engine, beads_project, landed_in_bd):
+    """Review4 #6: a `claiming` row whose process died (known before the
+    landing validated the bead) does not block the landing; it is settled."""
+    from test_recovery import dead_pid
+
+    bead = bd_create(beads_project, "stalled claim")
+    run_id = f"run-{bead}"
+    engine.store.create_claiming_run(
+        run_id=run_id,
+        bead_id=bead,
+        thread_id=run_id,
+        recipe="tdd-loop",
+        repo=engine.repo,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )
+    engine.store.update_run(run_id, pid=dead_pid())
+    if landed_in_bd:
+        assert engine.beads.claim(bead, run_id=run_id)
+    sha = _commit(beads_project, f"{bead}: finished by hand")
+
+    land(engine, bead, why="the claim died; finished by hand", commit=sha)
+
+    op = engine.store.landing_for_bead(bead)
+    assert op is not None and op["state"] == hand_land.STATE_RECONCILED
+    assert engine.beads.show(bead).status == bd.STATUS_DONE
+    assert engine.store.get_run(run_id)["status"] == RUN_DONE
+    assert [e["event"] for e in _terminal_events(engine, bead)] == [EVENT_HAND_LANDED]
+
+
+def test_a_live_claiming_run_still_refuses_the_landing(engine, beads_project):
+    bead = bd_create(beads_project, "being claimed")
+    run_id = f"run-{bead}"
+    engine.store.create_claiming_run(
+        run_id=run_id,
+        bead_id=bead,
+        thread_id=run_id,
+        recipe="tdd-loop",
+        repo=engine.repo,
+        worktree=None,
+        branch=None,
+        log_dir=None,
+    )  # pid: this live process
+    sha = _commit(beads_project, f"{bead}: work")
+
+    with pytest.raises(LandingError):
+        land(engine, bead, why="landed", commit=sha)
+    assert engine.store.landing_for_bead(bead) is None

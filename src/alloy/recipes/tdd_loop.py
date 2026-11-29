@@ -45,6 +45,7 @@ from alloy.config import RoleSpec as RoleSpec
 from alloy.memory_embed import is_block_stale as is_block_stale
 from alloy.memory_embed import last_review_date as last_review_date
 from alloy.memory_retrieval import RunRetrieval, harvest_selection, retrieval_query
+from alloy.memory_retrieval import run_memory as run_memory
 from alloy.memory_retrieval import run_retrieval as run_retrieval
 from alloy.models import CALIBRATION_KEY as CALIBRATION_KEY
 from alloy.models import CHECK_HINTS_KEY as CHECK_HINTS_KEY
@@ -486,9 +487,8 @@ def build_graph(ctx: RunContext, *, skip_context: bool = False):
 
 
 def initial_state(ctx: RunContext) -> TddState:
-    memory = ctx.project_memory()
+    memory, retrieval = run_memory(ctx)  # a legacy run reads no live memory
     flag_stale_embed_block(ctx, memory)
-    retrieval = run_retrieval(ctx, memory)
     return with_retrieval(ctx, memory, retrieval, _tdd_initial_state(ctx, memory, arm_memory(memory, retrieval)))
 
 

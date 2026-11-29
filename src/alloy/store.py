@@ -590,8 +590,8 @@ class Store:
 
         `known_run_ids` are the bead's runs as the caller read them before
         validating. Under the same lock `create_claiming_run` takes, a run
-        outside that set, any `claiming` row, or a `running` row with a live
-        pid raises `LandingRaced`: a claim that began after the validation
+        outside that set, a `claiming` row whose process is alive, or a
+        `running` row with a live pid raises `LandingRaced`: a claim that began after the validation
         read is never closed by the landing."""
         now = utcnow().isoformat()
         with self.connect() as conn:
@@ -606,7 +606,11 @@ class Store:
                 for live in conn.execute(
                     "SELECT * FROM runs WHERE bead_id = ? AND status IN (?, ?)", (bead_id, RUN_CLAIMING, RUN_RUNNING)
                 ).fetchall():
-                    if live["status"] == RUN_CLAIMING or (_pid_alive(live["pid"]) and live["pid"] != os.getpid()):
+                    # A `claiming` row is refused while its process lives (this
+                    # one included: a claim in flight here); one whose process
+                    # died is a stalled claim, landable like a stalled run.
+                    claiming = live["status"] == RUN_CLAIMING
+                    if _pid_alive(live["pid"]) and (claiming or live["pid"] != os.getpid()):
                         raise LandingRaced(f"{bead_id} is being claimed or run by run {live['run_id']}")
                 conn.execute(
                     "INSERT INTO landing_operations (op_id, bead_id, sha, run_id, owner_run_id, state, why,"

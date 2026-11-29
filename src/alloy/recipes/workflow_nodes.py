@@ -89,6 +89,7 @@ from alloy.recipes.shared_verification import (
     limit_refused,
     limit_stop,
     resumable_session,
+    with_session_keys,
 )
 from alloy.recipes.state import CriticInput, TddState
 from alloy.worktree import is_test_path, tree_fingerprint
@@ -479,12 +480,17 @@ def _make_node_write_tests(ctx, _capture_bugs):
             # Every tests pass (first or repair) is a new revision: branches
             # forked from an older one (implementer, verifier) are re-forked.
             previous = state.get("tests_session") or {}
-            update["tests_session"] = {
-                "runner": result.runner,
-                "model": result.model,
-                "session_id": result.session_id,
-                "revision": int(previous.get("revision") or 0) + 1,
-            }
+            # The session holds the tests role's lesson block (sent on its
+            # first, fresh call); its branches inherit exactly that.
+            update["tests_session"] = with_session_keys(
+                {
+                    "runner": result.runner,
+                    "model": result.model,
+                    "session_id": result.session_id,
+                    "revision": int(previous.get("revision") or 0) + 1,
+                },
+                lesson_keys(state, "tests"),
+            )
         return update
 
     return write_tests

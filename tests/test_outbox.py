@@ -31,6 +31,7 @@ class FakeBeadsClient:
     def __init__(self) -> None:
         self.statuses: dict[str, str] = {}
         self.metadata: dict[str, dict] = {}
+        self.assignees: dict[str, str] = {}
         self.notes: list[tuple[str, str]] = []
         self.closed: list[str] = []
         self.calls: list[tuple[str, tuple]] = []
@@ -47,13 +48,22 @@ class FakeBeadsClient:
     def show(self, bead_id: str) -> Bead:
         self.calls.append(("show", (bead_id,)))
         self._maybe_fail("show")
-        return Bead(id=bead_id, status=self.statuses.get(bead_id, ""), metadata=dict(self.metadata.get(bead_id, {})))
+        return Bead(
+            id=bead_id,
+            status=self.statuses.get(bead_id, ""),
+            assignee=self.assignees.get(bead_id) or None,
+            metadata=dict(self.metadata.get(bead_id, {})),
+        )
 
-    def set_status(self, bead_id: str, status: str, *, if_status: str | None = None) -> bool:
+    def set_status(
+        self, bead_id: str, status: str, *, if_status: str | None = None, if_assignee: str | None = None
+    ) -> bool:
         self.calls.append(("set_status", (bead_id, status, if_status)))
         self._maybe_fail("set_status")
         current = self.statuses.get(bead_id)
         if if_status is not None and current != if_status:
+            return False
+        if if_assignee is not None and self.assignees.get(bead_id, "") != if_assignee:
             return False
         self.statuses[bead_id] = status
         return True

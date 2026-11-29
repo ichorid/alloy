@@ -19,10 +19,15 @@ with its status CAS, so the stamp is exactly "the run whose claim landed
 last"; a run that no longer owns the bead has nothing left to say to it, and
 its row is consumed as a conflict, like a lost CAS. Notes are history about
 their own run and are delivered regardless. bd has no metadata CAS, so the
-check is a read just before the (still status-CAS-guarded) write: the
-remaining window needs two foreign writes (a reopen *and* a new claim)
-landing between that read and this write, versus "any time during an
-outage" before.
+check is a read just before the write. A `status` or `close` row then puts
+the assignee that read saw into the same `bd update` CAS as the status, and
+a takeover claim (bead already `implementing`, so no status change) stamps
+its own `alloy:<run>` assignee in its claim CAS -- so a takeover landing
+after the ownership read makes the write lose. What remains open needs two
+foreign writes in that window (a reopen *and* an ordinary claim, which does
+not stamp), or a takeover of a bead a human is assigned to (never
+overwritten, so not fenced); `metadata`/`label` rows keep the read-only
+check.
 
 A payload may carry `expect_owner` (a run id, or null for "no owner"): the
 row is then delivered only while bd's `alloy_run_id` is exactly that, for
@@ -71,6 +76,7 @@ class _BeadView:
 
     status: str
     owner: str | None
+    assignee: str = ""
 
 
 def deliver_pending(store: Store, beads: BeadsClient, *, bead_id: str | None = None) -> list[DeliveryResult]:
@@ -104,7 +110,9 @@ def _view(beads: BeadsClient, bead_id: str, views: dict[str, _BeadView]) -> _Bea
     if view is None:
         bead = beads.show(bead_id)  # BeadsError: a transient failure like any other
         owner = bead.metadata.get(META_RUN_ID)
-        view = views[bead_id] = _BeadView(status=bead.status, owner=str(owner) if owner else None)
+        view = views[bead_id] = _BeadView(
+            status=bead.status, owner=str(owner) if owner else None, assignee=bead.assignee or ""
+        )
     return view
 
 
@@ -156,6 +164,11 @@ def _deliver_one(
         elif kind == "label":
             beads.add_label(bead_id, payload["label"], check=True)
         elif kind == "close":
+            if view is not None:  # fenced: owner and status checked in bd's own CAS
+                ok = beads.set_status(bead_id, "closed", if_status=view.status, if_assignee=view.assignee)
+                store.mark_bd_delivered(row["id"])
+                views.pop(bead_id, None)
+                return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=not ok)
             beads.close(bead_id, check=True)
             views.pop(bead_id, None)
         else:
@@ -193,7 +206,13 @@ def _deliver_status(
             )
             return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=True)
         if_status = current
-    ok = beads.set_status(bead_id, payload["status"], if_status=if_status)
+    # A fenced row's ownership check is a read; the assignee it saw goes into
+    # the same CAS as the status, so a takeover after that read (which stamps
+    # its own assignee, see `BeadsClient.claim`) makes this write lose.
+    if view is not None:
+        ok = beads.set_status(bead_id, payload["status"], if_status=if_status, if_assignee=view.assignee)
+    else:
+        ok = beads.set_status(bead_id, payload["status"], if_status=if_status)
     store.mark_bd_delivered(row["id"])
     if ok:
         if bead_id in views:

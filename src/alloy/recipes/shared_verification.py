@@ -223,6 +223,7 @@ async def _ask_verifier(
             schema=schema,
             iteration=iteration,
             retrieved_keys=exposed,
+            held_keys=session_keys(tests_session),
         )
     except Exception as exc:
         return None, f"verifier failed: {exc}", {}
@@ -292,8 +293,12 @@ async def call_on_branch(
       becomes the role's session for later calls.
 
     Returns the result and the role's session to keep (None = keep nothing).
-    `retrieved_keys` (the lesson keys of the role's task layer) go on every
-    call made, branch or cold: a branch's session already holds the block.
+    `retrieved_keys` (the lesson keys of the role's task layer) go on a cold
+    call, which sends the full prompt. A branch is sent the resumed prompt,
+    which has no task layer: it records the keys its session holds instead
+    (`session_keys`) -- for a fork of the tests session the tests role's
+    keys, for the role's own session whatever it was opened with -- and a
+    kept session remembers them.
     """
     revision = (tests_session or {}).get("revision")
     enabled = getattr(ctx.recipe, "branch_from_tests", False)
@@ -304,14 +309,17 @@ async def call_on_branch(
     if enabled and tests_session and tests_session.get("session_id"):
         call_kwargs: dict[str, Any] = {}
         branch_spec: RoleSpec | None = None
+        held: Sequence[str] | None = None
         if own and own.get("session_id") and own.get("forked_from_revision") == revision:
             branch_spec = replace(spec, runner=own["runner"], model=own.get("model") or spec.model, fallback=None)
             if ctx.can_branch(branch_spec, fork=False):
                 call_kwargs = {"resume_session": own["session_id"]}
+                held = session_keys(own)
         if not call_kwargs:
             branch_spec = _session_spec(spec, tests_session, read_only=read_only)
             if branch_spec is not None and ctx.can_branch(branch_spec, fork=True):
                 call_kwargs = {"fork_session": tests_session["session_id"]}
+                held = session_keys(tests_session)
         if call_kwargs and branch_spec is not None:
             own_or_branch_tried = True
             result = await ctx.call(
@@ -320,17 +328,20 @@ async def call_on_branch(
                 branch_prompt,
                 schema=schema,
                 iteration=iteration,
-                retrieved_keys=retrieved_keys,
+                retrieved_keys=held,
                 **call_kwargs,
             )
             if result.ok:
                 session_id = result.session_id or call_kwargs.get("resume_session")
-                kept = {
-                    "runner": branch_spec.runner,
-                    "model": branch_spec.model,
-                    "session_id": session_id,
-                    "forked_from_revision": revision,
-                }
+                kept = with_session_keys(
+                    {
+                        "runner": branch_spec.runner,
+                        "model": branch_spec.model,
+                        "session_id": session_id,
+                        "forked_from_revision": revision,
+                    },
+                    held,
+                )
                 return result, kept if session_id else None
             if limit_refused(result):
                 return result, own
@@ -345,13 +356,38 @@ async def call_on_branch(
     if result.ok and result.session_id and own_or_branch_tried:
         # The branch could not be opened this time; the cold session takes
         # its place, so later calls of this role still continue a session.
-        kept = {
-            "runner": result.runner,
-            "model": result.model,
-            "session_id": result.session_id,
-            "forked_from_revision": revision,
-        }
+        kept = with_session_keys(
+            {
+                "runner": result.runner,
+                "model": result.model,
+                "session_id": result.session_id,
+                "forked_from_revision": revision,
+            },
+            retrieved_keys,
+        )
     return result, kept
+
+
+SESSION_KEYS = "retrieved_keys"
+"""Key of a kept session record (`tests_session`, a role's own branch)
+listing the lesson keys that session was given; absent = unknown (retrieval
+off, or a record from before it was tracked)."""
+
+
+def session_keys(session: dict[str, Any] | None) -> list[str] | None:
+    """The lesson keys `session` holds (see `SESSION_KEYS`)."""
+    keys = (session or {}).get(SESSION_KEYS)
+    return list(keys) if isinstance(keys, list) else None
+
+
+def with_session_keys(session: dict[str, Any], keys: Sequence[str] | None) -> dict[str, Any]:
+    """`session` plus the keys it holds; unchanged when they are unknown, so
+    a retrieval-off run's session records stay as they were."""
+    return session if keys is None else {**session, SESSION_KEYS: list(keys)}
+
+
+_OWN_SESSION: Any = object()
+"""`call_in_session`'s default `held_keys`: the session is the role's own."""
 
 
 async def call_in_session(
@@ -365,14 +401,16 @@ async def call_in_session(
     schema: dict[str, Any] | None = None,
     iteration: int = 0,
     retrieved_keys: Sequence[str] | None = None,
+    held_keys: Any = _OWN_SESSION,
 ) -> AgentResult:
     """Call `role` inside the tests writer's session when `session_id` is set,
     else fresh with the full `prompt`.
 
     A resumed call that fails is retried once fresh, through the role's normal
     fallback chain; the ledger's usage_json `resumed` says which happened.
-    `retrieved_keys` go on both calls: a resumed session already holds the
-    block its first prompt carried."""
+    The fresh call records `retrieved_keys` (its prompt's task layer); the
+    resumed one records `held_keys`, the keys the resumed session holds
+    (default: `retrieved_keys`, right when it is `role`'s own session)."""
     if session_id is not None:
         result = await ctx.call(
             role,
@@ -381,7 +419,7 @@ async def call_in_session(
             schema=schema,
             iteration=iteration,
             resume_session=session_id,
-            retrieved_keys=retrieved_keys,
+            retrieved_keys=retrieved_keys if held_keys is _OWN_SESSION else held_keys,
         )
         if result.ok:
             return result
