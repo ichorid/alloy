@@ -23,13 +23,11 @@ check is a read just before the write. A `status` or `close` row then puts
 the assignee that read saw into the same `bd update` CAS as the status, and
 a takeover claim (bead already `implementing`, so no status change) stamps
 its own `alloy:<run>` assignee in its claim CAS -- so a takeover landing
-after the ownership read makes the write lose. A bead a human is assigned
-to keeps that assignee through a takeover, so a fenced status write to an
-`implementing` human-assigned bead parks it first (`_fenced_set_status`):
-the park is a CAS no later takeover can get past, and the owner is re-read
-after it. What remains open needs two foreign writes in that window (a
-reopen *and* an ordinary claim, which does not stamp); `metadata`/`label`
-rows keep the read-only check.
+after the ownership read makes the write lose. What remains open needs two
+foreign writes in that window (a reopen *and* an ordinary claim, which does
+not stamp), or a takeover of a bead a human is assigned to (never
+overwritten, so not fenced); `metadata`/`label` rows keep the read-only
+check.
 
 A payload may carry `expect_owner` (a run id, or null for "no owner"): the
 row is then delivered only while bd's `alloy_run_id` is exactly that, for
@@ -50,15 +48,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from alloy.beads import (
-    META_RUN_ID,
-    META_SETTLE_LOCK,
-    OWNER_ASSIGNEE_PREFIX,
-    STATUS_IMPLEMENTING,
-    STATUS_WAITING_HUMAN,
-    BeadsClient,
-    BeadsError,
-)
+from alloy.beads import META_RUN_ID, BeadsClient, BeadsError
 from alloy.store import Store
 
 log = logging.getLogger("alloy.outbox")
@@ -87,7 +77,6 @@ class _BeadView:
     status: str
     owner: str | None
     assignee: str = ""
-    settle_lock: str | None = None
 
 
 def deliver_pending(store: Store, beads: BeadsClient, *, bead_id: str | None = None) -> list[DeliveryResult]:
@@ -119,20 +108,12 @@ def deliver_pending(store: Store, beads: BeadsClient, *, bead_id: str | None = N
 def _view(beads: BeadsClient, bead_id: str, views: dict[str, _BeadView]) -> _BeadView:
     view = views.get(bead_id)
     if view is None:
-        view = views[bead_id] = _read_view(beads, bead_id)
+        bead = beads.show(bead_id)  # BeadsError: a transient failure like any other
+        owner = bead.metadata.get(META_RUN_ID)
+        view = views[bead_id] = _BeadView(
+            status=bead.status, owner=str(owner) if owner else None, assignee=bead.assignee or ""
+        )
     return view
-
-
-def _read_view(beads: BeadsClient, bead_id: str) -> _BeadView:
-    bead = beads.show(bead_id)  # BeadsError: a transient failure like any other
-    owner = bead.metadata.get(META_RUN_ID)
-    lock = bead.metadata.get(META_SETTLE_LOCK)
-    return _BeadView(
-        status=bead.status,
-        owner=str(owner) if owner else None,
-        assignee=bead.assignee or "",
-        settle_lock=str(lock) if lock else None,
-    )
 
 
 def _fence(row: dict[str, Any], payload: dict[str, Any], view: _BeadView) -> str | None:
@@ -184,7 +165,7 @@ def _deliver_one(
             beads.add_label(bead_id, payload["label"], check=True)
         elif kind == "close":
             if view is not None:  # fenced: owner and status checked in bd's own CAS
-                ok = _fenced_set_status(beads, row, payload, view, "closed", view.status)
+                ok = beads.set_status(bead_id, "closed", if_status=view.status, if_assignee=view.assignee)
                 store.mark_bd_delivered(row["id"])
                 views.pop(bead_id, None)
                 return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=not ok)
@@ -211,10 +192,6 @@ def _deliver_status(
     bead_id, kind = row["bead_id"], row["kind"]
     if_status = payload.get("if_status")
     allowed = payload.get("if_status_in")
-    if view is not None and _holds_settle_lock(row, view):
-        # This very row parked the bead before a crash or a failed re-read:
-        # finish it from where it stopped (`_fenced_set_status`).
-        if_status, allowed = STATUS_IMPLEMENTING, None
     if allowed is not None:
         current = view.status if view is not None else _view(beads, bead_id, views).status
         if current not in allowed:
@@ -233,14 +210,13 @@ def _deliver_status(
     # the same CAS as the status, so a takeover after that read (which stamps
     # its own assignee, see `BeadsClient.claim`) makes this write lose.
     if view is not None:
-        ok = _fenced_set_status(beads, row, payload, view, payload["status"], if_status)
+        ok = beads.set_status(bead_id, payload["status"], if_status=if_status, if_assignee=view.assignee)
     else:
         ok = beads.set_status(bead_id, payload["status"], if_status=if_status)
     store.mark_bd_delivered(row["id"])
     if ok:
         if bead_id in views:
             views[bead_id].status = payload["status"]
-            views[bead_id].settle_lock = None
     else:
         views.pop(bead_id, None)  # bd moved under us: re-read before trusting it again
         # Something else -- most likely a human -- already moved bd
@@ -256,72 +232,3 @@ def _deliver_status(
             if_status,
         )
     return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=not ok)
-
-
-def _settle_token(row: dict[str, Any]) -> str:
-    """Names one outbox row in bd's `alloy_settle_lock` (row ids repeat across
-    Alloy homes; the creation time makes the pair unique in practice)."""
-    return f"outbox:{row['id']}:{row.get('created_at') or ''}"
-
-
-def _holds_settle_lock(row: dict[str, Any], view: _BeadView) -> bool:
-    return view.status == STATUS_WAITING_HUMAN and view.settle_lock == _settle_token(row)
-
-
-def _fenced_set_status(
-    beads: BeadsClient,
-    row: dict[str, Any],
-    payload: dict[str, Any],
-    view: _BeadView,
-    status: str,
-    if_status: str | None,
-) -> bool:
-    """An owner-fenced status write; False when it lost.
-
-    Normally one `bd update` CAS on the status and the assignee `view` saw:
-    a takeover stamps its own `alloy:<run>` assignee, so it makes this lose.
-    A takeover of a bead a *human* is assigned to stamps nothing (the
-    assignment is never overwritten, the status stays `implementing`), so
-    nothing bd can compare-and-set would change. For that case the write
-    first parks the bead -- `implementing` -> `waiting-human` plus an
-    `alloy_settle_lock` naming this row, one CAS -- so no takeover (which
-    CASes on `implementing`) can land from then on; then re-reads the owner:
-    still the one the fence expects, the target status is written (CAS on the
-    parked state, clearing the lock); another run's, the bead is put back to
-    `implementing` for it and the write loses. A crash in between leaves the
-    bead parked in `waiting-human` (frozen, so nothing dispatches it) with
-    the lock, and redelivering the row finishes from there."""
-    bead_id = row["bead_id"]
-    held = _holds_settle_lock(row, view)
-    human = bool(view.assignee) and not view.assignee.startswith(OWNER_ASSIGNEE_PREFIX)
-    if not held and not (human and if_status == STATUS_IMPLEMENTING):
-        return beads.set_status(bead_id, status, if_status=if_status, if_assignee=view.assignee)
-    token = _settle_token(row)
-    if not held and not beads.set_status(
-        bead_id,
-        STATUS_WAITING_HUMAN,
-        if_status=STATUS_IMPLEMENTING,
-        if_assignee=view.assignee,
-        set_metadata={META_SETTLE_LOCK: token},
-    ):
-        return False
-    parked = _read_view(beads, bead_id)
-    if not _holds_settle_lock(row, parked) or parked.assignee != view.assignee:
-        return False  # moved on since we parked it: not ours to finish or restore
-    if _fence(row, payload, parked) is not None:
-        log.info("%s: outbox #%s: a takeover landed before the park; putting the bead back", bead_id, row["id"])
-        beads.set_status(
-            bead_id,
-            STATUS_IMPLEMENTING,
-            if_status=STATUS_WAITING_HUMAN,
-            if_assignee=view.assignee,
-            unset_metadata=[META_SETTLE_LOCK],
-        )
-        return False
-    return beads.set_status(
-        bead_id,
-        status,
-        if_status=STATUS_WAITING_HUMAN,
-        if_assignee=view.assignee,
-        unset_metadata=[META_SETTLE_LOCK],
-    )

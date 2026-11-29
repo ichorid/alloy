@@ -260,7 +260,8 @@ gives up after 120 s with `MemoryLockTimeout` (a `MemoryLockUnavailable`), so a 
 holder cannot block writers forever. An applied review takes the lock only when a knob whose
 writers share it is on (`review_batching`, `harvest_write_guard`, `quarantine`,
 `lesson_metadata`); with every knob off it writes exactly as before, with no lock lookup and
-no lock file.
+no lock file, and the rebase of an existing `alloy:meta:lessons` sidecar also runs without
+the lock (compare-before-write kept).
 Legacy runs (P2.2), precisely: with `memory.retrieval.enabled`, the legacy check (a persisted
 legacy marker, or a recovered run without a selection, which gets the marker) comes before
 any memory read in both graphs' `initial_state`; such a run renders no memory block at all.
@@ -276,15 +277,12 @@ the `tests_session` record carries; a session record without them is unknown (`N
 Hand landing (P0.3) fencing: a `status`/`close` outbox row puts the assignee seen at its
 ownership read into the same `bd update` CAS as the status, and a takeover claim (bead
 already `implementing`) stamps `alloy:<run>` as the assignee in its claim CAS, so a takeover
-after that read makes the close lose. Ordinary claims leave the assignee alone. A takeover of a bead a human is
-assigned to keeps the assignee (and the status), so a fenced write to an `implementing`
-human-assigned bead parks it first: one CAS to `waiting-human` plus `alloy_settle_lock`
-naming the outbox row; no takeover (a CAS on `implementing`) lands after that. It then
-re-reads the owner run id each claim stamps (`alloy_run_id`): still the expected one, it
-writes the target status (CAS on the parked state, lock cleared); another run's, it puts the
-bead back to `implementing` and the write loses. A crash in between leaves the bead parked
-(frozen, never dispatched) and redelivery finishes it. The window that remains needs a
-reopen and an ordinary claim both landing between the read and the write.
+after that read makes the close lose. Ordinary claims leave the assignee alone. The close is that single CAS and nothing else:
+it never moves the bead through an intermediate status, so it cannot consume or undo another
+writer's terminal update. A same-store claim is excluded atomically by the landing/claim
+exclusion in Alloy's own store (a started landing refuses the claim, a live claim refuses
+the landing). A human reassignment after the read changes the assignee and makes the close
+lose. What stays open is listed under Known limitations.
 
 ### Known limitations
 
@@ -295,7 +293,13 @@ reopen and an ordinary claim both landing between the read and the write.
   our compare and our write. The read-back after the write catches only a rival that lands
   *after* our write; a rival value overwritten by ours is lost without a trace. This is a
   design limitation of Beads, not something the lock can fix.
-- Parking a human-assigned bead in `waiting-human` is visible for the duration of two `bd`
-  calls; a run that took the bead over just before the park sees its own status CAS writes
-  in that window lose. A crash leaves the bead parked until the row is redelivered.
+- Stale landing close after a foreign takeover: Beads has no claim token, so the close can
+  compare-and-set only the status and the assignee. A takeover by a *different* Alloy store
+  (another Alloy home, which the landing/claim exclusion cannot see) of a bead a human is
+  assigned to keeps both: the status stays `implementing` and the human assignment is never
+  overwritten. Landing between the landing's ownership read and its close CAS, such a takeover
+  is not seen and the stale close lands (the takeover's own later terminal update then finds
+  the bead closed). The same holds for a reopen and an ordinary claim both landing in that
+  window. Unassigned and `alloy:`-assigned beads are fenced (a takeover stamps
+  `alloy:<run>`), and so are same-store claims.
 

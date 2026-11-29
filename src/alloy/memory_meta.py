@@ -26,6 +26,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Protocol
@@ -306,6 +307,7 @@ def update_lesson_meta(
     *,
     attempts: int = 3,
     create: bool = True,
+    lock: bool = True,
 ) -> bool:
     """Apply ``mutate`` to the stored sidecar entries and write the result.
 
@@ -316,9 +318,11 @@ def update_lesson_meta(
     that does not take the lock starts the next attempt. With
     ``create=False`` an absent sidecar is left absent. Returns True when the
     stored sidecar ends up as computed (or nothing needed writing), False when
-    the attempts ran out or the stored sidecar is from a newer version."""
+    the attempts ran out or the stored sidecar is from a newer version.
+    ``lock=False`` (a legacy review, every memory knob off) skips the lock --
+    no lookup, no lock file -- and keeps the compare-before-write."""
     for _ in range(max(attempts, 1)):
-        with memory_write_lock(beads):
+        with memory_write_lock(beads) if lock else nullcontext():
             stored = beads.memories().get(LESSON_META_KEY)
             if stored is None and not create:
                 return True
@@ -344,12 +348,14 @@ def rebase_after_review(
     *,
     updated: dict[str, str],
     forgotten: Iterable[str],
+    lock: bool = True,
 ) -> bool:
     """Keep the sidecar in step with an applied review: an updated lesson's
     entry is re-recorded for its new body (kind, paths, roles, enforceable
     unchanged), a forgotten lesson's entry is dropped. Does nothing, and reads
     nothing, when ``memory`` (the review's snapshot) has no sidecar or the
-    review touched no lesson."""
+    review touched no lesson. ``lock`` is passed to ``update_lesson_meta``:
+    False when the review itself runs without the memory write lock."""
     gone = {key for key in forgotten if key.startswith(LESSON_KEY_PREFIX)}
     changed = {key: body for key, body in updated.items() if key.startswith(LESSON_KEY_PREFIX)}
     if memory is None or LESSON_META_KEY not in memory.entries or not (gone or changed):
@@ -372,7 +378,7 @@ def rebase_after_review(
         return entries
 
     try:
-        return update_lesson_meta(beads, mutate, create=False)
+        return update_lesson_meta(beads, mutate, create=False, lock=lock)
     except Exception:
         log.warning("could not update %s after the review", LESSON_META_KEY, exc_info=True)
         return False

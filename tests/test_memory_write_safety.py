@@ -479,6 +479,68 @@ def test_legacy_apply_review_takes_no_lock_and_creates_no_file(beads_project, al
     assert set(after.splitlines()) == set(before.splitlines())
 
 
+def test_legacy_apply_review_rebases_an_existing_sidecar_without_the_lock(beads_project, alloy_home, monkeypatch):
+    """Review6 #7: every knob off, the review's memory snapshot holds an
+    ``alloy:meta:lessons`` sidecar and the review forgets a lesson with an
+    entry, so the sidecar rebase has work. It must take no lock, do no lock
+    discovery and create no file -- and not wait while another writer holds
+    the database's memory lock -- yet still drop the forgotten entry."""
+    import subprocess
+    import time
+
+    from alloy import memory_lock
+    from alloy.engine import Engine
+    from alloy.memory_meta import render_lesson_sidecar
+
+    engine = Engine.open(beads_project, alloy_home)
+    other = "alloy:lesson:other"
+    engine.beads.remember(LESSON_KEY, with_provenance(STORED, "run-1", "t-1", date(2026, 11, 1)))
+    engine.beads.remember(LESSON_META_KEY, render_lesson_sidecar({LESSON_KEY: _meta(STORED), other: _meta("o")}))
+    memory = ProjectMemory.from_raw(engine.beads.memories(), MemorySpec())
+    assert LESSON_META_KEY in memory.entries
+    holder = SimpleNamespace(repo=alloy_home / "holder")
+    held_path = memory_lock.memory_lock_path(holder)
+    lookups: list[object] = []
+    monkeypatch.setattr(memory_lock, "MEMORY_LOCK_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(memory_lock, "memory_lock_path", lambda beads: lookups.append(beads) or held_path)
+    before = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
+    ).stdout
+    plan = ReviewPlan(
+        items=[ReviewPlanItem(key=LESSON_KEY, action="forget", reason="stale", source="reviewer")], reviewer_ok=True
+    )
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with memory_write_lock(holder):
+            holding.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert holding.wait(5)
+    lookups.clear()
+    try:
+        started = time.monotonic()
+        result = apply_review(engine, plan, "review-run", today=TODAY, memory=memory, spec=MemorySpec())
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        thread.join(5)
+
+    assert result["forgotten"] == [LESSON_KEY] and LESSON_KEY not in engine.beads.memories()
+    assert lookups == []
+    assert elapsed < 2.0
+    entries = parse_lesson_sidecar(engine.beads.memories()[LESSON_META_KEY]).entries
+    assert set(entries) == {other}
+    assert not (beads_project / ".alloy").exists()
+    assert not list((beads_project / ".beads").glob("*memory-write*.lock"))
+    after = subprocess.run(
+        ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
+    ).stdout
+    assert set(after.splitlines()) == set(before.splitlines())
+
+
 def test_apply_review_takes_the_lock_when_a_knob_needs_it(tmp_path):
     """With a knob that needs it on, the review waits for a held lock."""
     from alloy.memory_schedule import review_needs_lock

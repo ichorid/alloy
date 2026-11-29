@@ -191,7 +191,8 @@ def apply_review(
     re-recorded for their new body and those of forgotten lessons dropped.
     The memory writes run under the memory write lock (``alloy.memory_lock``)
     only when ``review_needs_lock(spec)`` (or ``quarantine``) says a knob needs
-    it; the sidecar rebase takes it on its own when there is a sidecar."""
+    it; the sidecar rebase then runs inside it, and without it otherwise (no
+    lock lookup, no lock file, even with an existing sidecar)."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
@@ -199,7 +200,8 @@ def apply_review(
         today=today,
         quarantine=quarantine,
     )
-    with memory_write_lock(engine.beads) if review_needs_lock(spec) or quarantine else nullcontext():
+    locked = review_needs_lock(spec) or quarantine
+    with memory_write_lock(engine.beads) if locked else nullcontext():
         for key in apply.forgets:
             engine.beads.forget(key)
         for key, content in apply.remembers:
@@ -209,6 +211,7 @@ def apply_review(
             memory,
             updated={key: parse_provenance(content)[0] for key, content in apply.remembers},
             forgotten=apply.forgets,
+            lock=locked,
         )
     review_bead: str | None = None
     created = False
