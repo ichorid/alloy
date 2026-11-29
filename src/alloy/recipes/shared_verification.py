@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from alloy.config import RoleSpec
+from alloy.memory_retrieval import retrieved_keys as lesson_keys
 from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     AcceptanceVerdict,
@@ -111,8 +113,11 @@ async def classify(
     model_cls,
     default,
     iteration: int = 0,
+    retrieved_keys: Sequence[str] | None = None,
 ):
     """Validate a classifier's answer, returning the supplied default on failure.
+
+    `retrieved_keys`: the lesson keys the prompt carries (`RunContext.call`).
 
     The default's reason records the failure; its identity signals defaulting.
     An answer whose reason is placeholder text ("test") is asked for once
@@ -127,6 +132,7 @@ async def classify(
                 prompt,
                 schema=model_cls.schema_for_agents(),
                 iteration=iteration,
+                retrieved_keys=retrieved_keys,
             )
         except Exception as exc:
             default.reason = f"{role} failed: {exc}"
@@ -186,6 +192,7 @@ async def _ask_verifier(
     prompt = verifier_prompt(*prompt_args, **prompt_kwargs)
     resumed_prompt = verifier_prompt(*prompt_args, **prompt_kwargs, resumed=True)
     schema = VerifierAction.schema_for_agents()
+    exposed = lesson_keys(state, "verifier")
     if can_branch_tests_session(ctx, spec, tests_session, read_only=True) or state.get("verifier_session"):
         try:
             result, session = await call_on_branch(
@@ -199,6 +206,7 @@ async def _ask_verifier(
                 read_only=True,
                 schema=schema,
                 iteration=iteration,
+                retrieved_keys=exposed,
             )
         except Exception as exc:
             return None, f"verifier failed: {exc}", {}
@@ -206,7 +214,15 @@ async def _ask_verifier(
     session_id = resumable_session(spec, tests_session)
     try:
         result = await call_in_session(
-            ctx, "verifier", spec, prompt, resumed_prompt, session_id=session_id, schema=schema, iteration=iteration
+            ctx,
+            "verifier",
+            spec,
+            prompt,
+            resumed_prompt,
+            session_id=session_id,
+            schema=schema,
+            iteration=iteration,
+            retrieved_keys=exposed,
         )
     except Exception as exc:
         return None, f"verifier failed: {exc}", {}
@@ -255,6 +271,7 @@ async def call_on_branch(
     read_only: bool,
     schema: dict[str, Any] | None = None,
     iteration: int = 0,
+    retrieved_keys: Sequence[str] | None = None,
 ) -> tuple[AgentResult, dict[str, Any] | None]:
     """Call `role` on its own branch of the tests writer's session.
 
@@ -275,6 +292,8 @@ async def call_on_branch(
       becomes the role's session for later calls.
 
     Returns the result and the role's session to keep (None = keep nothing).
+    `retrieved_keys` (the lesson keys of the role's task layer) go on every
+    call made, branch or cold: a branch's session already holds the block.
     """
     revision = (tests_session or {}).get("revision")
     enabled = getattr(ctx.recipe, "branch_from_tests", False)
@@ -295,7 +314,15 @@ async def call_on_branch(
                 call_kwargs = {"fork_session": tests_session["session_id"]}
         if call_kwargs and branch_spec is not None:
             own_or_branch_tried = True
-            result = await ctx.call(role, branch_spec, branch_prompt, schema=schema, iteration=iteration, **call_kwargs)
+            result = await ctx.call(
+                role,
+                branch_spec,
+                branch_prompt,
+                schema=schema,
+                iteration=iteration,
+                retrieved_keys=retrieved_keys,
+                **call_kwargs,
+            )
             if result.ok:
                 session_id = result.session_id or call_kwargs.get("resume_session")
                 kept = {
@@ -313,7 +340,7 @@ async def call_on_branch(
                 branch_spec.label,
                 (result.error or f"exit {result.exit_code}")[:200],
             )
-    result = await ctx.call(role, spec, prompt, schema=schema, iteration=iteration)
+    result = await ctx.call(role, spec, prompt, schema=schema, iteration=iteration, retrieved_keys=retrieved_keys)
     kept = None
     if result.ok and result.session_id and own_or_branch_tried:
         # The branch could not be opened this time; the cold session takes
@@ -337,12 +364,15 @@ async def call_in_session(
     session_id: str | None,
     schema: dict[str, Any] | None = None,
     iteration: int = 0,
+    retrieved_keys: Sequence[str] | None = None,
 ) -> AgentResult:
     """Call `role` inside the tests writer's session when `session_id` is set,
     else fresh with the full `prompt`.
 
     A resumed call that fails is retried once fresh, through the role's normal
-    fallback chain; the ledger's usage_json `resumed` says which happened."""
+    fallback chain; the ledger's usage_json `resumed` says which happened.
+    `retrieved_keys` go on both calls: a resumed session already holds the
+    block its first prompt carried."""
     if session_id is not None:
         result = await ctx.call(
             role,
@@ -351,6 +381,7 @@ async def call_in_session(
             schema=schema,
             iteration=iteration,
             resume_session=session_id,
+            retrieved_keys=retrieved_keys,
         )
         if result.ok:
             return result
@@ -361,7 +392,7 @@ async def call_in_session(
             spec.label,
             (result.error or f"exit {result.exit_code}")[:200],
         )
-    return await ctx.call(role, spec, prompt, schema=schema, iteration=iteration)
+    return await ctx.call(role, spec, prompt, schema=schema, iteration=iteration, retrieved_keys=retrieved_keys)
 
 
 def _implementer_changed_tests(ctx: RunContext, state: TddState) -> list[str]:
@@ -875,6 +906,7 @@ def _make_judge_node(ctx, _implementer):
                 prompt,
                 schema=JudgeDecision.schema_for_agents(),
                 iteration=state.get("iteration", 0),
+                retrieved_keys=lesson_keys(state, "judge"),
             )
             if limit_refused(result):
                 return {

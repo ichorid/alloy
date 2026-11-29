@@ -11,6 +11,7 @@ from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERE
 from alloy.config import RoleSpec
 from alloy.memory_lock import memory_write_lock
 from alloy.memory_meta import make_lesson_meta, update_lesson_meta
+from alloy.memory_retrieval import retrieved_keys as lesson_keys
 from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     CALIBRATION_KEY,
@@ -230,6 +231,7 @@ def _make_node_gather_context(ctx, _capture_bugs, record_memory_contradictions):
             ),
             schema=CONTEXT_SCHEMA,
             iteration=0,
+            retrieved_keys=lesson_keys(state, "context"),
         )
         reported_bugs = _capture_bugs("context", result, state, 0)
         packet = _context_from(result)
@@ -408,6 +410,7 @@ def _make_node_estimate(ctx):
                 ),
                 model_cls=ComplexityEstimate,
                 default=default,
+                retrieved_keys=lesson_keys(state, "estimate"),
             )
             level = answer.complexity
             source = "default" if answer is default else "estimate"
@@ -444,6 +447,7 @@ def _make_node_write_tests(ctx, _capture_bugs):
             session_id=session_id,
             schema=TestsOutput.schema_for_agents(),
             iteration=0,
+            retrieved_keys=lesson_keys(state, "tests"),
         )
         reported_bugs = _capture_bugs("tests", result, state, 0)
         if limit_refused(result):
@@ -743,6 +747,7 @@ def _make_node_implement(ctx, _capture_bugs):
             tests_session=None if live_tiered else state.get("tests_session"),
             read_only=False,
             iteration=iteration,
+            retrieved_keys=lesson_keys(state, "implement"),
         )
         reported_bugs = _capture_bugs("implement", result, state, iteration)
         if limit_refused(result):

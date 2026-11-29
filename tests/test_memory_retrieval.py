@@ -36,7 +36,6 @@ from conftest import (
 from support import await_role, load_config, make_bead, make_harness
 
 from alloy.beads import BeadsClient
-from alloy.checkpoints import open_checkpointer
 from alloy.config import MemorySpec, RetrievalSpec, load_recipe
 from alloy.memory_meta import LESSON_META_KEY, make_lesson_meta, render_lesson_sidecar
 from alloy.memory_retrieval import (
@@ -474,25 +473,8 @@ async def test_tdd_resume_from_checkpoint_keeps_the_snapshot_after_live_change(p
     assert beads.memories_calls == 1
 
 
-async def test_tdd_old_checkpoint_without_snapshot_is_legacy_and_reads_no_live_memory(
-    project, alloy_home, fake_workflow
-):
-    fake_workflow.configure(_script(), memories=LESSONS)
-    beads = _beads(project, fake_workflow)
-    config = replace(load_config(), memory=ON)
-    harness = make_harness(project, alloy_home, bead=_bead(), beads=beads, config=config)
-    async with open_checkpointer(alloy_home / "workflows.db") as checkpointer:
-        ctx = harness.context(checkpointer)
-        graph = tdd_loop.build_graph(ctx)
-        state = tdd_loop.initial_state(ctx)
-        state.pop("memory_retrieval")  # a checkpoint written before this feature
-        final = await graph.ainvoke(state, harness.config)
-
-    assert final["outcome"] == "done"
-    assert final.get("memory_retrieval") is None
-    for call in fake_workflow.calls:
-        assert RETRIEVAL_HEADER not in call.get("prompt", "")
-    assert beads.memories_calls == 1
+# A real checkpoint written without retrieval, and a run the engine recovers
+# without a selection: tests/test_memory_legacy_runs.py.
 
 
 def _fast_track_script():

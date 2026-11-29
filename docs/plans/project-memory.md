@@ -252,17 +252,24 @@ raising N only moves beads into the holdout. It is assigned once when a run
 starts with retrieval on and written to the run's `arm` column; from then on
 the row wins over the hash: a resume keeps it, and a reroute or a remediation
 child inherits it, whatever N says by then. A run that already stored a
-retrieval selection stays `treated`. The holdout arm gets exactly the legacy
-memory block and no `## Retrieved lessons` block. With N 0, or retrieval off,
-no arm is assigned (`unknown`).
+retrieval selection stays `treated`. The arm is resolved before the memory
+block is rendered: the holdout arm gets exactly the legacy memory block (as
+with every switch off, `quarantine` included) and no `## Retrieved lessons`
+block. With N 0, or retrieval off, no arm is assigned (`unknown`). A run the
+engine adopts or resumes without a recorded selection (one started before
+retrieval, even with no checkpoint yet) never selects: it gets a persisted
+legacy marker, no block and no new arm. Each `agent_calls` row of a role that
+carries the retrieved block records its keys (`retrieved_keys`); other rows,
+and every row with retrieval off, record NULL (unknown).
 
 Manager and worker memory are separate (memory-lifecycle E2). Lessons whose
 metadata says `kind: process` (how Alloy or the operator works) and every
 `alloy:operator:*` key are the manager's memory: `retrieval` never offers
 them to a worker role (the harvest input, which may refine any lesson, still
-sees process lessons), and `alloy manager brief` lists them under `Manager
-memory`, one line each (provenance stripped, at most 20), read with `bd
-memories` from the repository. The pinned block is unchanged: with
+sees process lessons), and `alloy manager brief --memory` lists them under
+`Manager memory`, one line each (provenance stripped, at most 20), read with
+`bd memories` from the repository. Without `--memory` (the default, and the
+installed SessionStart hook) the brief reads no Beads memory, as before. The pinned block is unchanged: with
 `retrieval` off every prompt is as before.
 
 `alloy memory stats [--since T] [--json]` (memory-lifecycle P2.3) reads the
@@ -333,7 +340,7 @@ lifecycle transition (hit-based TTL is deferred).
 - `active`: an `alloy:lesson:*` key in the store that is not quarantined.
   It feeds harvest and the review, and worker prompts through `retrieval`
   (never `kind: process` lessons, which are manager memory and appear in
-  `alloy manager brief`).
+  `alloy manager brief --memory`).
 - `promoted`: moved up to the procedural tier. `alloy memory
   promote-candidates` lists enforceable lessons shown in at least 3 distinct
   beads with a suggested mechanism (test, lint rule, check); a human writes

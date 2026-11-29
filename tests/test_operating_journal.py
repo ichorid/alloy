@@ -251,7 +251,7 @@ class _CallCtx:
         self.answers = list(answers)
         self.calls = 0
 
-    async def call(self, role, spec, prompt, *, schema=None, iteration=0):
+    async def call(self, role, spec, prompt, *, schema=None, iteration=0, retrieved_keys=None):
         self.calls += 1
         return self.answers.pop(0)
 

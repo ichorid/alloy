@@ -652,6 +652,7 @@ class Engine:
             log_dir=log_dir,
             beads=self.beads,
             checkout_note=checkout_note,
+            recovering=not fresh,
             limit_state=self.limit_state_reader(),
         )
         return ctx

@@ -22,6 +22,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from alloy.memory_retrieval import retrieved_keys as lesson_keys
 from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
     CHECK_HINTS_KEY,
@@ -46,7 +47,7 @@ from alloy.recipes.shared_verification import (
     resumable_session,
 )
 from alloy.recipes.state import FastTrackState
-from alloy.recipes.tdd_loop import existing_lessons, flag_stale_embed_block, with_retrieval
+from alloy.recipes.tdd_loop import arm_memory, existing_lessons, flag_stale_embed_block, run_retrieval, with_retrieval
 from alloy.recipes.workflow_nodes import (
     _make_node__capture_bugs,
     _make_node__dispatch_critics,
@@ -170,6 +171,7 @@ def _make_node_fast_implement(ctx: RunContext, _capture_bugs):
             session_id=session_id,
             schema=FastTrackVerdict.schema_for_agents(),
             iteration=iteration,
+            retrieved_keys=lesson_keys(state, "implement"),
         )
         reported_bugs = _capture_bugs("implement", result, state, iteration)
         if limit_refused(result):
@@ -377,16 +379,21 @@ def build_graph(ctx: RunContext):
 def initial_state(ctx: RunContext) -> FastTrackState:
     memory: ProjectMemory | None = ctx.project_memory()
     flag_stale_embed_block(ctx, memory)
-    return with_retrieval(ctx, memory, _fast_track_initial_state(ctx, memory))
+    retrieval = run_retrieval(ctx, memory)
+    return with_retrieval(ctx, memory, retrieval, _fast_track_initial_state(ctx, memory, arm_memory(memory, retrieval)))
 
 
-def _fast_track_initial_state(ctx: RunContext, memory: ProjectMemory | None) -> FastTrackState:
+def _fast_track_initial_state(
+    ctx: RunContext, memory: ProjectMemory | None, prompt: ProjectMemory | None
+) -> FastTrackState:
+    """``prompt`` (``arm_memory``) feeds what the worker prompts render;
+    ``memory`` what harvest reads."""
     return FastTrackState(
         bead_id=ctx.bead.id,
         run_id=ctx.run_id,
         title=ctx.bead.title,
-        memory_block=memory.render() if memory is not None else "",
-        memory_check_hints=memory.prompt_body(CHECK_HINTS_KEY) if memory is not None else "",
+        memory_block=prompt.render() if prompt is not None else "",
+        memory_check_hints=prompt.prompt_body(CHECK_HINTS_KEY) if prompt is not None else "",
         memory_pinned_checks="",
         memory_calibration="",
         memory_keys=sorted(memory.entries) if memory is not None else [],

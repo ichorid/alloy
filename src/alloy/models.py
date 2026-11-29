@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import PurePosixPath
@@ -951,6 +951,16 @@ class ProjectMemory:
             else:
                 entries[key] = MemoryEntry(key, content, "human")
         return cls(entries=entries, max_items=spec.max_items, max_chars=spec.max_chars, quarantine=spec.quarantine)
+
+    def legacy(self) -> ProjectMemory:
+        """This memory as the legacy render sees it, ``memory.quarantine``
+        off: nothing quarantined, lessons pinnable, bodies unquoted. The
+        holdout (control) arm's prompts are built from it (memory-lifecycle
+        §8: the control arm gets exactly the legacy memory block)."""
+        if not self.quarantine:
+            return self
+        entries = {key: replace(entry, quarantine=None) for key, entry in self.entries.items()}
+        return ProjectMemory(entries=entries, max_items=self.max_items, max_chars=self.max_chars)
 
     def _pinnable(self, entry: MemoryEntry) -> bool:
         if not entry.included:

@@ -87,7 +87,11 @@ def test_brief_shows_manager_memory_read_from_beads(tmp_path, monkeypatch):
     ledger = ManagerLedger(tmp_path / "manager-state.json")
     ledger.add("promise", "check the landing")
 
-    stdout = CliRunner().invoke(app, ["manager", "brief", "--root", str(tmp_path)], catch_exceptions=False).stdout
+    stdout = (
+        CliRunner()
+        .invoke(app, ["manager", "brief", "--memory", "--root", str(tmp_path)], catch_exceptions=False)
+        .stdout
+    )
 
     lines = stdout.splitlines()
     heading = lines.index("Manager memory")
@@ -116,9 +120,34 @@ def test_brief_reports_unreadable_beads_memory_and_still_renders(tmp_path, monke
     monkeypatch.setattr(cli_module, "_brief_memories", broken)
     ManagerLedger(tmp_path / "manager-state.json").add("promise", "check the landing")
 
-    stdout = CliRunner().invoke(app, ["manager", "brief", "--root", str(tmp_path)], catch_exceptions=False).stdout
+    stdout = (
+        CliRunner()
+        .invoke(app, ["manager", "brief", "--memory", "--root", str(tmp_path)], catch_exceptions=False)
+        .stdout
+    )
 
     lines = stdout.splitlines()
     heading = lines.index("Manager memory")
     assert lines[heading + 1].startswith("  Error: bd memories")
     assert "check the landing" in stdout
+
+
+def test_default_brief_reads_no_beads_memory(tmp_path, monkeypatch):
+    """All switches off (no ``--memory``): the SessionStart brief is the legacy
+    one -- no ``bd memories`` read, no wait on bd, no new section."""
+    from typer.testing import CliRunner
+
+    import alloy.cli as cli_module
+    from alloy.cli import app
+
+    def unexpected(repo):
+        raise AssertionError("the default brief must not read Beads memory")
+
+    monkeypatch.setattr(cli_module, "_brief_memories", unexpected)
+    monkeypatch.setenv("ALLOY_AGENT", "manager")
+    ManagerLedger(tmp_path / "manager-state.json").add("promise", "check the landing")
+
+    for args in (["manager", "brief"], ["manager", "brief", "--hook"]):
+        stdout = CliRunner().invoke(app, [*args, "--root", str(tmp_path)], catch_exceptions=False).stdout
+        assert "check the landing" in stdout
+        assert "Manager memory" not in stdout

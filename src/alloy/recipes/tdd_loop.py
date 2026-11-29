@@ -44,7 +44,7 @@ from alloy.beads import META_RECIPE as META_RECIPE
 from alloy.config import RoleSpec as RoleSpec
 from alloy.memory_embed import is_block_stale as is_block_stale
 from alloy.memory_embed import last_review_date as last_review_date
-from alloy.memory_retrieval import harvest_selection, retrieval_query
+from alloy.memory_retrieval import RunRetrieval, harvest_selection, retrieval_query
 from alloy.memory_retrieval import run_retrieval as run_retrieval
 from alloy.models import CALIBRATION_KEY as CALIBRATION_KEY
 from alloy.models import CHECK_HINTS_KEY as CHECK_HINTS_KEY
@@ -488,39 +488,47 @@ def build_graph(ctx: RunContext, *, skip_context: bool = False):
 def initial_state(ctx: RunContext) -> TddState:
     memory = ctx.project_memory()
     flag_stale_embed_block(ctx, memory)
-    return with_retrieval(ctx, memory, _tdd_initial_state(ctx, memory))
+    retrieval = run_retrieval(ctx, memory)
+    return with_retrieval(ctx, memory, retrieval, _tdd_initial_state(ctx, memory, arm_memory(memory, retrieval)))
 
 
-def with_retrieval(ctx: RunContext, memory: ProjectMemory | None, state: Any) -> Any:
+def arm_memory(memory: ProjectMemory | None, retrieval: RunRetrieval) -> ProjectMemory | None:
+    """The memory the run's prompt layer renders from: the legacy render for
+    the holdout (control) arm, ``memory`` itself otherwise."""
+    return memory.legacy() if memory is not None and retrieval.holdout else memory
+
+
+def with_retrieval(ctx: RunContext, memory: ProjectMemory | None, retrieval: RunRetrieval, state: Any) -> Any:
     """``state`` plus ``memory_retrieval`` when ``memory.retrieval`` selected
     (and persisted) lessons for this run, and plus ``memory_harvest_keys``
     with ``memory.harvest_bounded`` on; unchanged otherwise (legacy)."""
-    retrieval = run_retrieval(ctx, memory)
-    if retrieval is not None:
-        state["memory_retrieval"] = retrieval
+    if retrieval.snapshot is not None:
+        state["memory_retrieval"] = retrieval.snapshot
     spec = ctx.recipe.memory
     if spec.enabled and spec.harvest_bounded and memory is not None:
         state["memory_harvest_keys"] = harvest_selection(memory, retrieval_query(ctx.bead))
     return state
 
 
-def _tdd_initial_state(ctx: RunContext, memory: ProjectMemory | None) -> TddState:
+def _tdd_initial_state(ctx: RunContext, memory: ProjectMemory | None, prompt: ProjectMemory | None) -> TddState:
+    """``prompt`` (``arm_memory``) feeds what the worker prompts render;
+    ``memory`` what harvest reads."""
     return TddState(
         bead_id=ctx.bead.id,
         run_id=ctx.run_id,
         title=ctx.bead.title,
-        memory_block=memory.render() if memory is not None else "",
-        memory_check_hints=memory.prompt_body(CHECK_HINTS_KEY) if memory is not None else "",
-        memory_pinned_checks=memory.body_of(PINNED_CHECK_HINTS_KEY) if memory is not None else "",
-        memory_calibration=memory.body_of(CALIBRATION_KEY) if memory is not None else "",
+        memory_block=prompt.render() if prompt is not None else "",
+        memory_check_hints=prompt.prompt_body(CHECK_HINTS_KEY) if prompt is not None else "",
+        memory_pinned_checks=prompt.body_of(PINNED_CHECK_HINTS_KEY) if prompt is not None else "",
+        memory_calibration=prompt.body_of(CALIBRATION_KEY) if prompt is not None else "",
         memory_keys=sorted(memory.entries) if memory is not None else [],
         memory_lessons=existing_lessons(memory),
         memory_regressions={
             key: entry.body
-            for key, entry in memory.entries.items()
+            for key, entry in prompt.entries.items()
             if key.startswith(REGRESSION_KEY_PREFIX) and entry.quarantine is None
         }
-        if memory is not None
+        if prompt is not None
         else {},
         iteration=0,
         consiliums=0,

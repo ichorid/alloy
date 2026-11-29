@@ -11,8 +11,12 @@ nothing reselects on a later iteration or a resume.
 
 A run started again before its first checkpoint reuses the persisted
 selection. A run or checkpoint without one (retrieval off, the holdout arm,
-an older checkpoint) is legacy/no-retrieval: no block, and live memory is
-never read for it. Zero selected lessons is a valid selection.
+an older checkpoint, a run the engine recovers without one -- it may predate
+retrieval, and gets a persisted legacy marker) is legacy/no-retrieval: no
+block, and live memory is never read for it. Zero selected lessons is a valid
+selection. The holdout arm is resolved before the memory block is rendered:
+its prompts carry exactly the legacy block, whatever ``memory.quarantine``
+says (``ProjectMemory.legacy``).
 
 Scoring is deterministic and needs no model: the words of the bead brief
 (title, description, design, acceptance) that also occur in a lesson's key or
@@ -274,31 +278,65 @@ def with_retrieved(brief: str, state: Mapping[str, Any], role: str) -> str:
     return f"{brief}\n\n{block}" if block else brief
 
 
-def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> dict[str, Any] | None:
-    """The run's selection, for ``initial_state``: the one already persisted
-    for this run (a restart before the first checkpoint), else a new one from
-    ``memory`` (the run-start snapshot), persisted before it is returned.
-    None -- legacy, no retrieval -- when retrieval is off, the run is in the
-    holdout arm, there is no memory, or the selection cannot be persisted.
-    The run's holdout arm is assigned here, before anything else
-    (``alloy.memory_holdout``)."""
+LEGACY_RECOVERED = "recovered-without-selection"
+"""``reason`` of the legacy marker a recovered run without a selection gets."""
+
+
+def legacy_marker(reason: str) -> dict[str, Any]:
+    """The row persisted for a run that is legacy/no-retrieval for good. It
+    is not a valid snapshot (no ``lessons``/``roles``), so nothing renders
+    from it and no later start of the run selects."""
+    return {"legacy": True, "reason": reason, "version": RETRIEVAL_SNAPSHOT_VERSION}
+
+
+@dataclass(frozen=True)
+class RunRetrieval:
+    """What ``run_retrieval`` resolved for a run: its selection (None:
+    legacy, no block) and whether it is the holdout (control) arm, whose
+    prompts carry exactly the legacy memory block."""
+
+    snapshot: dict[str, Any] | None = None
+    holdout: bool = False
+
+
+def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> RunRetrieval:
+    """The run's selection and arm, for ``initial_state`` -- resolved before
+    anything renders the memory block.
+
+    A fresh start (``ctx.recovering`` false) takes the selection already
+    persisted for this run, else makes a new one from ``memory`` (the
+    run-start snapshot) and persists it before returning. A recovered run
+    (the engine adopting or resuming a run it did not just claim) never
+    selects: without a persisted selection it may predate retrieval, so it is
+    recorded as legacy (``legacy_marker``) and joins no arm it does not
+    already have. The selection is None -- legacy, no retrieval -- when
+    retrieval is off, the run is legacy, it is in the holdout arm, there is no
+    memory, or the selection cannot be persisted. The holdout arm is assigned
+    here, before the selection (``alloy.memory_holdout``)."""
     from alloy.memory_holdout import assign_run_arm
     from alloy.store import ARM_HOLDOUT
 
     spec = ctx.recipe.memory
     if not spec.enabled or not spec.retrieval.enabled:
-        return None
+        return RunRetrieval()
     store = ctx.store
+    holdout = False
     try:
         stored = store.get_retrieval(ctx.run_id)
+        if stored is None and getattr(ctx, "recovering", False):
+            stored = store.save_retrieval(ctx.run_id, legacy_marker(LEGACY_RECOVERED))
+        if stored is not None and not _valid(stored):
+            # Legacy for good (or unreadable): keep whatever arm the row has.
+            return RunRetrieval(None, store.set_run_arm(ctx.run_id, None) == ARM_HOLDOUT)
         arm = assign_run_arm(store, ctx.run_id, ctx.bead.id, spec, retrieved=stored is not None)
         if stored is not None:
-            return stored if _valid(stored) else None
-        if arm == ARM_HOLDOUT or memory is None:
-            return None
+            return RunRetrieval(stored)
+        holdout = arm == ARM_HOLDOUT
+        if holdout or memory is None:
+            return RunRetrieval(None, holdout)
         snapshot = build_snapshot(memory, retrieval_query(ctx.bead), spec.retrieval)
         saved = store.save_retrieval(ctx.run_id, snapshot)
     except Exception:
         log.warning("%s: could not persist the memory retrieval; running without it", ctx.run_id, exc_info=True)
-        return None
-    return saved if _valid(saved) else None
+        return RunRetrieval(None, holdout)
+    return RunRetrieval(saved if _valid(saved) else None)

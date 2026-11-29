@@ -75,6 +75,11 @@ class RunContext:
     beads: BeadsClient | None = None
     checkout_note: str = ""
     """Set by the engine; see `task_brief`."""
+    recovering: bool = False
+    """Set by the engine when it continues a run it did not just claim (an
+    adopted orphan or a resume): `initial_state` then starts a run that may
+    predate this process, so a missing retrieval selection means legacy,
+    never "select now" (alloy.memory_retrieval.run_retrieval)."""
     started_monotonic: float = field(default_factory=time.monotonic)
     _stage: str = "starting"
     _iteration: int = 0

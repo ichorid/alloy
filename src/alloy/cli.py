@@ -1044,7 +1044,14 @@ def _brief_memories(repo: Path) -> dict[str, str]:
 
 @manager_app.command(name="brief")
 def manager_brief(
-    repo: Optional[Path] = RepoOption, root: Optional[Path] = RootOption, hook: bool = HookOption
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    hook: bool = HookOption,
+    memory: bool = typer.Option(
+        False,
+        "--memory",
+        help="Also list the manager's own memory (process lessons, alloy:operator:* keys) read with `bd memories`",
+    ),
 ) -> None:
     """Read manager commitments and recent attention events for SessionStart."""
     if hook and not _is_manager_session():
@@ -1056,6 +1063,9 @@ def manager_brief(
         typer.echo(f"Alloy state error: {exc}")
         return
     if present:
+        if not memory:
+            typer.echo(render_manager_brief(state_root))
+            return
         beads_repo = (repo or Path.cwd()).resolve()
         typer.echo(render_manager_brief(state_root, lambda: _brief_memories(beads_repo)))
 
