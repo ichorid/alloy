@@ -34,6 +34,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -317,25 +318,47 @@ def run_memory(ctx: Any) -> tuple[ProjectMemory | None, RunRetrieval]:
     return memory, run_retrieval(ctx, memory)
 
 
+LEGACY_LOOKUP_ATTEMPTS = 3
+"""How often ``_legacy_for_good`` tries the store before failing closed."""
+_LEGACY_RETRY_S = 0.05
+
+
 def _legacy_for_good(ctx: Any) -> RunRetrieval | None:
     """``run_retrieval``'s answer for a legacy run, resolved from the store
-    alone; None when the run is not (known to be) legacy for good."""
+    alone; None when the run is not legacy for good.
+
+    A holdout (control-arm) run is never legacy for good here: it persists
+    no selection by design, and its prompts carry the legacy memory block on
+    every start, a recovered one included, so it reads memory as it did on
+    its first start. Fails closed: a store lookup that still fails after
+    ``LEGACY_LOOKUP_ATTEMPTS`` tries counts as legacy (no live memory read,
+    no block), since the run may already carry the legacy marker."""
     from alloy.store import ARM_HOLDOUT
 
     spec = ctx.recipe.memory
     if not spec.enabled or not spec.retrieval.enabled:
         return None
     store = ctx.store
-    try:
-        stored = store.get_retrieval(ctx.run_id)
-        if stored is None and getattr(ctx, "recovering", False):
-            stored = store.save_retrieval(ctx.run_id, legacy_marker(LEGACY_RECOVERED))
-        if stored is None or _valid(stored):
-            return None
-        return RunRetrieval(None, store.set_run_arm(ctx.run_id, None) == ARM_HOLDOUT)
-    except Exception:
-        log.warning("%s: could not read the memory retrieval; resolving it with memory", ctx.run_id, exc_info=True)
-        return None
+    for attempt in range(LEGACY_LOOKUP_ATTEMPTS):
+        try:
+            if store.set_run_arm(ctx.run_id, None) == ARM_HOLDOUT:
+                return None
+            stored = store.get_retrieval(ctx.run_id)
+            if stored is None and getattr(ctx, "recovering", False):
+                stored = store.save_retrieval(ctx.run_id, legacy_marker(LEGACY_RECOVERED))
+            if stored is None or _valid(stored):
+                return None
+            return RunRetrieval(None, False)
+        except Exception:
+            if attempt + 1 < LEGACY_LOOKUP_ATTEMPTS:
+                time.sleep(_LEGACY_RETRY_S)
+                continue
+            log.warning(
+                "%s: could not read the memory retrieval ledger; running without memory (fail closed)",
+                ctx.run_id,
+                exc_info=True,
+            )
+    return RunRetrieval(None, False)
 
 
 def run_retrieval(ctx: Any, memory: ProjectMemory | None) -> RunRetrieval:

@@ -644,3 +644,105 @@ def test_a_live_claiming_run_still_refuses_the_landing(engine, beads_project):
     with pytest.raises(LandingError):
         land(engine, bead, why="landed", commit=sha)
     assert engine.store.landing_for_bead(bead) is None
+
+
+# -- review5 cluster E: takeover of a human-assigned bead ----------------------
+
+
+def _assign(engine: Engine, bead: str, who: str) -> None:
+    engine.beads._run(["update", bead, "-a", who])
+    assert engine.beads.show(bead).assignee == who
+
+
+@pytest.mark.parametrize("moment", ["after_ownership_read", "after_status_lock"])
+def test_a_takeover_of_a_human_assigned_bead_cannot_be_closed(engine, beads_project, tmp_path, monkeypatch, moment):
+    """Review5 #1: the bead is assigned to alice, so a takeover keeps the
+    assignee (and the status): nothing bd can compare-and-set changes. The
+    stale landing close must still lose, wherever the takeover lands."""
+    from alloy import outbox
+
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    foreign = Engine.open(beads_project, tmp_path / "foreign-home")
+    taken: list[str] = []
+
+    def takeover() -> None:
+        if not taken:
+            run_id, _reverts, _bead = foreign._claim(foreign.beads.show(bead), "tdd-loop")
+            taken.append(run_id)
+
+    if moment == "after_ownership_read":
+        fence = outbox._fence
+
+        def fence_then_takeover(row, payload, view):
+            verdict = fence(row, payload, view)
+            if verdict is None and row["kind"] == "status":
+                takeover()
+            return verdict
+
+        monkeypatch.setattr(outbox, "_fence", fence_then_takeover)
+    else:
+        set_status = engine.beads.set_status
+
+        def lock_then_takeover(bead_id, status, **kwargs):
+            ok = set_status(bead_id, status, **kwargs)
+            if ok and status != bd.STATUS_DONE and kwargs.get("if_status") == bd.STATUS_IMPLEMENTING:
+                takeover()
+            return ok
+
+        monkeypatch.setattr(engine.beads, "set_status", lock_then_takeover)
+
+    with pytest.raises(LandingError, match="not closed"):
+        land(engine, bead, why="landed", commit=sha)
+
+    assert taken
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING
+    assert shown.metadata.get(bd.META_RUN_ID) == taken[0]
+    assert shown.assignee == "alice"
+    assert engine.store.landing_for_bead(bead)["state"] != hand_land.STATE_RECONCILED
+    assert not _terminal_events(engine, bead)
+
+
+def test_a_human_assigned_bead_without_a_takeover_is_landed(engine, beads_project):
+    """The control: alice keeps her assignment, the landing closes the bead
+    and leaves no settle marker behind."""
+    bead, run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+
+    land(engine, bead, why="landed", commit=sha)
+
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_DONE and shown.assignee == "alice"
+    assert bd.META_SETTLE_LOCK not in shown.metadata
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_a_parked_human_assigned_close_is_finished_on_retry(engine, beads_project, monkeypatch):
+    """bd fails the owner re-read after the park: the bead stays parked
+    (`waiting-human`, lock set), and the retry finishes the same close."""
+    from alloy import outbox
+
+    bead, run_id, sha = _stalled(engine, beads_project)
+    _assign(engine, bead, "alice")
+    real = outbox._read_view
+    calls = [0]
+
+    def read_view(beads, bead_id):
+        calls[0] += 1
+        if calls[0] == 2:  # the re-read right after the park
+            raise bd.BeadsError("bd: connection reset")
+        return real(beads, bead_id)
+
+    monkeypatch.setattr(outbox, "_read_view", read_view)
+    with pytest.raises(LandingError, match="not closed"):
+        land(engine, bead, why="landed", commit=sha)
+    parked = engine.beads.show(bead)
+    assert parked.status == bd.STATUS_WAITING_HUMAN and parked.metadata.get(bd.META_SETTLE_LOCK)
+
+    recover_landings(engine, [bead])
+
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_DONE and shown.assignee == "alice"
+    assert bd.META_SETTLE_LOCK not in shown.metadata
+    _assert_landed(engine, bead, run_id, sha)

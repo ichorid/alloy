@@ -15,13 +15,17 @@ worktree, a second clone with a ``.beads/redirect``) that ``bd`` resolves to
 one database take one lock. ``bd context --json`` names the database; for an
 embedded database the lock is ``<beads dir>/alloy-memory-write.lock``, which
 bd's own ``.beads/.gitignore`` (``*.lock``) keeps out of ``git add -A``. A
-database on a server is keyed by its project id and name in a per-user
-runtime directory. When bd names no database (no bd, a client not bound to a
-Beads project) the lock is ``<repo>/.alloy/locks/memory-write.lock``, with a
-``.gitignore`` of its own.
+database on a server is keyed by its project id and name under the user's
+``~/.alloy/locks`` (from the password database, so the environment cannot
+move it). When bd definitely names no database (no bd binary, no ``.beads``
+directory) the lock is ``<repo>/.alloy/locks/memory-write.lock``, with a
+``.gitignore`` of its own. A discovery that fails or times out is retried and
+then raises ``MemoryLockUnavailable``; it is never cached and never falls
+back to a different lock than a successful discovery would choose.
 
 Acquisition waits at most ``MEMORY_LOCK_TIMEOUT_S`` (120 s) and then raises
-``MemoryLockTimeout``: a suspended holder cannot block every writer forever.
+``MemoryLockTimeout`` (a ``MemoryLockUnavailable``): a suspended holder cannot
+block every writer forever.
 A lock file left behind by a dead process is harmless (``flock`` is released
 when its holder exits).
 
@@ -36,8 +40,8 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -51,19 +55,33 @@ DATABASE_LOCK_NAME = "alloy-memory-write.lock"
 MEMORY_LOCK_TIMEOUT_S: float = 120.0
 _POLL_S = 0.05
 _CONTEXT_TIMEOUT_S = 30.0
+_CONTEXT_ATTEMPTS = 3
+_CONTEXT_RETRY_S = 0.5
+_NO_DATABASE = "no .beads directory found"
 
 _held = threading.local()
 _resolved: dict[tuple[str, str, tuple[tuple[str, str], ...]], Path] = {}
 _resolved_guard = threading.Lock()
 
 
-class MemoryLockTimeout(TimeoutError):
+class MemoryLockUnavailable(RuntimeError):
+    """The memory write lock cannot be taken (its database could not be
+    discovered, or it stayed held too long); nothing was written."""
+
+
+class MemoryLockTimeout(MemoryLockUnavailable, TimeoutError):
     """The memory write lock stayed held past the acquisition timeout."""
 
 
 def memory_lock_path(beads: Any) -> Path | None:
     """The lock file for the Beads database ``beads`` is bound to (see the
-    module docstring); None when it is bound to no repository directory."""
+    module docstring); None when it is bound to no repository directory.
+
+    Raises ``MemoryLockUnavailable`` when ``bd context`` keeps failing (an
+    error or a timeout, ``_CONTEXT_ATTEMPTS`` times): a writer that cannot
+    tell which database it writes to must not guess a lock another writer,
+    whose discovery succeeded, would not take. Only a definite answer is
+    cached; a failure is asked again next time."""
     repo = getattr(beads, "repo", None)
     if not isinstance(repo, (str, os.PathLike)):
         return None
@@ -76,13 +94,35 @@ def memory_lock_path(beads: Any) -> Path | None:
         cached = _resolved.get(cache_key)
     if cached is not None:
         return cached
-    path = _database_lock_path(repo, binary, dict(env_items)) or repo / MEMORY_LOCK_FILE
+    path = _resolve_lock_path(repo, binary, dict(env_items))
     with _resolved_guard:
         _resolved[cache_key] = path
     return path
 
 
-def _database_lock_path(repo: Path, binary: str, env: dict[str, str]) -> Path | None:
+class _Undiscovered(Exception):
+    """One ``bd context`` attempt gave no definite answer."""
+
+
+def _resolve_lock_path(repo: Path, binary: str, env: dict[str, str]) -> Path:
+    last = "no attempt"
+    for attempt in range(_CONTEXT_ATTEMPTS):
+        try:
+            return _lock_path_from_context(repo, _bd_context(repo, binary, env))
+        except _Undiscovered as exc:
+            last = str(exc)
+        if attempt + 1 < _CONTEXT_ATTEMPTS:
+            time.sleep(_CONTEXT_RETRY_S * (attempt + 1))
+    raise MemoryLockUnavailable(
+        f"could not discover the Beads database for {repo} ({last}, {_CONTEXT_ATTEMPTS} attempts); "
+        "the memory write lock was not taken and nothing was written"
+    )
+
+
+def _bd_context(repo: Path, binary: str, env: dict[str, str]) -> dict[str, Any] | None:
+    """``bd context --json`` for ``repo``; None for the definite "no
+    database" answers (no ``bd`` at all, no ``.beads`` directory). Raises
+    ``_Undiscovered`` for anything else."""
     try:
         proc = subprocess.run(
             [binary, "context", "--json"],
@@ -92,17 +132,42 @@ def _database_lock_path(repo: Path, binary: str, env: dict[str, str]) -> Path | 
             timeout=_CONTEXT_TIMEOUT_S,
             env={**os.environ, **env},
         )
-        context = json.loads(proc.stdout) if proc.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except FileNotFoundError:
         return None
-    if not isinstance(context, dict) or not context.get("beads_dir"):
-        return None
+    except subprocess.TimeoutExpired:
+        raise _Undiscovered(f"`{binary} context` timed out after {_CONTEXT_TIMEOUT_S:g} s") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _Undiscovered(f"`{binary} context` failed: {exc}") from None
+    try:
+        context = json.loads(proc.stdout)
+    except ValueError:
+        context = None
+    if not isinstance(context, dict):
+        raise _Undiscovered(f"`{binary} context` exited {proc.returncode} without JSON")
+    if proc.returncode != 0:
+        if _NO_DATABASE in str(context.get("error") or ""):
+            return None
+        raise _Undiscovered(f"`{binary} context` exited {proc.returncode}: {context.get('error') or ''}".rstrip(": "))
+    if not context.get("beads_dir"):
+        raise _Undiscovered(f"`{binary} context` named no beads_dir")
+    return context
+
+
+def _lock_path_from_context(repo: Path, context: dict[str, Any] | None) -> Path:
+    if context is None:
+        return repo / MEMORY_LOCK_FILE
     if context.get("dolt_mode") in (None, "", "embedded"):
         return Path(str(context["beads_dir"])).resolve() / DATABASE_LOCK_NAME
     identity = f"{context.get('project_id') or context['beads_dir']}:{context.get('database') or ''}"
     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    return Path(runtime) / f"alloy-{os.getuid()}" / f"memory-write-{digest}.lock"
+    return user_lock_dir() / f"memory-write-{digest}.lock"
+
+
+def user_lock_dir() -> Path:
+    """``~/.alloy/locks`` of the user running this process, from the password
+    database (not ``$HOME``, ``$XDG_RUNTIME_DIR`` or a temp dir), so every
+    process of one user names the same file for one server database."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".alloy" / "locks"
 
 
 @contextmanager

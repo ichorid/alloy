@@ -1212,7 +1212,11 @@ def _takeover_fence(bead: Bead) -> str | None:
     Only a takeover (the bead already `implementing`, so the claim changes no
     status) stamps: that is the one ownership change a stale writer's status
     CAS could not otherwise see. Ordinary claims stay as they were, and a
-    human's assignment is never overwritten."""
+    human's assignment is never overwritten. A takeover of a human-assigned
+    bead is fenced by the writer instead: every claim stamps its run id
+    (`alloy_run_id`) in the claim CAS, and a fenced status write to a
+    human-assigned `implementing` bead parks it (a CAS no takeover gets past)
+    before it re-checks that run id (`alloy.outbox._fenced_set_status`)."""
     if bead.status != bd.STATUS_IMPLEMENTING:
         return None
     assignee = bead.assignee or ""

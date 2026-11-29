@@ -82,10 +82,16 @@ def _review_plan(engine: Engine, recipe_name: str, memory: ProjectMemory, run_id
 
 
 def _apply_review(
-    engine: Engine, plan: ReviewPlan, run_id: str, *, quarantine: bool = False, memory: ProjectMemory | None = None
+    engine: Engine,
+    plan: ReviewPlan,
+    run_id: str,
+    *,
+    quarantine: bool = False,
+    memory: ProjectMemory | None = None,
+    spec: MemorySpec | None = None,
 ) -> dict[str, Any]:
     """Execute the plan (see memory_schedule.apply_review)."""
-    return apply_review(engine, plan, run_id, today=utcnow().date(), quarantine=quarantine, memory=memory)
+    return apply_review(engine, plan, run_id, today=utcnow().date(), quarantine=quarantine, memory=memory, spec=spec)
 
 
 def _warn_incomplete_review(plan, applied) -> None:
@@ -151,7 +157,9 @@ def memory_review_impl(repo, root, recipe, apply, json):
     applied: dict[str, Any] | None = None
     if apply:
         try:
-            applied = _apply_review(engine, plan, run_id, quarantine=config.memory.quarantine, memory=memory)
+            applied = _apply_review(
+                engine, plan, run_id, quarantine=config.memory.quarantine, memory=memory, spec=config.memory
+            )
         except bd.BeadsError as exc:
             _fail(str(exc))
             return

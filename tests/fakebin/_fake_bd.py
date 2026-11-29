@@ -187,6 +187,14 @@ def _cmd_show(config: dict, argv: list[str]) -> int:
     return 0
 
 
+def _cmd_context(config: dict, argv: list[str]) -> int:
+    """An embedded database beside the fake's state, as `bd context --json`
+    names it (the memory write lock lives there)."""
+    beads_dir = Path(os.environ["ALLOY_FAKE_DIR"]) / ".beads"
+    print(json.dumps({"beads_dir": str(beads_dir), "dolt_mode": "embedded", "database": "fake"}))
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write("usage: bd <command> ...\n")
@@ -204,6 +212,7 @@ def main() -> int:
         "list": _cmd_list,
         "blocked": _cmd_blocked,
         "show": _cmd_show,
+        "context": _cmd_context,
     }
     handler = handlers.get(command)
     if handler is None:

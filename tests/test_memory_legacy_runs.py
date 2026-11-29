@@ -408,3 +408,101 @@ async def test_control_arm_run_prompts_carry_the_legacy_block_with_quarantine_on
     assert legacy in fake_workflow.calls_for("context")[0]["prompt"]
     for call in fake_workflow.calls:
         assert RETRIEVAL_HEADER not in call.get("prompt", "")
+
+
+# ---------------------------------------------------------------------------
+# Review5 (memlife fix E): legacy check fails closed; holdout recovery keeps
+# the control arm's legacy block
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_a_failed_ledger_lookup_never_reads_live_memory_for_a_legacy_run(
+    graph, project, alloy_home, tmp_path, fake_workflow
+):
+    """Review5 #4: the run already has the legacy marker; the store read
+    that would find it fails every time this start tries it. The start must
+    not fall through to a live memory read."""
+    import sqlite3
+
+    fake_workflow.configure({}, memories=LESSONS)
+    recipe = load_recipe("fast-track") if graph is fast_track else None
+    recovered = replace(_ctx(project, alloy_home, tmp_path, fake_workflow, recipe=recipe), recovering=True)
+    graph.initial_state(recovered)
+    assert recovered.store.get_retrieval(recovered.run_id)["legacy"] is True
+
+    again = _ctx(project, alloy_home, tmp_path, fake_workflow, store=recovered.store, recipe=recipe)
+
+    def unreadable(run_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    again.store.get_retrieval = unreadable
+    state = graph.initial_state(again)
+
+    assert again.beads.memories_calls == 0
+    assert state["memory_block"] == "" and "memory_retrieval" not in state
+
+
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_a_transient_ledger_lookup_failure_is_retried(graph, project, alloy_home, tmp_path, fake_workflow):
+    """One transient failure of the lookup is retried, and the retry finds
+    the legacy marker: still no live memory read."""
+    import sqlite3
+
+    fake_workflow.configure({}, memories=LESSONS)
+    recipe = load_recipe("fast-track") if graph is fast_track else None
+    recovered = replace(_ctx(project, alloy_home, tmp_path, fake_workflow, recipe=recipe), recovering=True)
+    graph.initial_state(recovered)
+    again = _ctx(project, alloy_home, tmp_path, fake_workflow, store=recovered.store, recipe=recipe)
+    real = again.store.get_retrieval
+    failures = [1]
+
+    def flaky(run_id):
+        if failures[0]:
+            failures[0] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real(run_id)
+
+    again.store.get_retrieval = flaky
+    graph.initial_state(again)
+
+    assert failures == [0]
+    assert again.beads.memories_calls == 0
+
+
+@pytest.mark.parametrize("graph", [tdd_loop, fast_track])
+def test_checkpointless_recovery_of_a_holdout_run_keeps_the_legacy_block(
+    graph, project, alloy_home, tmp_path, fake_workflow
+):
+    """Review5 P2: a holdout (control-arm) run persists no selection by
+    design. Recovered without a checkpoint it starts from ``initial_state``
+    again, and must get the control arm's legacy memory block, on this and
+    every later start, not an empty one."""
+    fake_workflow.configure({}, memories=QUARANTINE_LESSONS)
+    recipe = load_recipe("fast-track") if graph is fast_track else None
+    legacy_block = ProjectMemory.from_raw(QUARANTINE_LESSONS, MemorySpec()).render()
+    fresh = _ctx(project, alloy_home, tmp_path, fake_workflow, memory=HOLDOUT_QUARANTINE, recipe=recipe)
+    first = graph.initial_state(fresh)
+    assert fresh.store.get_run(fresh.run_id)["arm"] == ARM_HOLDOUT
+    assert fresh.store.get_retrieval(fresh.run_id) is None  # holdout: no selection
+    assert first["memory_block"] == legacy_block
+
+    for _ in range(2):  # the recovery, then a later start of the same run
+        ctx = replace(
+            _ctx(
+                project,
+                alloy_home,
+                tmp_path,
+                fake_workflow,
+                memory=HOLDOUT_QUARANTINE,
+                store=fresh.store,
+                recipe=recipe,
+            ),
+            recovering=True,
+        )
+        state = graph.initial_state(ctx)
+        assert ctx.store.get_run(ctx.run_id)["arm"] == ARM_HOLDOUT
+        assert "memory_retrieval" not in state
+        assert state["memory_block"] == legacy_block
+        for field in PROMPT_FIELDS:
+            assert state[field] == first[field], field

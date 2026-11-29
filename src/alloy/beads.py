@@ -45,6 +45,10 @@ META_RUN_ID = "alloy_run_id"
 # can compare-and-set the assignee together with the status, not metadata, so
 # this is the owner change a later status write can be fenced on atomically.
 OWNER_ASSIGNEE_PREFIX = "alloy:"
+# A fenced status write to a bead a human is assigned to (whose takeover can
+# stamp no assignee) first parks it in `waiting-human` with this key naming
+# the write, re-checks the owner, then finishes or restores (`alloy.outbox`).
+META_SETTLE_LOCK = "alloy_settle_lock"
 META_WORKTREE = "alloy_worktree"
 META_BRANCH = "alloy_branch"
 META_STAGE = "alloy_stage"
@@ -530,15 +534,27 @@ class BeadsClient:
         raise BeadsError(f"claim of {bead_id} failed: {proc.stderr.strip()}")
 
     def set_status(
-        self, bead_id: str, status: str, *, if_status: str | None = None, if_assignee: str | None = None
+        self,
+        bead_id: str,
+        status: str,
+        *,
+        if_status: str | None = None,
+        if_assignee: str | None = None,
+        set_metadata: dict[str, str] | None = None,
+        unset_metadata: list[str] | None = None,
     ) -> bool:
         """`if_assignee` ("" = unassigned) is checked in the same `bd update`
-        as `if_status`; either mismatch writes nothing and returns False."""
+        as `if_status`; either mismatch writes nothing and returns False.
+        `set_metadata`/`unset_metadata` land in that same update."""
         args = ["update", bead_id, "-s", status]
         if if_status:
             args += ["--if-status", if_status]
         if if_assignee is not None:
             args += ["--if-assignee", if_assignee]
+        for key, value in (set_metadata or {}).items():
+            args += ["--set-metadata", f"{key}={value}"]
+        for key in unset_metadata or []:
+            args += ["--unset-metadata", key]
         proc = self._run(args, check=False)
         if proc.returncode == 0:
             return True

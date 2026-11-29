@@ -496,7 +496,13 @@ class Scheduler:
         try:
             plan = await review_plan(self.engine, MEMORY_REVIEW_RECIPE, memory, run_id, today=today)
             applied = apply_review(
-                self.engine, plan, run_id, today=today, quarantine=config.memory.quarantine, memory=memory
+                self.engine,
+                plan,
+                run_id,
+                today=today,
+                quarantine=config.memory.quarantine,
+                memory=memory,
+                spec=config.memory,
             )
             if not applied["completed"]:
                 # alloy-jda: an incomplete review keeps the embed set, the

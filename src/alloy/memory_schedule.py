@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import uuid
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -159,6 +160,16 @@ async def review_plan(
     return await review_memory(ctx, memory, today=today)
 
 
+def review_needs_lock(spec: MemorySpec | None) -> bool:
+    """Whether an applied review takes the memory write lock: only when a
+    memory knob whose writers share it is on (``review_batching``,
+    ``harvest_write_guard``, ``quarantine``, ``lesson_metadata``). With every
+    knob off the review writes as it always did: no lock lookup, no lock file."""
+    if spec is None:
+        return False
+    return bool(spec.review_batching or spec.harvest_write_guard or spec.quarantine or spec.lesson_metadata)
+
+
 def apply_review(
     engine: Engine,
     plan: ReviewPlan,
@@ -167,6 +178,7 @@ def apply_review(
     today: date,
     quarantine: bool = False,
     memory: ProjectMemory | None = None,
+    spec: MemorySpec | None = None,
 ) -> dict[str, Any]:
     """Execute the plan: alloy-owned forgets/updates, proposal memories for
     human-owned keys plus one open alloy-memory-review task bead listing
@@ -177,7 +189,9 @@ def apply_review(
     proposals. ``memory`` is the snapshot the plan was made from: when it
     holds the ``alloy:meta:lessons`` sidecar, entries of updated lessons are
     re-recorded for their new body and those of forgotten lessons dropped.
-    The memory writes run under the memory write lock (``alloy.memory_lock``)."""
+    The memory writes run under the memory write lock (``alloy.memory_lock``)
+    only when ``review_needs_lock(spec)`` (or ``quarantine``) says a knob needs
+    it; the sidecar rebase takes it on its own when there is a sidecar."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
@@ -185,7 +199,7 @@ def apply_review(
         today=today,
         quarantine=quarantine,
     )
-    with memory_write_lock(engine.beads):
+    with memory_write_lock(engine.beads) if review_needs_lock(spec) or quarantine else nullcontext():
         for key in apply.forgets:
             engine.beads.forget(key)
         for key, content in apply.remembers:

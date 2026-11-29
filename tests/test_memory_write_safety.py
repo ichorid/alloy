@@ -147,7 +147,11 @@ def test_review_update_racing_a_harvest_write_is_not_overwritten(tmp_path):
         ],
         reviewer_ok=True,
     )
-    beads.interleave(LESSON_KEY, lambda: apply_review(SimpleNamespace(beads=beads), plan, "review-run", today=TODAY))
+    guarded = MemorySpec(harvest_write_guard=True)
+    beads.interleave(
+        LESSON_KEY,
+        lambda: apply_review(SimpleNamespace(beads=beads), plan, "review-run", today=TODAY, spec=guarded),
+    )
 
     # The same text again: the guard lets it refresh the lesson's provenance.
     _harvest(beads, STORED, run="run-2", seen={LESSON_KEY: STORED})
@@ -347,14 +351,17 @@ def _worktree_of(repo, tmp_path):
     return other
 
 
-def test_two_checkouts_of_one_beads_database_share_the_lock(beads_project, tmp_path):
+def test_two_checkouts_of_one_beads_database_share_the_lock(beads_project, tmp_path, monkeypatch):
     """Review4: two clients of one Beads database, bound to different
     checkout paths, take one lock, not one each."""
     from alloy.beads import BeadsClient
+    from alloy.memory_lock import memory_lock_path
 
     here, there = BeadsClient(repo=beads_project), BeadsClient(repo=_worktree_of(beads_project, tmp_path))
     assert here.memories() == there.memories()  # one database
-    entered = threading.Event()
+    assert memory_lock_path(here) == memory_lock_path(there)
+    entered, blocked = threading.Event(), threading.Event()
+    _watch_contention(monkeypatch, blocked)
 
     def other() -> None:
         with memory_write_lock(there):
@@ -363,9 +370,30 @@ def test_two_checkouts_of_one_beads_database_share_the_lock(beads_project, tmp_p
     with memory_write_lock(here):
         thread = threading.Thread(target=other, daemon=True)
         thread.start()
-        assert not entered.wait(RIVAL_WAIT_S), "the other checkout's writer must wait for this lock"
+        # The contender really reached flock and was refused, not merely slow to start.
+        assert blocked.wait(5), "the other checkout's writer never tried to acquire the lock"
+        assert not entered.is_set(), "the other checkout's writer must wait for this lock"
     thread.join(5)
     assert entered.is_set()
+
+
+def _watch_contention(monkeypatch, blocked: threading.Event) -> None:
+    """Set ``blocked`` once a non-blocking ``flock`` in ``alloy.memory_lock``
+    is refused because another holder has the lock."""
+    import fcntl
+
+    from alloy import memory_lock
+
+    def flock(handle, operation):
+        try:
+            return fcntl.flock(handle, operation)
+        except BlockingIOError:
+            blocked.set()
+            raise
+
+    monkeypatch.setattr(
+        memory_lock, "fcntl", SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB)
+    )
 
 
 def test_a_held_lock_times_out_with_a_clear_error(tmp_path, monkeypatch):
@@ -397,31 +425,224 @@ def test_a_held_lock_times_out_with_a_clear_error(tmp_path, monkeypatch):
         raise errors[0]
 
 
-def test_legacy_apply_review_creates_nothing_in_the_checkout(beads_project, alloy_home):
-    """Review4: with every knob off, an applied review still works, and the
-    only file it adds is the lock, beside the Beads database (whose own
-    .gitignore ignores `*.lock`), not under the checkout's `.alloy/`."""
+def test_legacy_apply_review_takes_no_lock_and_creates_no_file(beads_project, alloy_home, monkeypatch):
+    """Review5 #7: with every memory knob off an applied review behaves as on
+    main -- no lock lookup, no lock file anywhere, and no wait even while
+    another writer holds the database's memory lock."""
     import subprocess
+    import time
 
+    from alloy import memory_lock
     from alloy.engine import Engine
-    from alloy.memory_lock import memory_lock_path
 
     engine = Engine.open(beads_project, alloy_home)
     engine.beads.remember(LESSON_KEY, with_provenance(STORED, "run-1", "t-1", date(2026, 11, 1)))
+    holder = SimpleNamespace(repo=alloy_home / "holder")
+    held_path = memory_lock.memory_lock_path(holder)
+    lookups: list[object] = []
+    monkeypatch.setattr(memory_lock, "MEMORY_LOCK_TIMEOUT_S", 5.0)
+    # Every client resolves to the one held lock, so a review that took it would wait.
+    monkeypatch.setattr(memory_lock, "memory_lock_path", lambda beads: lookups.append(beads) or held_path)
     before = subprocess.run(
         ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
     ).stdout
     plan = ReviewPlan(
         items=[ReviewPlanItem(key=LESSON_KEY, action="forget", reason="stale", source="reviewer")], reviewer_ok=True
     )
+    holding, release = threading.Event(), threading.Event()
 
-    result = apply_review(engine, plan, "review-run", today=TODAY)
+    def hold() -> None:
+        with memory_write_lock(holder):
+            holding.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert holding.wait(5)
+    lookups.clear()
+    try:
+        started = time.monotonic()
+        result = apply_review(engine, plan, "review-run", today=TODAY, spec=MemorySpec())
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        thread.join(5)
 
     assert result["forgotten"] == [LESSON_KEY] and LESSON_KEY not in engine.beads.memories()
-    lock = memory_lock_path(engine.beads)
-    assert lock is not None and lock.is_file() and lock.parent == (beads_project / ".beads").resolve()
+    assert lookups == []
+    assert elapsed < 2.0
     assert not (beads_project / ".alloy").exists()
+    assert not list((beads_project / ".beads").glob("*memory-write*.lock"))
     after = subprocess.run(
         ["git", "status", "--porcelain", "--ignored"], cwd=beads_project, capture_output=True, text=True
     ).stdout
-    assert set(after.splitlines()) - set(before.splitlines()) <= {"!! .beads/" + lock.name}
+    assert set(after.splitlines()) == set(before.splitlines())
+
+
+def test_apply_review_takes_the_lock_when_a_knob_needs_it(tmp_path):
+    """With a knob that needs it on, the review waits for a held lock."""
+    from alloy.memory_schedule import review_needs_lock
+
+    assert not review_needs_lock(MemorySpec())
+    for knob in ("review_batching", "harvest_write_guard", "quarantine", "lesson_metadata"):
+        assert review_needs_lock(MemorySpec(**{knob: True})), knob
+    beads = RepoBeads(tmp_path, {LESSON_KEY: with_provenance(STORED, "run-1", "t-1", date(2026, 11, 1))})
+    plan = ReviewPlan(
+        items=[ReviewPlanItem(key=LESSON_KEY, action="forget", reason="stale", source="reviewer")], reviewer_ok=True
+    )
+    done = threading.Event()
+
+    def review() -> None:
+        apply_review(SimpleNamespace(beads=beads), plan, "r", today=TODAY, spec=MemorySpec(review_batching=True))
+        done.set()
+
+    with memory_write_lock(beads):
+        thread = threading.Thread(target=review, daemon=True)
+        thread.start()
+        assert not done.wait(RIVAL_WAIT_S)
+        assert LESSON_KEY in beads.store
+    thread.join(5)
+    assert done.is_set() and LESSON_KEY not in beads.store
+
+
+# -- review5 cluster E: discovery failures and server lock placement ------------
+
+
+def _fake_bd(tmp_path, context: dict, *, fails: int = 0, sleep_s: float = 0) -> str:
+    """A ``bd`` whose ``context --json`` fails its first ``fails`` calls (a
+    transient error: no JSON, exit 1), sleeps ``sleep_s`` first, then prints
+    ``context``. ``fails`` lives in a file the test may rewrite."""
+    script = tmp_path / "fake-bd"
+    counter = tmp_path / "fake-bd-fails"
+    counter.write_text(str(fails))
+    script.write_text(
+        "#!/bin/sh\n"
+        f"sleep {sleep_s}\n"
+        f'n=$(cat "{counter}")\n'
+        'if [ "$n" -gt 0 ]; then\n'
+        f'  echo $((n - 1)) > "{counter}"\n'
+        '  echo "dial tcp 127.0.0.1:3307: connection refused" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        f"cat <<'JSON'\n{json.dumps(context)}\nJSON\n"
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def _no_retry_wait(monkeypatch) -> None:
+    from alloy import memory_lock
+
+    monkeypatch.setattr(memory_lock, "_CONTEXT_RETRY_S", 0.0)
+
+
+def test_a_failed_discovery_takes_no_lock_and_is_not_cached(tmp_path, monkeypatch):
+    """Review5 P1: writer A discovers the database and holds its lock; writer
+    B's discovery fails. B must not fall back to a lock of its own (it would
+    enter beside A), and the failure must not stick once bd answers."""
+    import pytest
+
+    from alloy import memory_lock
+
+    _no_retry_wait(monkeypatch)
+    beads_dir = tmp_path / "db" / ".beads"
+    beads_dir.mkdir(parents=True)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    good = SimpleNamespace(repo=tmp_path / "db", binary=_fake_bd(tmp_path / "db", {"beads_dir": str(beads_dir)}))
+    (tmp_path / "flaky").mkdir()
+    flaky_bd = _fake_bd(tmp_path / "flaky", {"beads_dir": str(beads_dir)}, fails=100)
+    flaky = SimpleNamespace(repo=checkout, binary=flaky_bd)
+    database_lock = beads_dir / memory_lock.DATABASE_LOCK_NAME
+
+    with memory_write_lock(good):
+        assert memory_lock_path_of(good) == database_lock
+        with pytest.raises(memory_lock.MemoryLockUnavailable, match="could not discover the Beads database"):
+            with memory_write_lock(flaky):
+                raise AssertionError("entered the memory write section beside the holder")
+    assert not (checkout / ".alloy").exists()
+
+    (tmp_path / "flaky" / "fake-bd-fails").write_text("0")  # bd answers again
+    assert memory_lock_path_of(flaky) == database_lock
+
+
+def memory_lock_path_of(beads):
+    from alloy.memory_lock import memory_lock_path
+
+    return memory_lock_path(beads)
+
+
+def test_a_transient_discovery_failure_is_retried(tmp_path, monkeypatch):
+    from alloy import memory_lock
+
+    _no_retry_wait(monkeypatch)
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    beads = SimpleNamespace(repo=tmp_path, binary=_fake_bd(tmp_path, {"beads_dir": str(beads_dir)}, fails=2))
+    assert memory_lock_path_of(beads) == beads_dir / memory_lock.DATABASE_LOCK_NAME
+
+
+def test_a_timed_out_discovery_raises_and_is_not_cached(tmp_path, monkeypatch):
+    import pytest
+
+    from alloy import memory_lock
+
+    _no_retry_wait(monkeypatch)
+    monkeypatch.setattr(memory_lock, "_CONTEXT_TIMEOUT_S", 0.2)
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    beads = SimpleNamespace(repo=tmp_path, binary=_fake_bd(tmp_path, {"beads_dir": str(beads_dir)}, sleep_s=2))
+    with pytest.raises(memory_lock.MemoryLockUnavailable, match="timed out"):
+        memory_lock_path_of(beads)
+    assert not (tmp_path / ".alloy").exists()
+    monkeypatch.setattr(memory_lock, "_CONTEXT_TIMEOUT_S", 30.0)
+    assert memory_lock_path_of(beads) == beads_dir / memory_lock.DATABASE_LOCK_NAME
+
+
+def test_no_beads_directory_is_the_one_checkout_fallback(tmp_path):
+    """bd's definite "no .beads directory" answer (real bd) still selects the
+    checkout-local lock."""
+    beads = SimpleNamespace(repo=tmp_path)
+    assert memory_lock_path_of(beads) == tmp_path.resolve() / MEMORY_LOCK_FILE
+
+
+def test_a_guarded_harvest_without_the_lock_becomes_a_proposal(tmp_path, monkeypatch):
+    """Review5 P1: the guarded write is skipped, the lesson goes to the review."""
+    _no_retry_wait(monkeypatch)
+    beads = RepoBeads(tmp_path, {LESSON_KEY: with_provenance(STORED, "run-1", "t-1", date(2026, 11, 1))})
+    beads.binary = _fake_bd(tmp_path, {"beads_dir": str(tmp_path / ".beads")}, fails=100)
+
+    _harvest(beads, "Our lesson.", run="run-2", seen={LESSON_KEY: STORED})
+
+    assert parse_provenance(beads.store[LESSON_KEY])[0] == STORED
+    proposal = json.loads(beads.store[PROPOSAL])
+    assert proposal["new_content"] == "Our lesson." and "lock was unavailable" in proposal["reason"]
+
+
+def test_a_server_database_lock_does_not_depend_on_the_environment(tmp_path, monkeypatch):
+    """Review5 P1: one server database, processes with different
+    ``XDG_RUNTIME_DIR``/``TMPDIR``/``HOME``, one lock file under the user's
+    ``~/.alloy/locks``; another database gets another file."""
+    import os
+    import pwd
+    from pathlib import Path
+
+    from alloy import memory_lock
+
+    context = {"beads_dir": str(tmp_path / ".beads"), "dolt_mode": "server", "project_id": "p-1", "database": "db"}
+    beads = SimpleNamespace(repo=tmp_path, binary=_fake_bd(tmp_path, context))
+    paths = set()
+    for runtime in ("/run/user/a", "/run/user/b", None):
+        memory_lock._resolved.clear()
+        for name, value in (("XDG_RUNTIME_DIR", runtime), ("TMPDIR", runtime), ("HOME", runtime)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        paths.add(memory_lock_path_of(beads))
+    assert len(paths) == 1
+    (path,) = paths
+    assert path.parent == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".alloy" / "locks"
+    memory_lock._resolved.clear()
+    other = SimpleNamespace(repo=tmp_path, binary=_fake_bd(tmp_path, {**context, "database": "other"}))
+    assert memory_lock_path_of(other) != path
