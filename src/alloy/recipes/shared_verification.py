@@ -666,6 +666,7 @@ def _make_check_nodes(ctx, _implementer):
         action = VerifierAction.model_validate(state.get("pending_check") or {})
         requests = verifier_check_requests(action)
         batch = len(requests) > 1
+        iteration_checks = int(state.get("iteration_checks", 0) or 0)
         records: list[dict[str, Any]] = []
         streak = int(state.get("unrunnable_streak", 0) or 0)
         failed_required: CheckResult | None = None
@@ -676,17 +677,20 @@ def _make_check_nodes(ctx, _implementer):
             if records and ctx.wall_time_breach():
                 # The rest of a batch waits: verifier_step's gate stops the run.
                 break
-            result = await ctx.run_check(request, origin="loop")
+            if any(pattern.search(request.command) for pattern in ctx.recipe.verification.gate_only):
+                result = CheckResult(**request.model_dump(), exit_code=126, refused="gate-only, runs at landing")
+            else:
+                result = await ctx.run_check(request, origin="loop")
             result.iteration = iteration
             result, known, excused = await review_red_check(ctx, result, known, iteration)
             journal += excused
             records.append(result.model_dump(mode="json"))
+            iteration_checks += not result.refused
             if not result.runnable:
                 streak += 1
                 if streak >= 2:
                     checks = [*(state.get("checks") or []), *records]
                     unrunnable = [CheckResult.model_validate(c) for c in checks[-2:]]
-                    iteration_checks = int(state.get("iteration_checks", 0) or 0) + len(records)
                     return {
                         "stage": "verify",
                         "checks": records,
@@ -708,11 +712,10 @@ def _make_check_nodes(ctx, _implementer):
                     }
             else:
                 streak = 0
-            if result.required and not result.ok and not result.all_excused:
+            if result.required and result.runnable and not result.ok and not result.all_excused:
                 failed_required = result
 
         checks = [*(state.get("checks") or []), *records]
-        iteration_checks = int(state.get("iteration_checks", 0) or 0) + len(records)
         last = CheckResult.model_validate(records[-1]) if records else None
         label = checks_label(checks)
         ctx.set_tests_summary(f"{label}, last: {last.headline()}" if last else label)
@@ -731,10 +734,6 @@ def _make_check_nodes(ctx, _implementer):
             # After a multi-check batch the verifier sees every result and
             # decides what to do next; the red-required shortcut below only
             # applies to single-check runs.
-            return update
-
-        if last is not None and not last.runnable:
-            update["unrunnable_streak"] = streak
             return update
 
         if failed_required is not None:

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from alloy.models import CheckRequest
-from alloy.verify import detect_command, parse_counts, run_check
+from alloy.verify import detect_command, parse_counts, run_check, spent_check_count
 
 PYTEST = f"{sys.executable} -m pytest -q"
 
@@ -220,3 +220,15 @@ async def test_a_real_failure_next_to_a_phantom_path_keeps_its_plain_headline(pr
 
     assert result.phantom_paths == []
     assert result.headline() == "exit 1"
+
+
+async def test_rejected_test_path_does_not_spend_a_check(project):
+    headline = "malformed command: test path not found: test/missing.dart"
+    malformed = await run_suite(f"printf '%s\n' '{headline}' >&2; exit 2", project)
+    other_failure = await run_suite("sh -c 'exit 2'", project)
+
+    assert malformed.exit_code == 2 and not malformed.runnable
+    assert headline in malformed.headline()
+    assert other_failure.runnable
+    assert spent_check_count([malformed, other_failure]) == 1
+    assert spent_check_count([malformed.model_dump(), other_failure.model_dump()]) == 1

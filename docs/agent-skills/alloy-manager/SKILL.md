@@ -94,6 +94,13 @@ Observed over a ~10 h unattended session (13+ beads landed, ~half of all `needs-
 3. *Judge says "unverified"* because the verifier crashed or a check budget ran out: run the missing check yourself (especially pg/integration tests the loop excluded) before accepting the diff.
 4. Only then treat it as a real implementation defect.
 
+**Resume budget stops.** Resuming a human gate keeps the same run and adds
+one recipe budget window, including more iterations and active wall time.
+The iteration count and active time already spent carry forward. Time spent
+parked is excluded. If a budget stop leaves real defects, split the remaining
+work into smaller beads with independently testable acceptance criteria.
+Reserve resume for infrastructure stops, such as a usage limit or runner outage.
+
 **Read logs by mtime, not by name.** `ls .alloy/logs/<run>/` sorts `check-10` before `check-2`; use `ls -tr` and look at `exit=`/the tail. The last file alphabetically is often not the last check run.
 
 **Don't land agent workarounds.** Implement roles in sandboxes sometimes add scaffolding to get tests running (custom runner scripts, kernel-compile shell wrappers under `test/support`, one-off gate tests). Review `git status` for untracked helper files and drop them before committing; they are not product code.

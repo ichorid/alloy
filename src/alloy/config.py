@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
@@ -249,7 +250,7 @@ class ConsiliumSpec:
 
 @dataclass(frozen=True)
 class VerificationSpec:
-    """Hard limits on the checks Alloy will run; never what the checks are."""
+    """Limits and command restrictions for verification."""
 
     max_checks_per_iteration: int = 5
     max_total_checks: int = 20
@@ -264,6 +265,8 @@ class VerificationSpec:
     commit (pre-existing); see `alloy.recipes.known_red`."""
     base_setup: str | None = None
     """Run in the base-commit worktree before `rerun_tests` there."""
+    gate_only: tuple[re.Pattern[str], ...] = ()
+    """Regexes for commands reserved for the landing gate."""
 
     @classmethod
     def parse(cls, raw: dict[str, Any] | None, *, legacy: dict[str, Any] | None = None) -> "VerificationSpec":
@@ -275,6 +278,13 @@ class VerificationSpec:
         timeout = raw.get("max_command_timeout_minutes")
         if timeout is None:
             timeout = legacy.get("timeout_minutes", defaults.max_command_timeout_minutes)
+        patterns = raw.get("gate_only", [])
+        if not isinstance(patterns, list) or not all(isinstance(pattern, str) and pattern for pattern in patterns):
+            raise ConfigError("verification.gate_only must be a list of non-empty regex strings")
+        try:
+            gate_only = tuple(re.compile(pattern) for pattern in patterns)
+        except re.error as exc:
+            raise ConfigError(f"invalid verification.gate_only regex: {exc}") from exc
         return cls(
             max_checks_per_iteration=int(raw.get("max_checks_per_iteration", defaults.max_checks_per_iteration)),
             max_total_checks=int(raw.get("max_total_checks", defaults.max_total_checks)),
@@ -284,6 +294,7 @@ class VerificationSpec:
             min_acceptance_confidence=float(raw.get("min_acceptance_confidence", defaults.min_acceptance_confidence)),
             rerun_tests=_rerun_template(raw),
             base_setup=str(raw["base_setup"]) if raw.get("base_setup") else None,
+            gate_only=gate_only,
         )
 
 

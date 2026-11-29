@@ -399,8 +399,8 @@ class CheckResult(BaseModel):
     passed: int | None = None
     failed: int | None = None
     refused: str = ""
-    """Why Alloy would not run the command at all (a bare `echo` verifies
-    nothing); a refused check is not runnable and never counts as evidence."""
+    """Why the command was refused before running a check. A refused command
+    spends no check budget and supplies no test evidence."""
     phantom_paths: list[str] = Field(default_factory=list)
     """Every failure was a test path that does not exist (see
     `verify.phantom_paths`): almost always a malformed command, not a

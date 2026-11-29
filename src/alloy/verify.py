@@ -291,6 +291,8 @@ async def run_check(
     exit_code = -1 if timed_out else (process.returncode or 0)
     passed, failed = parse_counts(output)
     phantoms = phantom_paths(output) if exit_code != 0 else []
+    if exit_code == 2 and output.startswith("malformed command: test path not found: "):
+        refused = output.partition("\n")[0]
 
     log_path: str | None = None
     if log_dir is not None:
@@ -312,6 +314,7 @@ async def run_check(
         log_path=log_path,
         passed=passed,
         failed=failed,
+        refused=refused or "",
         phantom_paths=phantoms,
     )
 
@@ -326,9 +329,11 @@ def is_cached_check(item: Any) -> bool:
 
 
 def spent_check_count(items: Any) -> int:
-    """How many of `items` (check records or `CheckResult`s) actually ran --
-    the count `max_total_checks` limits. Cached answers are excluded."""
-    return sum(1 for item in items or [] if not is_cached_check(item))
+    """Count checks toward `max_total_checks`, excluding cached and refused checks."""
+    return sum(
+        not is_cached_check(item) and not (item.get("refused") if isinstance(item, Mapping) else item.refused)
+        for item in items or []
+    )
 
 
 def cached_check_count(items: Any) -> int:

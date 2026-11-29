@@ -857,10 +857,10 @@ class RunContext:
         return self._wall_breach(limits.max_wall_time_minutes * multiplier)
 
     def total_checks(self, state: Mapping[str, Any]) -> int:
-        """Checks this run has executed: the baseline plus every verifier check,
-        minus the ones answered from the check cache (`cached=True`): those are
-        still recorded, so the verifier and judge see them, but nothing ran --
-        no wall time, no subprocess -- so they spend no `max_total_checks`."""
+        """Baseline and verifier checks that spend `max_total_checks`.
+
+        Cached and refused commands stay in the evidence without spending a check.
+        """
         return spent_check_count(state.get("baseline")) + spent_check_count(state.get("checks"))
 
     def total_checks_allowed(self, state: Mapping[str, Any]) -> int:

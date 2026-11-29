@@ -7,10 +7,10 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from conftest import IMPLEMENTATION, implement_entry
+from conftest import IMPLEMENTATION, implement_entry, verifier_run_entry, verifier_stop_entry
 from support import load_config, make_bead, make_harness
 from test_fast_track import done_entry, run_check_entry
-from workflow_support import verification_script
+from workflow_support import FULL_SUITE, TARGETED_SLUGIFY, verification_script
 
 from alloy.config import ConfigError, Limits, RecipeConfig, load_recipe
 from alloy.recipes.landing_gate import gate_checks, path_matches
@@ -180,9 +180,26 @@ async def test_tdd_loop_red_gate_is_a_new_implement_iteration(project, alloy_hom
     assert not any("broadest" in prompt for prompt in verifier_prompts), "gated: no final broader pass"
 
 
+async def test_gate_only_command_is_refused_in_the_loop_and_runs_at_landing(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(
+        verification_script(
+            verifier=[verifier_run_entry(PROBE), verifier_run_entry(TARGETED_SLUGIFY), verifier_stop_entry("green")],
+        )
+    )
+    verification = RecipeConfig.parse({"name": "x", "verification": {"gate_only": [r"^test -f mypkg/"]}}).verification
+    config = load_config(verification=verification, landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done"
+    refusal, landing = [check for check in final["checks"] if check["command"] == PROBE]
+    assert refusal["refused"] == "gate-only, runs at landing"
+    assert landing["origin"] == "gate" and landing["exit_code"] == 0
+    assert final["iteration_checks"] == 1
+    assert "gate-only, runs at landing" in fake_harnesses.calls_for("verifier")[1]["prompt"]
+
+
 async def test_budget_landing_also_needs_the_gate(project, alloy_home, fake_harnesses):
-    from conftest import acceptance_entry, verifier_run_entry, verifier_stop_entry
-    from workflow_support import FULL_SUITE
+    from conftest import acceptance_entry
 
     fake_harnesses.configure(
         verification_script(
