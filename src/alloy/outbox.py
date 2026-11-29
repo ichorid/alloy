@@ -45,10 +45,9 @@ the operator named that human. Such a row is never consumed over a foreign
 assignee: delivery keeps it queued (a retryable failure that stalls the
 bead's later rows), and `Store.block_landing` marks the landing blocked by
 that assignee -- also when the assignee arrives between the read and the
-CAS, so the CAS loses. The operator then allows that assignee or aborts the
-landing (`alloy manager land --allow-assigned` / `--abort`).
-
-A `metadata` payload may also give `unset` (a list of keys to remove).
+CAS, so the CAS loses. The operator then retries the landing allowing that
+assignee (`alloy manager land --allow-assigned`), or reassigns the bead and
+retries.
 
 A `status` payload may give `if_status_in` (a list) instead of `if_status`:
 the status read for the ownership check is then CAS-guarded on whichever of
@@ -208,7 +207,9 @@ def _deliver_one(
         if kind == "status":
             return _deliver_status(store, beads, row, payload, view, views)
         if kind == "metadata":
-            _deliver_metadata(beads, bead_id, payload, views)
+            beads.set_metadata(bead_id, payload["values"])
+            if bead_id in views and META_RUN_ID in payload["values"]:
+                views[bead_id].owner = str(payload["values"][META_RUN_ID])
         elif kind == "note":
             # check=True: note()/close() default to best-effort (never raise)
             # for their many direct callers, but a silently swallowed failure
@@ -226,14 +227,6 @@ def _deliver_one(
         store.mark_bd_delivered(row["id"], error=str(exc))
         log.warning("%s: outbox #%s (%s) delivery failed, will retry: %s", bead_id, row["id"], kind, exc)
         return DeliveryResult(row["id"], bead_id, kind, ok=False, error=str(exc))
-
-
-def _deliver_metadata(beads: BeadsClient, bead_id: str, payload: dict[str, Any], views: dict[str, _BeadView]) -> None:
-    beads.set_metadata(bead_id, payload["values"])
-    if payload.get("unset"):
-        beads.unset_metadata(bead_id, list(payload["unset"]))
-    if bead_id in views and META_RUN_ID in payload["values"]:
-        views[bead_id].owner = str(payload["values"][META_RUN_ID])
 
 
 def _deliver_close(

@@ -293,17 +293,15 @@ lose. Such a lost close is never consumed (review round 8, cluster H): when the 
 or its lost CAS is down to an assignee the landing does not allow, delivery keeps the row
 queued and records that assignee on the operation (`blocked_assignee`), so the landing stays
 unfinished and claims stay excluded. A plain `alloy manager land` retry refuses with an
-error naming the assignee; a retry with `--allow-assigned <that assignee>` (exactly; for an
-operation the pre-fix delivery stranded with no queued row, the assignee bd shows) lets the
-queued close through or re-queues it. `alloy manager land <bead> --abort --why ...` cancels
-any landing short of `reconciled` (refused once bd says closed): its queued rows are dropped,
-the run gets back the fields recorded before the landing booked it done (only while it is
-still exactly as the landing left it), a delivered stage or note is undone by an
-owner-fenced outbox row, a `hand-land-abort` decision is journaled, and the operation becomes
-`aborted` under the id `<bead>@<sha>~aborted@<time>`, releasing the claim exclusion and
-freeing the id for a later landing. A repeat abort is a no-op. `alloy reconcile` reports a
-blocked landing with both commands and never applies it. What stays open is listed under
-Known limitations.
+error naming the assignee. The landing is recovered by a retry, and only by one: either
+retry with `--allow-assigned <assignee>` naming exactly the assignee bd shows (the one that
+blocked it, or whoever it was reassigned to since; for an operation the pre-fix delivery
+stranded with no queued row, the assignee bd shows), which lets the queued close through or
+re-queues it; or reassign the bead to Alloy (or nobody) and retry plainly. There is no abort
+(review round 9, cluster I): a cancel cannot be serialized against the scheduler's outbox
+drain, which may already hold the queued close, so it could report success and the bead
+still close. `alloy reconcile` reports a blocked landing with the recovery and never applies
+it. What stays open is listed under Known limitations.
 
 ### Known limitations
 
@@ -331,10 +329,6 @@ Known limitations.
   bead closed (tested). Any other later terminal update from it, such as `failed`, is
   consumed as a CAS conflict and the bead stays wrongly closed (not tested, not prevented).
   Same-store claims are always excluded.
-- An abort racing the scheduler's general outbox drain (which does not take the landing's
-  finish lock) can lose: a drain that already read the queued close before the abort dropped
-  it may still close the bead. The abort then reports that bd closed the bead meanwhile, and
-  `alloy reconcile` shows the closed bead's restored run as drift.
 - Fix E's park-then-verify close (parking the bead at an intermediate status with an
   `alloy_settle` marker) was replaced by the single CAS in fix F before this branch was merged.
   E-era parked outbox rows never existed outside the `memlife` branch, so no migration handles

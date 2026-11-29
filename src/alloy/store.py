@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from alloy.events import (
     EVENT_CANCELLED,
@@ -140,7 +140,7 @@ CREATE TABLE IF NOT EXISTS check_cache (
 );
 
 -- `alloy manager land` (alloy-cgf.4): one durable hand-landing per bead,
--- started -> decided -> closed -> reconciled (or aborted); see alloy.hand_land.
+-- started -> decided -> closed -> reconciled; see alloy.hand_land.
 CREATE TABLE IF NOT EXISTS landing_operations (
     op_id        TEXT PRIMARY KEY,
     bead_id      TEXT NOT NULL,
@@ -153,8 +153,7 @@ CREATE TABLE IF NOT EXISTS landing_operations (
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL,
     allow_assigned TEXT,
-    blocked_assignee TEXT,
-    restore_json TEXT
+    blocked_assignee TEXT
 );
 CREATE INDEX IF NOT EXISTS landing_operations_bead_idx ON landing_operations(bead_id);
 
@@ -204,9 +203,6 @@ LANDING_STARTED = "started"
 LANDING_DECIDED = "decided"
 LANDING_CLOSED = "closed"
 LANDING_RECONCILED = "reconciled"
-LANDING_ABORTED = "aborted"
-# States a landing never leaves: it no longer excludes claims.
-LANDING_FINAL = (LANDING_RECONCILED, LANDING_ABORTED)
 
 
 class ActiveRunExists(RuntimeError):
@@ -269,11 +265,8 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "allow_assigned": "TEXT",
         # The foreign assignee delivery found on the bead after the landing
         # validated it: the close stays queued until the operator allows that
-        # assignee or aborts the landing (review8 cluster H).
+        # assignee or the bead is reassigned (review8 cluster H).
         "blocked_assignee": "TEXT",
-        # JSON of what an abort puts back: the bead's stage at validation and
-        # the run's fields before `close_landing` booked it done.
-        "restore_json": "TEXT",
     },
     "runner_breaker": {
         # Which window blocks the harness (5h/weekly/month/unknown) and where
@@ -402,7 +395,7 @@ class Store:
 
         Under the same lock, `exclusive=True` also refuses with
         `LandingInProgress` while the bead has a hand landing short of
-        `reconciled` or `aborted` (`start_landing` refuses the other order).
+        `reconciled` (`start_landing` refuses the other order).
         """
         arm = _arm_value(arm)
         now = utcnow().isoformat()
@@ -410,7 +403,7 @@ class Store:
             if exclusive:
                 conn.execute("BEGIN IMMEDIATE")
                 landing = _latest_landing(conn, bead_id)
-                if landing is not None and landing["state"] not in LANDING_FINAL:
+                if landing is not None and landing["state"] != LANDING_RECONCILED:
                     raise LandingInProgress(landing)
                 for row in conn.execute(
                     "SELECT * FROM runs WHERE bead_id = ? AND status IN (?, ?) ORDER BY started_at",
@@ -602,12 +595,10 @@ class Store:
         decision: dict[str, Any],
         known_run_ids: Iterable[str] | None = None,
         allow_assigned: str | None = None,
-        restore: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert the operation in state `started`, unless the bead already
-        has one that was not aborted: that row is returned instead, so a
-        racing second call sees the first one's identity rather than
-        recording a second landing. `restore` is what an abort puts back.
+        has one: that row is returned instead, so a racing second call sees
+        the first one's identity rather than recording a second landing.
 
         `known_run_ids` are the bead's runs as the caller read them before
         validating. Under the same lock `create_claiming_run` takes, a run
@@ -618,7 +609,7 @@ class Store:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = _latest_landing(conn, bead_id)
-            if row is None or row["state"] == LANDING_ABORTED:
+            if row is None:
                 if known_run_ids is not None:
                     known = set(known_run_ids)
                     for (run_id,) in conn.execute("SELECT run_id FROM runs WHERE bead_id = ?", (bead_id,)):
@@ -635,8 +626,7 @@ class Store:
                         raise LandingRaced(f"{bead_id} is being claimed or run by run {live['run_id']}")
                 conn.execute(
                     "INSERT INTO landing_operations (op_id, bead_id, sha, run_id, owner_run_id, state, why,"
-                    " decision_json, created_at, updated_at, allow_assigned, restore_json)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " decision_json, created_at, updated_at, allow_assigned) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         op_id,
                         bead_id,
@@ -649,7 +639,6 @@ class Store:
                         now,
                         now,
                         allow_assigned,
-                        json.dumps(restore or {}),
                     ),
                 )
                 row = _latest_landing(conn, bead_id)
@@ -660,11 +649,10 @@ class Store:
             return _latest_landing(conn, bead_id)
 
     def unfinished_landings(self, bead_ids: Iterable[str] | None = None) -> list[dict[str, Any]]:
-        """Operations short of `reconciled` (and not aborted), oldest first,
-        whatever bd says of the bead."""
+        """Operations short of `reconciled`, oldest first, whatever bd says of the bead."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM landing_operations WHERE state NOT IN (?, ?) ORDER BY created_at", LANDING_FINAL
+                "SELECT * FROM landing_operations WHERE state <> ? ORDER BY created_at", (LANDING_RECONCILED,)
             ).fetchall()
         wanted = set(bead_ids) if bead_ids is not None else None
         return [_landing(row) for row in rows if wanted is None or row["bead_id"] in wanted]
@@ -717,12 +705,6 @@ class Store:
                         conn, run["run_id"], fields, {"status": run["status"], "pid": run.get("pid")}
                     ):
                         raise _Rollback
-                    restore = _restore_of(conn, op["op_id"])
-                    restore["run"] = {key: run.get(key) for key in run_fields}
-                    conn.execute(
-                        "UPDATE landing_operations SET restore_json = ? WHERE op_id = ?",
-                        (json.dumps(restore), op["op_id"]),
-                    )
                 if run is not None and run["status"] not in TERMINAL_RUN_STATUSES:
                     row = conn.execute(
                         "SELECT value FROM scheduler_meta WHERE key = ?", (META_FINISHED_RUNS_SINCE_REVIEW,)
@@ -748,9 +730,8 @@ class Store:
         where, params = ("op_id = ?", (op_id,)) if op_id else ("bead_id = ?", (bead_id,))
         with self.connect() as conn:
             conn.execute(
-                f"UPDATE landing_operations SET blocked_assignee = ?, updated_at = ? WHERE {where}"
-                " AND state NOT IN (?, ?)",
-                (assignee, utcnow().isoformat(), *params, *LANDING_FINAL),
+                f"UPDATE landing_operations SET blocked_assignee = ?, updated_at = ? WHERE {where} AND state <> ?",
+                (assignee, utcnow().isoformat(), *params, LANDING_RECONCILED),
             )
 
     def allow_landing(
@@ -764,11 +745,11 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "UPDATE landing_operations SET allow_assigned = ?, blocked_assignee = NULL, updated_at = ?"
-                " WHERE op_id = ? AND state NOT IN (?, ?)",
-                (allow_assigned, utcnow().isoformat(), op["op_id"], *LANDING_FINAL),
+                " WHERE op_id = ? AND state <> ?",
+                (allow_assigned, utcnow().isoformat(), op["op_id"], LANDING_RECONCILED),
             )
             if cursor.rowcount:
-                rows = _landing_rows(conn, op, pending=True)
+                rows = _landing_rows(conn, op)
                 for row_id, payload in rows:
                     payload["allow_assigned"] = allow_assigned
                     conn.execute("UPDATE bd_outbox SET payload_json = ? WHERE id = ?", (json.dumps(payload), row_id))
@@ -778,58 +759,6 @@ class Store:
                             conn, bead_id=op["bead_id"], run_id=op.get("owner_run_id"), kind=kind, payload=payload
                         )
             return _latest_landing(conn, op["bead_id"]) or op
-
-    def abort_landing(
-        self,
-        op: dict[str, Any],
-        *,
-        restore_outbox: Callable[[dict[str, Any], set[str]], list[tuple[str, dict[str, Any]]]],
-    ) -> dict[str, Any] | None:
-        """One transaction: the unfinished operation becomes `aborted` under
-        a new id (`<op id>~aborted@<time>`, freeing `<bead>@<sha>` for a later
-        landing), its queued outbox rows are dropped, and a `closed` one's
-        run gets back the fields recorded before it was booked done -- only
-        while the run is still exactly as the landing left it -- with the
-        finished-run count it added taken back. `restore_outbox(restore,
-        consumed kinds)` names the bd rows that undo what was already
-        delivered, enqueued here too. None when `op` is no longer unfinished."""
-        now = utcnow().isoformat()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM landing_operations WHERE op_id = ?", (op["op_id"],)).fetchone()
-            if row is None or row["state"] in LANDING_FINAL:
-                return None
-            current = _landing(row)
-            restore = _restore_of(conn, op["op_id"])
-            # What bd already got, read before the queued rows are dropped.
-            consumed = {kind for kind, _payload in _landing_rows(conn, current, pending=False, with_kind=True)}
-            for row_id, _payload in _landing_rows(conn, current, pending=True):
-                conn.execute(
-                    "UPDATE bd_outbox SET delivered_at = ?, last_error = ? WHERE id = ?",
-                    (now, f"dropped: hand-landing {op['op_id']} aborted", row_id),
-                )
-            before = restore.get("run")
-            if current["state"] == LANDING_CLOSED and current.get("run_id") and before:
-                restored = _guarded_update(
-                    conn,
-                    current["run_id"],
-                    {**before, "updated_at": now},
-                    {"status": RUN_DONE, "committed_sha": current["sha"], "pid": None},
-                )
-                if restored and before.get("status") not in TERMINAL_RUN_STATUSES:
-                    conn.execute(
-                        "UPDATE scheduler_meta SET value = CAST(MAX(CAST(value AS INTEGER) - 1, 0) AS TEXT)"
-                        " WHERE key = ? AND value GLOB '[0-9]*'",
-                        (META_FINISHED_RUNS_SINCE_REVIEW,),
-                    )
-            for kind, payload in restore_outbox(restore, consumed):
-                self._enqueue_bd(conn, bead_id=current["bead_id"], run_id=None, kind=kind, payload=payload)
-            aborted_id = f"{op['op_id']}~aborted@{now}"
-            conn.execute(
-                "UPDATE landing_operations SET op_id = ?, state = ?, updated_at = ? WHERE op_id = ?",
-                (aborted_id, LANDING_ABORTED, now, op["op_id"]),
-            )
-            return _landing(conn.execute("SELECT * FROM landing_operations WHERE op_id = ?", (aborted_id,)).fetchone())
 
     def book_landed_run(self, run: dict[str, Any], fields: dict[str, Any]) -> bool:
         """Settle `run` with `fields` (CAS'd on the status and pid read) and
@@ -1684,23 +1613,13 @@ def _landing(row: sqlite3.Row) -> dict[str, Any]:
     return record
 
 
-def _restore_of(conn: sqlite3.Connection, op_id: str) -> dict[str, Any]:
-    row = conn.execute("SELECT restore_json FROM landing_operations WHERE op_id = ?", (op_id,)).fetchone()
-    value = json.loads(row["restore_json"]) if row is not None and row["restore_json"] else {}
-    return value if isinstance(value, dict) else {}
-
-
-def _landing_rows(
-    conn: sqlite3.Connection, op: dict[str, Any], *, pending: bool, with_kind: bool = False
-) -> list[tuple[Any, dict[str, Any]]]:
-    """The operation's own outbox rows, queued (`pending`) or consumed:
-    tagged with its id, or -- rows from before the tag -- the bead's rows
-    carrying an `allow_assigned` fence, which only a hand landing writes --
-    queued since the operation started. (id, payload) pairs, or (kind,
-    payload) with `with_kind`."""
-    state = "IS NULL" if pending else "IS NOT NULL"
+def _landing_rows(conn: sqlite3.Connection, op: dict[str, Any]) -> list[tuple[Any, dict[str, Any]]]:
+    """The operation's own queued outbox rows as (id, payload): tagged with
+    its id, or -- rows from before the tag -- the bead's rows carrying an
+    `allow_assigned` fence, which only a hand landing writes -- queued since
+    the operation started."""
     rows = conn.execute(
-        f"SELECT id, kind, payload_json FROM bd_outbox WHERE bead_id = ? AND delivered_at {state}"
+        "SELECT id, payload_json FROM bd_outbox WHERE bead_id = ? AND delivered_at IS NULL"
         " AND created_at >= ? ORDER BY id",
         (op["bead_id"], op["created_at"]),
     ).fetchall()
@@ -1709,7 +1628,7 @@ def _landing_rows(
         payload = json.loads(row["payload_json"])
         tag = payload.get("landing")
         if tag == op["op_id"] or (tag is None and "allow_assigned" in payload):
-            found.append((row["kind"] if with_kind else row["id"], payload))
+            found.append((row["id"], payload))
     return found
 
 
