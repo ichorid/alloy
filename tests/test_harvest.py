@@ -231,11 +231,18 @@ def test_negation_change_becomes_a_proposal():
     assert proposal["reason"]
 
 
-def test_extension_of_the_seen_body_is_written():
+def test_extension_of_the_seen_body_becomes_a_proposal():
     beads = NoteBeads({LESSON_KEY: _stored()})
     new = STORED + " Use -k slugify to select it."
     _harvest(beads, _seen_state(), _lesson(new))
-    assert beads.store[LESSON_KEY].startswith(new + " [alloy run=run-2 bead=alloy-y")
+    assert beads.store[LESSON_KEY] == _stored()
+    assert _proposal(beads)["new_content"] == new
+
+
+def test_unchanged_seen_body_is_rewritten_with_fresh_provenance():
+    beads = NoteBeads({LESSON_KEY: _stored()})
+    _harvest(beads, _seen_state(), _lesson(STORED))
+    assert beads.store[LESSON_KEY].startswith(STORED + " [alloy run=run-2 bead=alloy-y")
     assert PROPOSAL not in beads.store
 
 
@@ -309,10 +316,10 @@ def test_lost_race_at_write_time_becomes_a_proposal():
                 self.store[key] = rival
 
     beads = RacingBeads({LESSON_KEY: _stored()})
-    new = STORED + " Also lint."
-    _harvest(beads, _seen_state(), _lesson(new))
+    _harvest(beads, _seen_state(), _lesson(STORED))
     assert beads.store[LESSON_KEY] == rival
-    assert _proposal(beads)["new_content"] == new
+    assert _proposal(beads)["new_content"] == STORED
+    assert "won the race" in _proposal(beads)["reason"]
 
 
 def test_proposed_lesson_records_no_metadata():
@@ -472,9 +479,9 @@ def test_guarded_write_to_a_key_not_shown_becomes_a_proposal():
 def test_guarded_write_to_a_shown_key_is_written():
     beads = NoteBeads({LESSON_KEY: _stored()})
     state = {**_seen_state(), "memory_harvest_keys": [LESSON_KEY]}
-    new = STORED + " Also lint."
-    _harvest(beads, state, _lesson(new))
-    assert beads.store[LESSON_KEY].startswith(new + " [alloy run=run-2")
+    _harvest(beads, state, _lesson(STORED))
+    assert beads.store[LESSON_KEY].startswith(STORED + " [alloy run=run-2")
+    assert PROPOSAL not in beads.store
 
 
 @pytest.mark.parametrize("graph", [tdd_loop, fast_track])

@@ -1345,9 +1345,43 @@ def _embeddable(key: str) -> bool:
 REVIEW_COVERAGE_VERSION = 1
 
 
+REVIEW_COVERAGE_MAX_BYTES = 64 * 1024
+"""Bound on the stored coverage JSON, well below the 128 KiB single-argument
+limit of the ``bd remember`` command line."""
+
+
 def review_coverage_body(entries: dict[str, dict[str, Any]]) -> str:
-    """The JSON stored under ``alloy:meta:review-coverage``."""
-    return json.dumps({"v": REVIEW_COVERAGE_VERSION, "entries": entries}, sort_keys=True)
+    """The JSON stored under ``alloy:meta:review-coverage``, at most
+    ``REVIEW_COVERAGE_MAX_BYTES``: over the bound the entries reviewed
+    longest ago (then by key) are dropped, so those entries are simply
+    reviewed again next time."""
+
+    def dump(kept: dict[str, dict[str, Any]]) -> str:
+        return json.dumps({"v": REVIEW_COVERAGE_VERSION, "entries": kept}, sort_keys=True)
+
+    text = dump(entries)
+    if len(text.encode("utf-8")) <= REVIEW_COVERAGE_MAX_BYTES:
+        return text
+    order = sorted(entries, key=lambda key: (str((entries[key] or {}).get("at") or ""), key))
+
+    def without(count: int) -> str:
+        return dump({key: entries[key] for key in order[count:]})
+
+    low, high = 1, len(order)  # fewest drops that fit; dropping all always fits
+    while low < high:
+        middle = (low + high) // 2
+        if len(without(middle).encode("utf-8")) <= REVIEW_COVERAGE_MAX_BYTES:
+            high = middle
+        else:
+            low = middle + 1
+    return without(low)
+
+
+def review_owned(key: str, *, quarantine: bool = False) -> bool:
+    """Whether a review may forget or rewrite ``key`` itself: alloy-owned
+    (``alloy:``) memory, except, with ``quarantine`` (``memory.quarantine``),
+    the human guidance under ``alloy:human:``, which only a human changes."""
+    return key.startswith(MEMORY_OWNER_PREFIX) and not (quarantine and key.startswith(HUMAN_MEMORY_PREFIX))
 
 
 def reviewable_key(key: str) -> bool:
@@ -1378,11 +1412,12 @@ def harvest_write_conflict(stored: str | None, seen: str | None, lesson: str) ->
 
     ``stored`` is the raw content under the key read at write time (None when
     absent), ``seen`` the body the harvest agent was shown at run start (None
-    when it was not shown). The write is clear only when the agent saw exactly
-    the stored body and the lesson keeps that text and adds to it; a new key
-    is clear when it is still absent. No text-similarity test is applied: any
-    other change to stored text is a replacement Alloy cannot tell from a
-    contradiction, so the memory review decides it."""
+    when it was not shown). A new key is clear when it is still absent; an
+    existing key only when the agent saw exactly the stored body and the
+    lesson repeats it unchanged (which refreshes its provenance). No text test
+    is applied: a prefix ("Never do this: ...") or an appended reversal keeps
+    the stored text verbatim yet contradicts it, so any change to an existing
+    lesson is a proposal the memory review decides."""
 
     if stored is None:
         return "" if seen is None else "the lesson was removed after the run started"
@@ -1391,8 +1426,8 @@ def harvest_write_conflict(stored: str | None, seen: str | None, lesson: str) ->
     body = parse_provenance(stored)[0].strip()
     if seen.strip() != body:
         return "the stored lesson changed after the run started"
-    if body not in lesson:
-        return "the lesson replaces the stored text"
+    if lesson.strip() != body:
+        return "the lesson changes an existing lesson"
     return ""
 
 
@@ -1442,7 +1477,9 @@ def plan_review_apply(
 ) -> ReviewApply:
     """Turn a review plan into bd writes. Pure: nothing is executed here.
 
-    Ownership is by key prefix (``alloy:`` is alloy-owned). An alloy-owned
+    Ownership is by key prefix (``review_owned``: ``alloy:`` is alloy-owned,
+    except the human guidance under ``alloy:human:`` with ``quarantine``,
+    whose forgets and updates are proposals like any human key's). An alloy-owned
     ``update`` without ``new_content`` is skipped; ``keep`` and ``embed``
     never forget anything. An incomplete review (reviewer failed, or a
     reviewable key got no verdict) still applies its per-key items but leaves
@@ -1454,7 +1491,7 @@ def plan_review_apply(
     apply = ReviewApply(completed=plan.completed)
     embed: set[str] = set()
     for item in _unprotected(plan.items):
-        alloy_owned = item.key.startswith(MEMORY_OWNER_PREFIX)
+        alloy_owned = review_owned(item.key, quarantine=quarantine)
         if item.action == "embed":
             if not _embeddable(item.key):
                 continue

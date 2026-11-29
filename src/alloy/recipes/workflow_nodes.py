@@ -9,6 +9,7 @@ from langgraph.types import Send, interrupt
 
 from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERED_IN_RUN, META_REFINED
 from alloy.config import RoleSpec
+from alloy.memory_lock import memory_write_lock
 from alloy.memory_meta import make_lesson_meta, update_lesson_meta
 from alloy.memory_retrieval import with_retrieved
 from alloy.models import (
@@ -1533,17 +1534,20 @@ def _write_lesson(ctx, key: str, body: str, seen: str | None, today) -> bool:
 def _guarded_lesson_write(ctx, key: str, body: str, seen: str | None, today) -> bool:
     """Compare-before-write for a harvested lesson (``memory.harvest_write_guard``):
     read the stored content, write only when ``harvest_write_conflict`` finds
-    none, then read it back. A conflict, or a lost race (the read-back is not
-    what was written), stores the lesson as ``alloy:review:proposal:<key>``
-    instead. True when the lesson itself was written."""
+    none, then read it back, all under the memory write lock (so no other
+    Alloy memory writer lands in between). A conflict, or a lost race (the
+    read-back is not what was written), stores the lesson as
+    ``alloy:review:proposal:<key>`` instead. True when the lesson itself was
+    written."""
     content = with_provenance(body, ctx.run_id, ctx.bead.id, today)
     try:
-        reason = harvest_write_conflict(ctx.beads.memories().get(key), seen, body)
-        if not reason:
-            ctx.beads.remember(key, content)
-            if ctx.beads.memories().get(key) == content:
-                return True
-            reason = "another write to the lesson won the race"
+        with memory_write_lock(ctx.beads):
+            reason = harvest_write_conflict(ctx.beads.memories().get(key), seen, body)
+            if not reason:
+                ctx.beads.remember(key, content)
+                if ctx.beads.memories().get(key) == content:
+                    return True
+                reason = "another write to the lesson won the race"
     except Exception:
         log.warning("could not remember %s", key, exc_info=True)
         return False

@@ -24,6 +24,7 @@ from alloy.memory_embed import (
     render_embed_block,
     splice_managed_block,
 )
+from alloy.memory_lock import memory_write_lock
 from alloy.memory_meta import rebase_after_review
 from alloy.models import (
     EMBED_STALE_KEY,
@@ -175,7 +176,8 @@ def apply_review(
     (``memory.quarantine``) turns embed verdicts on generated memory into
     proposals. ``memory`` is the snapshot the plan was made from: when it
     holds the ``alloy:meta:lessons`` sidecar, entries of updated lessons are
-    re-recorded for their new body and those of forgotten lessons dropped."""
+    re-recorded for their new body and those of forgotten lessons dropped.
+    The memory writes run under the memory write lock (``alloy.memory_lock``)."""
     apply: ReviewApply = plan_review_apply(
         plan,
         run_id=run_id,
@@ -183,16 +185,17 @@ def apply_review(
         today=today,
         quarantine=quarantine,
     )
-    for key in apply.forgets:
-        engine.beads.forget(key)
-    for key, content in apply.remembers:
-        engine.beads.remember(key, content)
-    rebase_after_review(
-        engine.beads,
-        memory,
-        updated={key: parse_provenance(content)[0] for key, content in apply.remembers},
-        forgotten=apply.forgets,
-    )
+    with memory_write_lock(engine.beads):
+        for key in apply.forgets:
+            engine.beads.forget(key)
+        for key, content in apply.remembers:
+            engine.beads.remember(key, content)
+        rebase_after_review(
+            engine.beads,
+            memory,
+            updated={key: parse_provenance(content)[0] for key, content in apply.remembers},
+            forgotten=apply.forgets,
+        )
     review_bead: str | None = None
     created = False
     if apply.proposals:

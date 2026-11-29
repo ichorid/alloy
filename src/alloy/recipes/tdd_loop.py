@@ -312,7 +312,9 @@ async def _review_memory_batched(
     plan.batches = len(batches)
     plan.carried = carried
     plan.duplicates = duplicates
-    plan.coverage = mr.review_coverage_after(memory, plan, previous, reviewed=reviewed, today=today)
+    plan.coverage = mr.review_coverage_after(
+        memory, plan, previous, reviewed=reviewed, today=today, quarantine=spec.quarantine
+    )
     return plan
 
 

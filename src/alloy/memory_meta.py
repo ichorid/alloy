@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Protocol
 
+from alloy.memory_lock import memory_write_lock
 from alloy.models import LESSON_KEY_PREFIX, LESSON_KINDS, LESSON_META_KEY, ProjectMemory
 
 log = logging.getLogger("alloy.memory_meta")
@@ -308,28 +309,31 @@ def update_lesson_meta(
 ) -> bool:
     """Apply ``mutate`` to the stored sidecar entries and write the result.
 
-    Each attempt reads the sidecar, computes the new body, reads it again and
-    writes only if it is unchanged since the first read, then reads it back to
-    verify the write; a concurrent change starts the next attempt. With
+    Each attempt, under the memory write lock (``alloy.memory_lock``, so no
+    other Alloy memory writer lands in between), reads the sidecar, computes
+    the new body, reads it again and writes only if it is unchanged since the
+    first read, then reads it back to verify the write; a change by a writer
+    that does not take the lock starts the next attempt. With
     ``create=False`` an absent sidecar is left absent. Returns True when the
     stored sidecar ends up as computed (or nothing needed writing), False when
     the attempts ran out or the stored sidecar is from a newer version."""
     for _ in range(max(attempts, 1)):
-        stored = beads.memories().get(LESSON_META_KEY)
-        if stored is None and not create:
-            return True
-        sidecar = parse_lesson_sidecar(stored or "")
-        if not sidecar.writable:
-            log.warning("%s has a newer format version; left unchanged", LESSON_META_KEY)
-            return False
-        updated = render_lesson_sidecar(mutate(dict(sidecar.entries)))
-        if stored is not None and updated == stored:
-            return True
-        if beads.memories().get(LESSON_META_KEY) != stored:
-            continue
-        beads.remember(LESSON_META_KEY, updated)
-        if beads.memories().get(LESSON_META_KEY) == updated:
-            return True
+        with memory_write_lock(beads):
+            stored = beads.memories().get(LESSON_META_KEY)
+            if stored is None and not create:
+                return True
+            sidecar = parse_lesson_sidecar(stored or "")
+            if not sidecar.writable:
+                log.warning("%s has a newer format version; left unchanged", LESSON_META_KEY)
+                return False
+            updated = render_lesson_sidecar(mutate(dict(sidecar.entries)))
+            if stored is not None and updated == stored:
+                return True
+            if beads.memories().get(LESSON_META_KEY) != stored:
+                continue
+            beads.remember(LESSON_META_KEY, updated)
+            if beads.memories().get(LESSON_META_KEY) == updated:
+                return True
     log.warning("%s: gave up after %d attempts (concurrent writes)", LESSON_META_KEY, attempts)
     return False
 

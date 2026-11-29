@@ -22,12 +22,12 @@ from typing import Any
 
 from alloy.models import (
     CONTRADICTION_KEY_PREFIX,
-    MEMORY_OWNER_PREFIX,
     REVIEW_COVERAGE_KEY,
     REVIEW_COVERAGE_VERSION,
     MemoryEntry,
     ProjectMemory,
     ReviewPlan,
+    review_owned,
     reviewable_key,
 )
 
@@ -165,6 +165,7 @@ def review_coverage_after(
     *,
     reviewed: set[str],
     today: date,
+    quarantine: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """The coverage to store once ``plan`` is applied.
 
@@ -173,12 +174,14 @@ def review_coverage_after(
     (``new_content`` for an alloy-owned update). Alloy-owned forgets and
     every hygiene decision drop the key; keys not reviewed now keep their
     previous record, which a changed body no longer matches. Keys gone from
-    the store are dropped.
+    the store are dropped. Ownership follows ``review_owned`` (with
+    ``quarantine`` an ``alloy:human:`` update is a proposal, so the body kept
+    is the current one).
     """
 
     coverage = {key: record for key, record in previous.items() if key in memory.entries and reviewable_key(key)}
     for item in plan.items:
-        alloy_owned = item.key.startswith(MEMORY_OWNER_PREFIX)
+        alloy_owned = review_owned(item.key, quarantine=quarantine)
         if item.source == "hygiene" or (item.action == "forget" and alloy_owned):
             coverage.pop(item.key, None)
             continue

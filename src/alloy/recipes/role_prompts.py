@@ -953,9 +953,9 @@ For a repo lesson also classify it:
 
 HARVEST_WRITE_GUARD_NOTE = """
 
-To refine an existing lesson, keep its text exactly and add to it. A lesson that
-rewrites, narrows or contradicts an existing lesson's text is not applied; it is
-stored as a proposal for the memory review instead."""
+A lesson under an existing lesson's key that changes its text in any way (a
+rewrite, an addition, a qualification) is not applied; it is stored as a
+proposal for the memory review instead. Record a new lesson under a new key."""
 """Appended to the harvest instructions with ``memory.harvest_write_guard`` on."""
 
 
