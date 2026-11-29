@@ -41,7 +41,14 @@ null): the row is then delivered only while bd's assignee is Alloy's own
 the assignee this read saw is the one the CAS asserts, so the check and the
 close are the same `bd update`. A hand landing uses it so that a human's
 bead -- which a foreign takeover cannot be fenced on -- is closed only when
-the operator named that human.
+the operator named that human. Such a row is never consumed over a foreign
+assignee: delivery keeps it queued (a retryable failure that stalls the
+bead's later rows), and `Store.block_landing` marks the landing blocked by
+that assignee -- also when the assignee arrives between the read and the
+CAS, so the CAS loses. The operator then allows that assignee or aborts the
+landing (`alloy manager land --allow-assigned` / `--abort`).
+
+A `metadata` payload may also give `unset` (a list of keys to remove).
 
 A `status` payload may give `if_status_in` (a list) instead of `if_status`:
 the status read for the ownership check is then CAS-guarded on whichever of
@@ -72,6 +79,9 @@ class DeliveryResult:
     conflict: bool = False
     fenced: bool = False
     error: str | None = None
+    blocked_assignee: str | None = None
+    """Kept queued: bd is assigned to this foreign name, which the row's
+    `allow_assigned` fence does not allow."""
 
 
 _FENCED_KINDS = frozenset({"status", "metadata", "label", "close"})
@@ -141,15 +151,44 @@ def _fence(row: dict[str, Any], payload: dict[str, Any], view: _BeadView) -> str
         # Applies to every kind (a landing note on someone else's live work
         # is wrong too).
         return f"bd belongs to run {view.owner}, the write expected {payload['expect_owner']}"
-    if "allow_assigned" in payload and not is_alloy_assignee(view.assignee):
-        if view.assignee != payload["allow_assigned"]:
-            return f"bd is assigned to {view.assignee!r}, not allowed by the write"
     run_id = row.get("run_id")
     # No stamp at all (a bead no Alloy claim ever touched) has no newer owner
     # to protect; any *other* stamp does.
     if run_id and row["kind"] in _FENCED_KINDS and view.owner is not None and view.owner != run_id:
         return f"from run {run_id}, bd now belongs to run {view.owner}"
     return None
+
+
+def _assignee_block(payload: dict[str, Any], view: _BeadView) -> str | None:
+    """The foreign assignee `payload`'s `allow_assigned` fence does not
+    allow on a bead bd says `view` of; None when there is none."""
+    if "allow_assigned" not in payload or is_alloy_assignee(view.assignee):
+        return None
+    return None if view.assignee == payload["allow_assigned"] else view.assignee
+
+
+def _hold(store: Store, row: dict[str, Any], payload: dict[str, Any], assignee: str) -> DeliveryResult:
+    """Keep `row` queued over a foreign `assignee` and block its landing."""
+    bead_id = row["bead_id"]
+    error = f"held: bd is assigned to {assignee!r}, which the write does not allow"
+    store.mark_bd_delivered(row["id"], error=error)
+    store.block_landing(bead_id, assignee, payload.get("landing"))
+    log.info("%s: outbox #%s (%s) %s; kept queued", bead_id, row["id"], row["kind"], error)
+    return DeliveryResult(row["id"], bead_id, row["kind"], ok=False, error=error, blocked_assignee=assignee)
+
+
+def _stop_at_fence(
+    store: Store, row: dict[str, Any], payload: dict[str, Any], view: _BeadView
+) -> DeliveryResult | None:
+    """A fenced row's verdict before any write: consumed as a conflict, kept
+    queued over a foreign assignee, or None to deliver it."""
+    fence = _fence(row, payload, view)
+    if fence is not None:
+        store.mark_bd_delivered(row["id"])
+        log.info("%s: outbox #%s (%s) fenced off: %s; not delivered", row["bead_id"], row["id"], row["kind"], fence)
+        return DeliveryResult(row["id"], row["bead_id"], row["kind"], ok=True, conflict=True, fenced=True)
+    assignee = _assignee_block(payload, view)
+    return _hold(store, row, payload, assignee) if assignee is not None else None
 
 
 def _deliver_one(
@@ -163,17 +202,13 @@ def _deliver_one(
         view: _BeadView | None = None
         if _is_fenced(row, payload):
             view = _view(beads, bead_id, views)
-            fence = _fence(row, payload, view)
-            if fence is not None:
-                store.mark_bd_delivered(row["id"])
-                log.info("%s: outbox #%s (%s) fenced off: %s; not delivered", bead_id, row["id"], kind, fence)
-                return DeliveryResult(row["id"], bead_id, kind, ok=True, conflict=True, fenced=True)
+            stopped = _stop_at_fence(store, row, payload, view)
+            if stopped is not None:
+                return stopped
         if kind == "status":
             return _deliver_status(store, beads, row, payload, view, views)
         if kind == "metadata":
-            beads.set_metadata(bead_id, payload["values"])
-            if bead_id in views and META_RUN_ID in payload["values"]:
-                views[bead_id].owner = str(payload["values"][META_RUN_ID])
+            _deliver_metadata(beads, bead_id, payload, views)
         elif kind == "note":
             # check=True: note()/close() default to best-effort (never raise)
             # for their many direct callers, but a silently swallowed failure
@@ -191,6 +226,14 @@ def _deliver_one(
         store.mark_bd_delivered(row["id"], error=str(exc))
         log.warning("%s: outbox #%s (%s) delivery failed, will retry: %s", bead_id, row["id"], kind, exc)
         return DeliveryResult(row["id"], bead_id, kind, ok=False, error=str(exc))
+
+
+def _deliver_metadata(beads: BeadsClient, bead_id: str, payload: dict[str, Any], views: dict[str, _BeadView]) -> None:
+    beads.set_metadata(bead_id, payload["values"])
+    if payload.get("unset"):
+        beads.unset_metadata(bead_id, list(payload["unset"]))
+    if bead_id in views and META_RUN_ID in payload["values"]:
+        views[bead_id].owner = str(payload["values"][META_RUN_ID])
 
 
 def _deliver_close(
@@ -239,6 +282,14 @@ def _deliver_status(
         ok = beads.set_status(bead_id, payload["status"], if_status=if_status, if_assignee=view.assignee)
     else:
         ok = beads.set_status(bead_id, payload["status"], if_status=if_status)
+    if not ok and view is not None and "allow_assigned" in payload:
+        # Lost to an assignee that arrived after the read, with the status
+        # still the one asserted: keep it queued, never consumed (cluster H).
+        views.pop(bead_id, None)
+        fresh = _view(beads, bead_id, views)
+        assignee = _assignee_block(payload, fresh)
+        if assignee is not None and fresh.status == if_status:
+            return _hold(store, row, payload, assignee)
     store.mark_bd_delivered(row["id"])
     if ok:
         if bead_id in views:

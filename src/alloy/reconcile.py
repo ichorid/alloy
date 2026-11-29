@@ -18,6 +18,7 @@ from alloy.engine import Engine, EngineError
 from alloy.models import Outcome
 from alloy.procs import pid_alive, read_pid
 from alloy.store import (
+    LANDING_ABORTED,
     LANDING_RECONCILED,
     RUN_CANCELLED,
     RUN_DONE,
@@ -106,12 +107,22 @@ def _touched_beads(engine: Engine) -> list[str]:
 
 
 def _check_bead(engine: Engine, bead: bd.Bead, scheduler_pid: int | None) -> list[Finding]:
-    landing = engine.store.landing_for_bead(bead.id)
+    landing = _live_landing(engine, bead.id)
     if landing is not None and landing["state"] != LANDING_RECONCILED:
         # Finishing it settles the run and bd status; the checks below would
         # otherwise read the half-done landing as drift (e.g. book it cancelled).
+        assignee = bead.assignee or ""
+        if bead.status != bd.STATUS_DONE and assignee != landing.get("allow_assigned"):
+            if not bd.is_alloy_assignee(assignee):
+                return [_blocked_landing(bead.id, landing, assignee)]
         return [_unfinished_landing(engine, bead.id, landing)]
     return _check_drift(engine, bead, scheduler_pid, landing)
+
+
+def _live_landing(engine: Engine, bead_id: str) -> dict[str, Any] | None:
+    """The bead's landing, unless it was aborted (then it covers nothing)."""
+    landing = engine.store.landing_for_bead(bead_id)
+    return None if landing is None or landing["state"] == LANDING_ABORTED else landing
 
 
 def _check_drift(
@@ -286,6 +297,17 @@ def _unfinished_landing(engine: Engine, bead_id: str, landing: dict[str, Any]) -
     )
 
 
+def _blocked_landing(bead_id: str, landing: dict[str, Any], assignee: str) -> Finding:
+    """Reported, never applied: only the operator may allow that assignee."""
+    return Finding(
+        bead_id,
+        f"hand-land operation {landing['op_id']} is blocked at '{landing['state']}': {bead_id} is assigned to "
+        f"{assignee!r}, which the landing does not allow, so its close stays queued and claims stay excluded",
+        f"none automatic; `alloy manager land {bead_id} --why <why> --allow-assigned {assignee}` closes it, "
+        f"`alloy manager land {bead_id} --abort --why <why>` gives the bead back",
+    )
+
+
 def _landing_covers(landing: dict[str, Any] | None, record: dict[str, Any]) -> bool:
     """`record` is landed work of `landing`: the run it settled, or one that
     started before it. A run of the bead after a reopen is its own run."""
@@ -295,7 +317,7 @@ def _landing_covers(landing: dict[str, Any] | None, record: dict[str, Any]) -> b
 
 
 def _cancel_run(engine: Engine, record: dict[str, Any]) -> None:
-    landing = engine.store.landing_for_bead(record["bead_id"])
+    landing = _live_landing(engine, record["bead_id"])
     if _landing_covers(landing, record):
         # A hand-landed bead: its run is landed work, not a cancellation, and
         # the landing already announced the one terminal outcome.

@@ -941,18 +941,32 @@ def manager_land(
         "--allow-assigned",
         help="Land a bead assigned to someone other than Alloy; must name the current assignee exactly",
     ),
+    abort: bool = typer.Option(
+        False,
+        "--abort",
+        help="Cancel the bead's unfinished hand landing and give the bead and its run back (a repeat is a no-op)",
+    ),
     repo: Optional[Path] = RepoOption,
     root: Optional[Path] = RootOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
     """Close a bead on a hand-made commit: one hand-land decision, one
     hand-landed event, the run booked done. Repeating it is a no-op; a crash
-    midway is finished by `alloy reconcile --apply`."""
+    midway is finished by `alloy reconcile --apply`. A landing blocked by an
+    assignee is finished by repeating it with `--allow-assigned <assignee>`,
+    or cancelled with `--abort`."""
+    from alloy.hand_land import abort as abort_landing
     from alloy.hand_land import land
 
+    if abort and (commit is not None or allow_assigned is not None):
+        _fail("--abort takes neither --commit nor --allow-assigned")
+        return
     engine = _engine(repo, root)
     try:
-        result = land(engine, bead, why=why, commit=commit, allow_assigned=allow_assigned)
+        if abort:
+            result = abort_landing(engine, bead, why=why)
+        else:
+            result = land(engine, bead, why=why, commit=commit, allow_assigned=allow_assigned)
     except (EngineError, bd.BeadsError) as exc:
         _fail(str(exc))
         return
@@ -960,6 +974,10 @@ def manager_land(
     payload = {"bead": bead, "operation": op["op_id"], "commit": op["sha"], "state": op["state"], "noop": result.noop}
     if json:
         _emit(payload, True)
+        return
+    if abort:
+        verb = "hand-landing already aborted" if result.noop else "hand-landing aborted"
+        typer.echo(f"{bead} {verb} (operation {op['op_id']})")
         return
     verb = "already hand-landed" if result.noop else "hand-landed"
     typer.echo(f"{bead} {verb} on {op['sha'][:12]} (operation {op['op_id']}, {op['state']})")

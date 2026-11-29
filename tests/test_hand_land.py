@@ -914,3 +914,253 @@ def test_cli_manager_land_allow_assigned(engine, beads_project, alloy_home):
     assert mismatch.exit_code != 0 and "alice" in mismatch.output
     assert landed.exit_code == 0, landed.output
     _assert_landed(engine, bead, run_id, sha)
+
+
+# -- review8 #2 (cluster H): an assignment after validation blocks, never strands
+
+
+_RUN_FIELDS = ("status", "outcome", "outcome_reason", "ended_at", "pid", "committed_sha")
+
+
+def _assign_after_validation(engine: Engine, bead: str, monkeypatch, who: str = "alice") -> None:
+    """The review's interleaving: `who` takes the bead right after
+    `start_landing` validated it unassigned (once; later starts are real)."""
+    start_landing = engine.store.start_landing
+
+    def start_then_assign(**kwargs):
+        op = start_landing(**kwargs)
+        monkeypatch.setattr(engine.store, "start_landing", start_landing)
+        _assign(engine, bead, who)
+        return op
+
+    monkeypatch.setattr(engine.store, "start_landing", start_then_assign)
+
+
+def _bd_writes(engine: Engine, monkeypatch) -> list[str]:
+    writes: list[str] = []
+    for name in ("note", "set_metadata", "unset_metadata", "set_status"):
+        original = getattr(engine.beads, name)
+
+        def recording(*args, _name=name, _original=original, **kwargs):
+            writes.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(engine.beads, name, recording)
+    return writes
+
+
+def _run_fields(engine: Engine, run_id: str) -> dict:
+    run = engine.store.get_run(run_id)
+    return {key: run[key] for key in _RUN_FIELDS}
+
+
+def _blocked_landing(engine: Engine, repo: Path, monkeypatch) -> tuple[str, str, str, dict]:
+    bead, run_id, sha = _stalled(engine, repo)
+    engine.beads.set_metadata(bead, {bd.META_STAGE: "implement"})
+    before = _run_fields(engine, run_id)
+    _assign_after_validation(engine, bead, monkeypatch)
+    with pytest.raises(LandingError, match=r"--allow-assigned alice"):
+        land(engine, bead, why="landed", commit=sha)
+    return bead, run_id, sha, before
+
+
+def test_an_assignment_after_validation_keeps_the_close_queued_and_blocks(engine, beads_project, monkeypatch):
+    from alloy.engine import EngineError
+
+    bead, _run_id, sha, _before = _blocked_landing(engine, beads_project, monkeypatch)
+
+    op = engine.store.landing_for_bead(bead)
+    assert op["state"] == hand_land.STATE_CLOSED and op["blocked_assignee"] == "alice"
+    assert [row["kind"] for row in engine.store.pending_bd_updates(bead)] == ["note", "metadata", "status"]
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING and shown.metadata.get(bd.META_STAGE) == "implement"
+
+    # A plain retry says who blocks it and what to do, and consumes nothing.
+    with pytest.raises(LandingError, match=r"alice.*--allow-assigned alice.*--abort"):
+        land(engine, bead, why="landed", commit=sha)
+    assert len(engine.store.pending_bd_updates(bead)) == 3
+    # Claims stay excluded while the landing is unfinished.
+    with pytest.raises(EngineError, match="hand-landing"):
+        engine._claim(engine.beads.show(bead), "tdd-loop")
+    # reconcile reports it and leaves it alone, also with --apply.
+    (finding,) = reconcile(engine, [bead], apply=True)
+    assert "alice" in finding.problem and finding.action is None and not finding.applied
+    assert "--allow-assigned alice" in finding.fix and "--abort" in finding.fix
+    assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_CLOSED
+    assert len(engine.store.pending_bd_updates(bead)) == 3
+
+
+def test_a_blocked_landing_is_finished_by_the_exact_allowance(engine, beads_project, monkeypatch):
+    bead, run_id, sha, _before = _blocked_landing(engine, beads_project, monkeypatch)
+
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha, allow_assigned="bob")
+    assert len(engine.store.pending_bd_updates(bead)) == 3
+
+    result = land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
+
+    assert not result.noop
+    _assert_landed(engine, bead, run_id, sha)
+    shown = engine.beads.show(bead)
+    assert shown.assignee == "alice" and shown.metadata.get(bd.META_STAGE) == "finished"
+    assert engine.store.pending_bd_updates(bead) == []
+
+
+def test_a_lost_close_cas_on_a_new_assignee_stays_queued(engine, beads_project, monkeypatch):
+    """alice is assigned between the status row's ownership read and its CAS:
+    bd refuses the CAS, and the close is kept queued, not consumed."""
+    bead, run_id, sha = _stalled(engine, beads_project)
+    set_status = engine.beads.set_status
+
+    def assign_then_cas(bead_id, status, **kwargs):
+        if status == bd.STATUS_DONE and engine.beads.show(bead_id).assignee != "alice":
+            _assign(engine, bead_id, "alice")
+        return set_status(bead_id, status, **kwargs)
+
+    monkeypatch.setattr(engine.beads, "set_status", assign_then_cas)
+    with pytest.raises(LandingError, match=r"--allow-assigned alice"):
+        land(engine, bead, why="landed", commit=sha)
+
+    op = engine.store.landing_for_bead(bead)
+    assert op["blocked_assignee"] == "alice"
+    assert [row["kind"] for row in engine.store.pending_bd_updates(bead)] == ["status"]
+    assert engine.beads.show(bead).status == bd.STATUS_IMPLEMENTING
+
+    land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_a_legacy_stranded_landing_is_requeued_by_the_exact_allowance(engine, beads_project, monkeypatch):
+    """The state the pre-fix delivery left: the fenced rows consumed, the
+    operation `closed` and unmarked. Only the exact allowance re-queues it."""
+    bead, run_id, sha, _before = _blocked_landing(engine, beads_project, monkeypatch)
+    for row in engine.store.pending_bd_updates(bead):
+        engine.store.mark_bd_delivered(row["id"])
+    with engine.store.connect() as conn:
+        conn.execute("UPDATE landing_operations SET blocked_assignee = NULL")
+
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha)
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha, allow_assigned="bob")
+    land(engine, bead, why="landed", commit=sha, allow_assigned="alice")
+
+    _assert_landed(engine, bead, run_id, sha)
+
+
+def test_abort_gives_a_blocked_landing_back_and_the_bead_is_claimable(engine, beads_project, monkeypatch):
+    bead, run_id, sha, before = _blocked_landing(engine, beads_project, monkeypatch)
+    writes = _bd_writes(engine, monkeypatch)
+
+    result = hand_land.abort(engine, bead, why="alice took it over")
+
+    assert writes == []  # nothing was delivered, so there is nothing to undo in bd
+
+    assert not result.noop and result.operation["state"] == hand_land.STATE_ABORTED
+    assert engine.store.pending_bd_updates(bead) == []
+    assert _run_fields(engine, run_id) == before
+    shown = engine.beads.show(bead)
+    assert shown.status == bd.STATUS_IMPLEMENTING and shown.assignee == "alice"
+    assert shown.metadata.get(bd.META_STAGE) == "implement"
+    assert _terminal_events(engine, bead) == []
+    assert [d["action"] for d in _journal(engine).read() if d.get("bead") == bead] == ["hand-land", "hand-land-abort"]
+    assert not [f for f in reconcile(engine, [bead]) if "hand-land" in f.problem]
+
+    again = hand_land.abort(engine, bead, why="alice took it over")
+    assert again.noop and again.operation["op_id"] == result.operation["op_id"]
+    assert _run_fields(engine, run_id) == before
+    assert len(_journal(engine).read()) == 2
+
+    claimed, _revert, _bead = engine._claim(engine.beads.show(bead), "tdd-loop")
+    assert engine.store.get_run(claimed)["bead_id"] == bead
+
+
+def test_a_landing_after_an_abort_starts_afresh_on_the_same_commit(engine, beads_project, monkeypatch):
+    bead, run_id, sha, _before = _blocked_landing(engine, beads_project, monkeypatch)
+    hand_land.abort(engine, bead, why="give it back first")
+
+    result = land(engine, bead, why="landed after all", commit=sha, allow_assigned="alice")
+
+    assert not result.noop and result.operation["op_id"] == f"{bead}@{sha}"
+    assert result.operation["state"] == hand_land.STATE_RECONCILED
+    assert engine.beads.show(bead).status == bd.STATUS_DONE
+    run = engine.store.get_run(run_id)
+    assert run["status"] == RUN_DONE and run["committed_sha"] == sha
+    assert [e["event"] for e in _terminal_events(engine, bead)] == [EVENT_HAND_LANDED]
+
+
+def test_abort_of_a_started_landing_and_of_nothing(engine, beads_project, monkeypatch):
+    bead, run_id, sha = _stalled(engine, beads_project)
+    before = _run_fields(engine, run_id)
+    with pytest.raises(LandingError, match="no hand-landing"):
+        hand_land.abort(engine, bead, why="nothing yet")
+
+    def failing_append(self, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(DecisionLog, "append_once", failing_append)
+    with pytest.raises(LandingError, match="decision"):
+        land(engine, bead, why="landed", commit=sha)
+    assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_STARTED
+    monkeypatch.undo()
+
+    assert hand_land.abort(engine, bead, why="not now").operation["state"] == hand_land.STATE_ABORTED
+    assert _run_fields(engine, run_id) == before and engine.store.pending_bd_updates(bead) == []
+
+
+def test_abort_refuses_a_finished_landing(engine, beads_project):
+    bead, _run_id, sha = _stalled(engine, beads_project)
+    land(engine, bead, why="landed", commit=sha)
+
+    with pytest.raises(LandingError, match="already hand-landed"):
+        hand_land.abort(engine, bead, why="too late")
+    assert engine.store.landing_for_bead(bead)["state"] == hand_land.STATE_RECONCILED
+
+
+def test_cli_manager_land_abort(engine, beads_project, alloy_home, monkeypatch):
+    bead, run_id, sha, before = _blocked_landing(engine, beads_project, monkeypatch)
+    runner = CliRunner()
+    base = ["manager", "land", bead, "--why", "alice has it", "--repo", str(beads_project), "--root", str(alloy_home)]
+
+    retried = runner.invoke(app, [*base, "--commit", sha])
+    conflicting = runner.invoke(app, [*base, "--abort", "--allow-assigned", "alice"])
+    aborted = runner.invoke(app, [*base, "--abort"])
+    repeated = runner.invoke(app, [*base, "--abort"])
+
+    assert retried.exit_code != 0 and "--allow-assigned alice" in " ".join(retried.output.split())
+    assert conflicting.exit_code != 0
+    assert aborted.exit_code == 0 and "aborted" in aborted.output, aborted.output
+    assert repeated.exit_code == 0 and "already aborted" in repeated.output, repeated.output
+    assert _run_fields(engine, run_id) == before
+
+
+def test_abort_after_a_partial_delivery_puts_the_stage_back(engine, beads_project, monkeypatch):
+    """The note and the stage landed before alice's assignment lost the close
+    CAS: the abort restores the stage and says so in a note."""
+    bead, run_id, sha = _stalled(engine, beads_project)
+    engine.beads.set_metadata(bead, {bd.META_STAGE: "implement"})
+    before = _run_fields(engine, run_id)
+    set_status = engine.beads.set_status
+
+    def assign_then_cas(bead_id, status, **kwargs):
+        if status == bd.STATUS_DONE and engine.beads.show(bead_id).assignee != "alice":
+            _assign(engine, bead_id, "alice")
+        return set_status(bead_id, status, **kwargs)
+
+    monkeypatch.setattr(engine.beads, "set_status", assign_then_cas)
+    with pytest.raises(LandingError, match="alice"):
+        land(engine, bead, why="landed", commit=sha)
+    assert engine.beads.show(bead).metadata.get(bd.META_STAGE) == "finished"
+    notes = []
+    note = engine.beads.note
+    monkeypatch.setattr(
+        engine.beads, "note", lambda bead_id, text, **kw: (notes.append(text), note(bead_id, text, **kw))
+    )
+
+    hand_land.abort(engine, bead, why="alice has it")
+
+    shown = engine.beads.show(bead)
+    assert shown.metadata.get(bd.META_STAGE) == "implement" and shown.status == bd.STATUS_IMPLEMENTING
+    assert len(notes) == 1 and "aborted" in notes[0]
+    assert engine.store.pending_bd_updates(bead) == []
+    assert _run_fields(engine, run_id) == before

@@ -225,11 +225,13 @@ class Scheduler:
 
     def _finish_hand_landings(self) -> None:
         """Finish `alloy manager land` operations a crash left unfinished."""
-        from alloy.hand_land import finish
+        from alloy.hand_land import LandingError, finish
 
         for op in self.engine.store.unfinished_landings():
             try:
                 finish(self.engine, op)
+            except LandingError as exc:  # e.g. blocked by an assignee: the operator decides
+                log.warning("hand-landing %s not finished: %s", op["op_id"], exc)
             except Exception:
                 log.exception("could not finish hand-landing %s", op["op_id"])
 

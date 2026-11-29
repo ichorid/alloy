@@ -12,6 +12,9 @@ A hand landing is a durable operation, one per bead, with the id
                fenced on the bd owner the landing started with (none too)
     reconciled the outbox is delivered, bd says closed, and the one
                `hand-landed` event is in the feed
+    aborted    `alloy manager land --abort` gave the bead back (any state
+               short of `reconciled`); the row is renamed
+               `<bead>@<sha>~aborted@<time>`, so a later landing starts afresh
 
 Every step is idempotent, so `finish` resumes from whatever state a crash
 left. The next `alloy manager land`, `alloy reconcile --apply` or scheduler
@@ -26,6 +29,16 @@ home can take such a bead over without changing its status or assignee, so
 the close CAS cannot tell the takeover apart, and only an operator who named
 the human on purpose may close it. Every outbox row carries the allowed name
 and delivery checks it again on the assignee its close CAS asserts.
+
+A bead assigned to someone else *after* the landing validated it is not
+closed, and its outbox rows are not consumed either: delivery keeps them
+queued and marks the operation `blocked_assignee`. A plain retry refuses,
+naming that assignee; `--allow-assigned <that assignee>` (exactly) lets the
+queued close through -- or re-queues it for an operation whose rows the
+pre-fix delivery consumed -- and `--abort` cancels the landing: its queued
+rows are dropped, the run gets back the fields recorded before it was booked
+done, a delivered stage or note is undone by a fenced outbox row, and the
+claim exclusion is released. An abort is refused once bd says closed.
 
 Claims and landings exclude each other in the store: a claim is refused
 while the bead has an unfinished landing, and a landing is refused when a
@@ -52,6 +65,7 @@ from alloy.manager_memory import DecisionLog
 from alloy.models import Outcome, utcnow
 from alloy.outbox import deliver_pending
 from alloy.store import (
+    LANDING_ABORTED,
     LANDING_CLOSED,
     LANDING_DECIDED,
     LANDING_RECONCILED,
@@ -70,8 +84,10 @@ STATE_STARTED = LANDING_STARTED
 STATE_DECIDED = LANDING_DECIDED
 STATE_CLOSED = LANDING_CLOSED
 STATE_RECONCILED = LANDING_RECONCILED
+STATE_ABORTED = LANDING_ABORTED
 
 ACTION = "hand-land"
+ABORT_ACTION = "hand-land-abort"
 DECISIONS_FILE = "manager-decisions.jsonl"
 LOCK_FILE = "hand-land.lock"
 
@@ -113,8 +129,8 @@ def land(
     # A recorded operation decides first: its identity, not today's bead
     # state (closed by the operation itself), says what a repeat call means.
     existing = engine.store.landing_for_bead(bead_id)
-    if existing is not None:
-        return _repeat(engine, existing, commit)
+    if existing is not None and existing["state"] != STATE_ABORTED:
+        return _repeat(engine, existing, commit, allow_assigned)
 
     # Read before validating: a claim that lands after this read is a run
     # `start_landing` does not know, and refuses the landing over.
@@ -137,17 +153,18 @@ def land(
             decision=asdict(pending),
             known_run_ids=known_runs,
             allow_assigned=allow_assigned,
+            restore={"bead": {"stage": bead.metadata.get(bd.META_STAGE)}},
         )
     except LandingRaced as exc:
         raise LandingError(f"{exc}; not landing it (`alloy cancel {bead_id}` stops that run)") from exc
     if op["op_id"] != op_id:  # another call recorded its own landing first
-        return _repeat(engine, op, sha)
+        return _repeat(engine, op, sha, allow_assigned)
     result = LandResult(finish(engine, op), noop=False)
     _reconcile_bead(engine, bead_id)
     return result
 
 
-def _repeat(engine: Engine, op: dict[str, Any], commit: str | None) -> LandResult:
+def _repeat(engine: Engine, op: dict[str, Any], commit: str | None, allow_assigned: str | None) -> LandResult:
     if commit is not None:
         sha = _rev_parse(engine.repo, commit) or commit
         if sha != op["sha"]:
@@ -157,7 +174,72 @@ def _repeat(engine: Engine, op: dict[str, Any], commit: str | None) -> LandResul
             )
     if op["state"] == STATE_RECONCILED:
         return LandResult(op, noop=True)
+    if allow_assigned is not None and allow_assigned != op.get("allow_assigned"):
+        op = _allow(engine, op, allow_assigned)
     return LandResult(finish(engine, op), noop=False)
+
+
+def _allow(engine: Engine, op: dict[str, Any], allow_assigned: str) -> dict[str, Any]:
+    """Let an unfinished operation close a bead assigned to `allow_assigned`,
+    which must be exactly the foreign assignee that blocked it (or, for an
+    operation never marked, the one bd shows now)."""
+    with _finish_lock(engine):
+        op = _reload(engine, op)
+        if op["state"] in (STATE_RECONCILED, STATE_ABORTED):
+            return op
+        observed = op.get("blocked_assignee") or engine.beads.show(op["bead_id"]).assignee or ""
+        if allow_assigned != observed:
+            shown = repr(observed) if observed else "nobody"
+            raise LandingError(
+                f"hand-landing {op['op_id']}: {op['bead_id']} is assigned to {shown}, not {allow_assigned!r}; "
+                "--allow-assigned must name that assignee exactly"
+            )
+        return engine.store.allow_landing(op, allow_assigned, _outbox_rows({**op, "allow_assigned": allow_assigned}))
+
+
+def abort(engine: Engine, bead_id: str, *, why: str) -> LandResult:
+    """Cancel `bead_id`'s unfinished hand landing and give the bead back as
+    it was before the landing validated it. A repeat is a no-op."""
+    if not why.strip():
+        raise LandingError("--why must say why the hand landing is aborted")
+    op = engine.store.landing_for_bead(bead_id)
+    if op is None:
+        raise LandingError(f"{bead_id} has no hand-landing to abort")
+    with _finish_lock(engine):
+        op = _reload(engine, op)
+        if op["state"] == STATE_ABORTED:
+            return LandResult(op, noop=True)
+        if op["state"] == STATE_RECONCILED:
+            raise LandingError(f"{bead_id} is already hand-landed ({op['op_id']}); there is nothing to abort")
+        closed = op["state"] == STATE_CLOSED
+        if closed and engine.beads.show(bead_id).status == bd.STATUS_DONE:
+            raise LandingError(
+                f"hand-landing {op['op_id']}: bd already closed {bead_id}, so it cannot be given back; "
+                "`alloy reconcile --apply` finishes the landing"
+            )
+        pending = DecisionLog(_journal_path(engine)).capture(bead_id, engine.store.events)
+        record = {
+            **asdict(pending),
+            "action": ABORT_ACTION,
+            "why": why.strip(),
+            "guidance": None,
+            "extra": {"commit": op["sha"], "operation": op["op_id"]},
+        }
+        try:
+            DecisionLog(_journal_path(engine)).append_once(record)
+        except OSError as exc:
+            raise LandingError(f"hand-landing {op['op_id']}: could not record the abort ({exc}); not aborted") from exc
+        aborted = engine.store.abort_landing(op, restore_outbox=_restore_rows(op, why.strip()))
+    if aborted is None:  # finished or aborted meanwhile
+        return LandResult(_reload(engine, op), noop=True)
+    deliver_pending(engine.store, engine.beads, bead_id=bead_id)
+    if closed and engine.beads.show(bead_id).status == bd.STATUS_DONE:
+        raise LandingError(
+            f"hand-landing {op['op_id']} is aborted, but a delivery already in flight closed {bead_id} in bd; "
+            "reopen it with bd if it must stay open"
+        )
+    log.info("%s: hand-landing %s aborted", bead_id, op["op_id"])
+    return LandResult(aborted, noop=False)
 
 
 def finish(engine: Engine, op: dict[str, Any]) -> dict[str, Any]:
@@ -227,17 +309,8 @@ def _close(engine: Engine, op: dict[str, Any]) -> None:
             engine._refuse_if_live(op["bead_id"], run)
         except EngineError as exc:
             raise LandingError(f"hand-landing {op['op_id']} is waiting: {exc}") from exc
-    # Every row is fenced on the owner bd had when the landing started --
-    # also when there was none: a claim stamped since then wins.
-    # And on the assignee: Alloy's own, or the one the operator allowed.
-    owner = {"expect_owner": op.get("owner_run_id"), "allow_assigned": op.get("allow_assigned")}
-    outbox = [
-        ("note", {"text": f"alloy: hand-landed by the manager on commit {op['sha']}: {op['why']}", **owner}),
-        ("metadata", {"values": {bd.META_STAGE: "finished"}, **owner}),
-        ("status", {"status": bd.STATUS_DONE, "if_status_in": _CLOSABLE, **owner}),
-    ]
     try:
-        if engine.store.close_landing(op, run=run, run_fields=_landed_run_fields(op), outbox=outbox):
+        if engine.store.close_landing(op, run=run, run_fields=_landed_run_fields(op), outbox=_outbox_rows(op)):
             return
     except LandingRaced as exc:
         raise LandingError(f"hand-landing {op['op_id']} is waiting: {exc}") from exc
@@ -246,20 +319,62 @@ def _close(engine: Engine, op: dict[str, Any]) -> None:
     raise LandingError(f"hand-landing {op['op_id']}: run {op['run_id']} changed meanwhile; run the command again")
 
 
+def _outbox_rows(op: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The landing's bd rows, tagged with its id. Every row is fenced on the
+    owner bd had when the landing started -- also when there was none: a
+    claim stamped since then wins -- and on the assignee: Alloy's own, or the
+    one the operator allowed."""
+    fence = {"expect_owner": op.get("owner_run_id"), "allow_assigned": op.get("allow_assigned"), "landing": op["op_id"]}
+    return [
+        ("note", {"text": f"alloy: hand-landed by the manager on commit {op['sha']}: {op['why']}", **fence}),
+        ("metadata", {"values": {bd.META_STAGE: "finished"}, **fence}),
+        ("status", {"status": bd.STATUS_DONE, "if_status_in": _CLOSABLE, **fence}),
+    ]
+
+
+def _restore_rows(op: dict[str, Any], why: str):
+    """For `Store.abort_landing`: bd rows undoing the landing rows already
+    consumed (a delivered stage, a delivered note), fenced on the landing's
+    owner so a claim since then is left alone."""
+
+    def rows(restore: dict[str, Any], consumed: set[str]) -> list[tuple[str, dict[str, Any]]]:
+        fence = {"expect_owner": op.get("owner_run_id")}
+        out: list[tuple[str, dict[str, Any]]] = []
+        if "metadata" in consumed:
+            stage = (restore.get("bead") or {}).get("stage")
+            values = {bd.META_STAGE: stage} if stage else {}
+            out.append(("metadata", {"values": values, "unset": [] if stage else [bd.META_STAGE], **fence}))
+        if "note" in consumed:
+            out.append(("note", {"text": f"alloy: hand-landing {op['op_id']} aborted by the manager: {why}", **fence}))
+        return out
+
+    return rows
+
+
+def blocked_message(op: dict[str, Any], assignee: str) -> str:
+    bead = op["bead_id"]
+    return (
+        f"hand-landing {op['op_id']}: {bead} was assigned to {assignee!r} after the landing checked it, so it "
+        f"was not closed and the close stays queued; `alloy manager land {bead} --why <why> "
+        f"--allow-assigned {assignee}` closes it anyway, `alloy manager land {bead} --abort --why <why>` "
+        "gives the bead back"
+    )
+
+
 def _deliver(engine: Engine, op: dict[str, Any]) -> None:
-    deliver_pending(engine.store, engine.beads, bead_id=op["bead_id"])
+    results = deliver_pending(engine.store, engine.beads, bead_id=op["bead_id"])
+    held = next((result.blocked_assignee for result in results if result.blocked_assignee), None)
     try:
         bead: bd.Bead | None = engine.beads.show(op["bead_id"])
     except bd.BeadsError:
         bead = None  # bd unreachable: reported as not closed below
     status = bead.status if bead is not None else None
-    if bead is not None and status != bd.STATUS_DONE and not bd.is_alloy_assignee(bead.assignee):
+    if held is None and bead is not None and status != bd.STATUS_DONE and not bd.is_alloy_assignee(bead.assignee):
         if bead.assignee != op.get("allow_assigned"):
-            raise LandingError(
-                f"hand-landing {op['op_id']}: {op['bead_id']} is now assigned to {bead.assignee!r}, "
-                "so it was not closed; a bead assigned to anyone but Alloy is closed only with "
-                f"`--allow-assigned {bead.assignee}`"
-            )
+            held = bead.assignee
+            engine.store.block_landing(op["bead_id"], held, op["op_id"])
+    if held is not None and status != bd.STATUS_DONE:
+        raise LandingError(blocked_message(op, held))
     if status != bd.STATUS_DONE:
         raise LandingError(
             f"hand-landing {op['op_id']}: bd says {op['bead_id']} is {status!r}, not closed yet "
