@@ -287,6 +287,8 @@ async def run_check(
             exit_code=126,
             refused=refused,
         )
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)  # before the spawn: a failure here leaves no orphan process
     started = time.monotonic()
     sandbox = current_sandbox()
     if sandbox is not None and sandbox.kind != "off":
@@ -318,10 +320,7 @@ async def run_check(
     # instead of a silent run for the whole of a long landing-gate suite. The
     # final `.log` replaces it below.
     log_ms = int(time.time() * 1000)
-    partial: Path | None = None
-    if log_dir is not None:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        partial = log_dir / f"check-{index}-{request.kind}-{log_ms}.log.partial"
+    partial = log_dir / f"check-{index}-{request.kind}-{log_ms}.log.partial" if log_dir is not None else None
     try:
         raw = await asyncio.wait_for(_read_streaming(process, partial), timeout=timeout_s)
     except asyncio.TimeoutError:

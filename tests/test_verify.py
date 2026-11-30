@@ -240,7 +240,7 @@ async def test_run_check_streams_output_to_a_partial_log_then_replaces_it(tmp_pa
 
     async def watch() -> None:
         for _ in range(100):
-            seen.extend(p.name for p in tmp_path.glob("check-*.log.partial"))
+            seen.extend(p.name for p in tmp_path.glob("check-*.log.partial") if "first" in p.read_text())
             if seen:
                 return
             await asyncio.sleep(0.05)
