@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -232,3 +233,24 @@ async def test_rejected_test_path_does_not_spend_a_check(project):
     assert other_failure.runnable
     assert spent_check_count([malformed, other_failure]) == 1
     assert spent_check_count([malformed.model_dump(), other_failure.model_dump()]) == 1
+
+
+async def test_run_check_streams_output_to_a_partial_log_then_replaces_it(tmp_path):
+    seen: list[str] = []
+
+    async def watch() -> None:
+        for _ in range(100):
+            seen.extend(p.name for p in tmp_path.glob("check-*.log.partial"))
+            if seen:
+                return
+            await asyncio.sleep(0.05)
+
+    request = CheckRequest(command="echo first; sleep 1; echo second", purpose="p", kind="regression")
+    watcher = asyncio.create_task(watch())
+    result = await run_check(request, tmp_path, log_dir=tmp_path, index=0)
+    await watcher
+    assert seen, "no .partial log existed while the command was running"
+    assert result.exit_code == 0
+    assert list(tmp_path.glob("check-*.log.partial")) == []
+    (final,) = tmp_path.glob("check-0-regression-*.log")
+    assert "first" in final.read_text() and "second" in final.read_text()

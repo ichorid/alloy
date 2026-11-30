@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -249,3 +250,23 @@ def test_cli_events_prints_history_and_filters(tmp_path):
     assert json.loads(result.stdout.strip())["bead"] == "b-2"
     result = runner.invoke(app, ["events", "--root", str(tmp_path), "--since", "nope"])
     assert result.exit_code == 1
+
+
+def test_a_growing_check_log_counts_as_activity(store, tmp_path):
+    """A long landing-gate suite has no agent call and no run update; the log
+    it streams into is the sign of life."""
+    log_dir = tmp_path / "logs" / "r1"
+    log_dir.mkdir(parents=True)
+    store.create_run(
+        run_id="r1", bead_id="b-1", thread_id="r1", recipe="tdd-loop",
+        repo=Path("/repo"), worktree=None, branch=None, log_dir=log_dir,
+    )
+    store.update_run("r1", pid=os.getpid(), stage="landing-gate")
+    _age(store, "r1", 60)
+    scheduler = _scheduler(store)
+    live = log_dir / "check-3-regression-1.log.partial"
+    live.write_text("00:10 +40: ok\n")
+    assert scheduler.check_stalls() == []  # fresh log write
+    stale = time.time() - 3600
+    os.utime(live, (stale, stale))
+    assert scheduler.check_stalls() == ["r1"]  # log silent too: really stalled

@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -190,7 +190,7 @@ class Scheduler:
         flagged: list[str] = []
         current: set[str] = set()
         for run in running:
-            idle = now - store.last_activity(run)
+            idle = now - max(store.last_activity(run), _log_activity(run))
             dead = not _pid_alive(run["pid"])
             if idle < limit and not dead:
                 continue
@@ -1145,6 +1145,27 @@ def alloy_commit(source: Path | None = None) -> str:
 
 
 _LIVE_RUN_PREFIX = "run is live"
+
+
+def _log_activity(run: dict) -> datetime:
+    """Newest write to the run's check logs (`check-*.log` and the
+    `.log.partial` a running check streams into). A landing-gate suite can run
+    for an hour with no agent call and no run update; its growing log is the
+    sign of life. Epoch when the run has no log dir or no check files."""
+    newest = datetime.fromtimestamp(0, tz=timezone.utc)
+    log_dir = run.get("log_dir")
+    if not log_dir:
+        return newest
+    try:
+        for path in Path(log_dir).glob("check-*"):
+            try:
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                continue
+            newest = max(newest, stamp)
+    except OSError:
+        pass
+    return newest
 
 
 def _run_hold_reason(run: dict) -> str:

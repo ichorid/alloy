@@ -8,6 +8,7 @@ a summary of it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import shlex
@@ -230,6 +231,42 @@ def unwrap_job(command: str) -> tuple[str, str]:
     return command, "Alloy runs each check to the end itself; give the command, not `alloy job`"
 
 
+async def _read_streaming(process: asyncio.subprocess.Process, partial: Path | None) -> bytes:
+    """Read the command's combined output to EOF, appending each chunk to
+    `partial` as it arrives (a log write failure never fails the check), then
+    reap the process. Same result as `process.communicate()`."""
+    assert process.stdout is not None
+    chunks: list[bytes] = []
+    sink = None
+    try:
+        sink = partial.open("wb") if partial is not None else None
+    except OSError:
+        sink = None
+    try:
+        while True:
+            chunk = await process.stdout.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if sink is not None:
+                try:
+                    sink.write(chunk)
+                    sink.flush()
+                except OSError:
+                    sink = None
+        await process.wait()
+    finally:
+        if sink is not None:
+            sink.close()
+    return b"".join(chunks)
+
+
+def _drop_partial(partial: Path | None) -> None:
+    if partial is not None:
+        with contextlib.suppress(OSError):
+            partial.unlink()
+
+
 async def run_check(
     request: CheckRequest,
     worktree: Path,
@@ -276,14 +313,24 @@ async def run_check(
             start_new_session=True,
         )
     timed_out = False
+    # The output streams into `check-<n>-<kind>-<ms>.log.partial` while the
+    # command runs, so the scheduler's stall check sees a live file (its mtime)
+    # instead of a silent run for the whole of a long landing-gate suite. The
+    # final `.log` replaces it below.
+    log_ms = int(time.time() * 1000)
+    partial: Path | None = None
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        partial = log_dir / f"check-{index}-{request.kind}-{log_ms}.log.partial"
     try:
-        raw, _ = await asyncio.wait_for(process.communicate(), timeout=timeout_s)
+        raw = await asyncio.wait_for(_read_streaming(process, partial), timeout=timeout_s)
     except asyncio.TimeoutError:
         timed_out = True
         raw = b""
         await terminate_process_tree(process)
     except BaseException:
         await terminate_process_tree(process)
+        _drop_partial(partial)
         raise
 
     output = raw.decode("utf-8", "replace")
@@ -297,9 +344,10 @@ async def run_check(
     log_path: str | None = None
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
-        path = log_dir / f"check-{index}-{request.kind}-{int(time.time() * 1000)}.log"
+        path = log_dir / f"check-{index}-{request.kind}-{log_ms}.log"
         header = f"$ {command}\npurpose={request.purpose}\nkind={request.kind}\nexit={exit_code}\n\n"
         path.write_text(header + output, encoding="utf-8")
+        _drop_partial(partial)
         log_path = str(path)
 
     return CheckResult(
