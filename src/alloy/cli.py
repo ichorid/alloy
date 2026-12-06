@@ -1046,6 +1046,59 @@ def gate_run(
         console.print(summary)
 
 
+@gate_app.command(name="request")
+def gate_request(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    why: Optional[str] = WhyOption,
+) -> None:
+    """Ask the scheduler for the group's gate at its next pick (before a push or a lane merge)."""
+    from alloy import gate_batch
+
+    if not why or not why.strip():
+        _fail("--why is required (e.g. 'push: release 1.4')")
+    engine = _engine(repo, root)
+    covered = gate_batch.request(engine.store, engine.repo, why.strip())
+    console.print(
+        f"gate requested over {covered} open landing(s); `alloy gate pending --fail-if-pending` passes once it is green"
+    )
+
+
+@gate_app.command(name="plan")
+def gate_plan(
+    repo: Optional[Path] = RepoOption,
+    lane: Optional[str] = typer.Option(None, "--lane", help="Only this lane's beads (default: every lane)"),
+    recipe: Optional[str] = typer.Option(
+        None, "--recipe", help="Take the gate_batching thresholds from this recipe (default: the built-in defaults)"
+    ),
+    apply: bool = typer.Option(False, "--apply", help="Write the proposed alloy_gate here/defer metadata to the beads"),
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Propose landing groups for the open beads (read-only unless --apply)."""
+    from alloy import beads as bd
+    from alloy import gate_plan as planner
+    from alloy.config import GateBatchSpec, load_recipe
+    from alloy.gate_policy import BeadGraph
+
+    repo_path = (repo or Path.cwd()).resolve()
+    spec = load_recipe(recipe, project=repo_path).gate_batching if recipe else GateBatchSpec()
+    client = bd.BeadsClient(repo=repo_path)
+    try:
+        lane_name = normalize_lane(lane) if lane else None
+    except LaneError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--lane") from None
+    result = planner.plan(BeadGraph.load(client), spec, repo=repo_path, lane=lane_name)
+    written = planner.apply(client, result) if apply else []
+    if json:
+        payload = {k: v for k, v in result.items() if not k.startswith("_")}
+        _emit({**payload, "applied": [{"bead": b, "alloy_gate": m} for b, m in written]}, True)
+        return
+    for line in planner.render(result):
+        console.print(line, markup=False, highlight=False)
+    if apply:
+        console.print(f"applied alloy_gate to {len(written)} bead(s)")
+
+
 @gate_app.command(name="clear")
 def gate_clear(
     repo: Optional[Path] = RepoOption,
