@@ -170,10 +170,16 @@ description asks for that no criterion names will be left out. Make the criteria
   criterion for it, and none that needs one of them done first.
 - Keep every existing criterion. Add nothing the task does not ask for, and give no
   implementation advice. At most 12 criteria.
+- Map every criterion, the existing ones and yours, to the test that will prove it, in
+  `evidence`: one row per criterion, "<criterion, in a few words> -> <test file to add or
+  extend and what its test asserts>". Use the project's test layout and runner. A criterion no
+  test can honestly prove (a manual measurement, a generated-file diff) names the shell check
+  that verifies it instead. The tests role must cover every row.
 
-Answer `decision` "refined" with `criteria` (the added ones only) and `assumptions`;
-"unchanged" when the existing criteria already name every behaviour testably; "unclear" only
-when the task has no discernible goal or contradicts itself -- say why in `reason`."""
+Answer `decision` "refined" with `criteria` (the added ones only), `assumptions` and
+`evidence`; "unchanged" (still with `evidence`) when the existing criteria already name every
+behaviour testably; "unclear" only when the task has no discernible goal or contradicts
+itself -- say why in `reason`."""
 
 
 def refine_prompt(
@@ -211,6 +217,9 @@ TESTS_STATIC = f"""Write failing tests for this task. Do not implement the behav
 
 Requirements:
 - Add tests that encode the acceptance criteria, following this repo's existing test conventions.
+  When the acceptance has a criterion -> test matrix, cover every row: write the test it names
+  (or a better one for the same criterion), and in `summary` list each criterion with the test
+  that proves it. A criterion without a test is a gap the review sends back.
 - The tests must fail right now, because the behavior does not exist yet. Run each one and see it
   fail for that reason -- the missing behaviour, not an import error, a typo or a missing fixture.
 - Test behaviour, not implementation: call the code the way its user does and assert what that user

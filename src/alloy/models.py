@@ -247,6 +247,11 @@ class RefinedSpec(BaseModel):
     decision: Literal["refined", "unchanged", "unclear"]
     criteria: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    """The criterion -> test matrix: one row per acceptance criterion (the
+    operator's and the added ones), naming the test that will prove it. The
+    tests role must cover every row (most tests-review "revise" verdicts
+    named a criterion with no test behind it)."""
     reason: str = ""
 
     @classmethod
@@ -257,9 +262,10 @@ class RefinedSpec(BaseModel):
                 "decision": {"type": "string", "enum": list(REFINE_DECISIONS)},
                 "criteria": {"type": "array", "items": {"type": "string"}},
                 "assumptions": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string"},
             },
-            "required": ["decision", "criteria", "assumptions", "reason"],
+            "required": ["decision", "criteria", "assumptions", "evidence", "reason"],
             "additionalProperties": False,
         }
 
