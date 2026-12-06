@@ -164,7 +164,115 @@ CREATE TABLE IF NOT EXISTS memory_retrievals (
     snapshot_json TEXT NOT NULL,
     created_at    TEXT NOT NULL
 );
+
+-- Statistics (docs/stats.md): one row per check command execution, written
+-- by RunContext.run_check (and known_red's direct reruns) after it returns.
+CREATE TABLE IF NOT EXISTS check_runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        TEXT NOT NULL,
+    bead_id       TEXT,
+    iteration     INTEGER,
+    stage         TEXT NOT NULL,
+    run_stage     TEXT,
+    origin        TEXT,
+    command       TEXT NOT NULL,
+    purpose       TEXT,
+    request_kind  TEXT,
+    kind          TEXT NOT NULL,
+    area          TEXT,
+    required      INTEGER,
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT,
+    duration_ms   INTEGER,
+    exit_code     INTEGER,
+    timed_out     INTEGER NOT NULL DEFAULT 0,
+    outcome       TEXT NOT NULL,
+    passed        INTEGER,
+    failed        INTEGER,
+    fingerprint   TEXT,
+    fingerprint_after TEXT,
+    log_path      TEXT,
+    source        TEXT NOT NULL DEFAULT 'live',
+    estimated     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS check_runs_run_idx ON check_runs(run_id);
+CREATE INDEX IF NOT EXISTS check_runs_started_idx ON check_runs(started_at);
+CREATE INDEX IF NOT EXISTS check_runs_cmd_fp_idx ON check_runs(command, fingerprint);
+
+-- Scheduler lifecycle point events: start, stop-requested, signal, stop,
+-- crash-detected (see alloy.lifecycle).
+CREATE TABLE IF NOT EXISTS scheduler_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    at            TEXT NOT NULL,
+    event         TEXT NOT NULL,
+    pid           INTEGER,
+    repo          TEXT,
+    reason        TEXT NOT NULL DEFAULT 'unknown',
+    actor         TEXT,
+    detail_json   TEXT,
+    source        TEXT NOT NULL DEFAULT 'live',
+    estimated     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS scheduler_events_at_idx ON scheduler_events(at);
+
+-- Intervals in which a live scheduler did not dispatch: a dispatch hold (who
+-- holds it and why), no ready work, bd unavailable, ... (see alloy.lifecycle).
+CREATE TABLE IF NOT EXISTS scheduler_idle (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    pid           INTEGER,
+    repo          TEXT,
+    kind          TEXT NOT NULL,
+    hold_kind     TEXT,
+    holder        TEXT,
+    reason        TEXT,
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT,
+    source        TEXT NOT NULL DEFAULT 'live',
+    estimated     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS scheduler_idle_started_idx ON scheduler_idle(started_at);
 """
+
+# Kept in sync on open by `_ensure_views`: recreated only when the stored
+# definition differs, so a normal open takes no schema write lock.
+VIEWS: dict[str, str] = {
+    "model_quality": """CREATE VIEW model_quality AS
+WITH calls AS (
+    SELECT role,
+           COALESCE(model, model_alias, '') AS model,
+           COALESCE(effort, '') AS effort,
+           duration_s,
+           COALESCE(json_extract(usage_json, '$.input_tokens'), json_extract(usage_json, '$.inputTokens'),
+                    json_extract(usage_json, '$.prompt_tokens')) AS input_tokens,
+           COALESCE(json_extract(usage_json, '$.output_tokens'), json_extract(usage_json, '$.outputTokens'),
+                    json_extract(usage_json, '$.completion_tokens')) AS output_tokens,
+           json_extract(usage_json, '$.total_cost_usd') AS cost_usd,
+           bounced, rework, ok
+    FROM agent_calls
+    WHERE COALESCE(json_extract(usage_json, '$.unavailable'), 0) = 0
+),
+ranked AS (
+    SELECT *,
+           ROW_NUMBER() OVER (PARTITION BY role, model, effort ORDER BY duration_s) AS rn,
+           COUNT(*) OVER (PARTITION BY role, model, effort) AS n
+    FROM calls
+)
+SELECT role, model, effort,
+       COUNT(*) AS calls,
+       SUM(CASE WHEN ok THEN 0 ELSE 1 END) AS failed_calls,
+       MAX(CASE WHEN rn = (n + 1) / 2 THEN duration_s END) AS median_s,
+       MAX(CASE WHEN rn = MAX(1, CAST(0.9 * n + 0.999999 AS INTEGER)) THEN duration_s END) AS p90_s,
+       SUM(duration_s) AS total_s,
+       SUM(input_tokens) AS input_tokens,
+       SUM(output_tokens) AS output_tokens,
+       SUM(cost_usd) AS cost_usd,
+       COUNT(bounced) AS bounce_known,
+       AVG(bounced) AS bounce_rate,
+       COUNT(rework) AS rework_known,
+       AVG(rework) AS rework_rate
+FROM ranked
+GROUP BY role, model, effort""",
+}
 
 ARM_HOLDOUT = "holdout"
 ARM_TREATED = "treated"
@@ -258,6 +366,16 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         # replay of it) shares this id, so exposure counts it once. NULL on
         # rows from before the column: each such row is its own attempt.
         "attempt_id": "TEXT",
+        # Statistics (docs/stats.md): what the call was dispatched with, and
+        # the downstream verdict on it (alloy.call_outcomes). NULL = unknown.
+        "effort": "TEXT",  # RoleSpec.effort of the entry that ran
+        "model_alias": "TEXT",  # RoleSpec.model as configured (result.model may differ)
+        "harness": "TEXT",  # limits.harness_for_runner(runner)
+        "tier": "TEXT",  # live-routing tier of the run when the call ran
+        "outcome": "TEXT",  # role-specific downstream verdict, e.g. revise / check-failed / verify_more / done
+        "bounced": "INTEGER",  # 1 = the next step sent the work back, 0 = it went forward
+        "rework": "INTEGER",  # 1 = the bead needed rework after this call (judge/implement), 0 = landed
+        "outcome_at": "TEXT",  # when outcome/bounced/rework were last derived
     },
     "landing_operations": {
         # The foreign (non-Alloy) assignee the operator allowed the landing to
@@ -294,6 +412,7 @@ class Store:
         with self.connect() as conn:
             conn.executescript(SCHEMA)
             _ensure_columns(conn, MIGRATIONS)
+            _ensure_views(conn, VIEWS)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -721,6 +840,7 @@ class Store:
                     )
         except _Rollback:
             return False
+        self._refresh_outcomes(op["bead_id"])
         return True
 
     def block_landing(self, bead_id: str, assignee: str, op_id: str | None = None) -> None:
@@ -867,7 +987,20 @@ class Store:
         )
         if ok:
             self.set_finished_runs_since_last_review(self.finished_runs_since_last_review() + 1)
+            self._refresh_outcomes(bead_id, run_id)
         return ok
+
+    def _refresh_outcomes(self, bead_id: str | None, run_id: str | None = None) -> None:
+        """Statistics only (alloy.call_outcomes): never raises."""
+        try:
+            from alloy.call_outcomes import refresh_beads
+
+            if bead_id is None and run_id is not None:
+                bead_id = (self.get_run(run_id) or {}).get("bead_id")
+            if bead_id:
+                refresh_beads(self, [bead_id])
+        except Exception:
+            pass
 
     # -- scheduler meta (alloy-4ef.19) --------------------------------------
 
@@ -1287,10 +1420,16 @@ class Store:
         result: AgentResult,
         retrieved_keys: Sequence[str] | None = None,
         attempt_id: str | None = None,
+        effort: str | None = None,
+        model_alias: str | None = None,
+        harness: str | None = None,
+        tier: str | None = None,
     ) -> None:
         """Move the call into the ledger. `retrieved_keys` are the lesson keys
         its prompt carried (None: unknown, written as NULL); `attempt_id` names
-        the logical call it belongs to (see `memory_exposure`)."""
+        the logical call it belongs to (see `memory_exposure`). `effort`,
+        `model_alias`, `harness` and `tier` describe how it was dispatched
+        (statistics only; None = unknown)."""
         record = AgentCallRecord(
             run_id=run_id,
             bead_id=bead_id,
@@ -1315,8 +1454,9 @@ class Store:
             conn.execute(
                 "INSERT INTO agent_calls (run_id, bead_id, role, runner, model, prompt_hash,"
                 " prefix_hash, started_at, ended_at, duration_s, exit_code, ok, usage_json,"
-                " log_path, iteration, structured_json, retrieved_keys, attempt_id)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " log_path, iteration, structured_json, retrieved_keys, attempt_id,"
+                " effort, model_alias, harness, tier)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     record.run_id,
                     record.bead_id,
@@ -1336,6 +1476,10 @@ class Store:
                     json.dumps(result.structured) if result.structured is not None else None,
                     json.dumps(list(retrieved_keys)) if retrieved_keys is not None else None,
                     attempt_id,
+                    effort,
+                    model_alias,
+                    harness,
+                    tier,
                 ),
             )
             usage = result.usage or {}
@@ -1645,6 +1789,17 @@ def _ensure_columns(conn: sqlite3.Connection, migrations: dict[str, dict[str, st
         for column, declaration in columns.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def _ensure_views(conn: sqlite3.Connection, views: dict[str, str]) -> None:
+    """Create each view, or recreate it when its stored SQL differs."""
+    for name, sql in views.items():
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?", (name,)).fetchone()
+        if row is not None and row["sql"] == sql:
+            continue
+        if row is not None:
+            conn.execute(f"DROP VIEW {name}")
+        conn.execute(sql)
 
 
 def _guarded_update(

@@ -39,7 +39,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from alloy import verify
-from alloy.models import CheckRequest, CheckResult, clip
+from alloy.check_stats import STAGE_KNOWN_RED
+from alloy.models import CheckRequest, CheckResult, clip, utcnow
 from alloy.recipes.role_prompts import log
 
 PRE_EXISTING = "pre-existing"
@@ -155,7 +156,8 @@ async def rerun_on_base(
     try:
         index = _log_index(ctx)
         if base_setup:
-            setup = await verify.run_check(
+            setup = await _timed_check(
+                ctx,
                 CheckRequest(command=base_setup, purpose=f"{purpose} base setup", kind="regression"),
                 target,
                 timeout_s=timeout_s,
@@ -172,7 +174,8 @@ async def rerun_on_base(
         if not present:
             return {"ran": True, "files": files, "failures": []}
         command = _rerun_command(template, present)
-        rerun = await verify.run_check(
+        rerun = await _timed_check(
+            ctx,
             CheckRequest(command=command, purpose=f"{purpose} rerun on the base commit", kind="regression"),
             target,
             timeout_s=timeout_s,
@@ -191,6 +194,20 @@ async def rerun_on_base(
     finally:
         await asyncio.to_thread(git, "worktree", "remove", "--force", str(target))
         await asyncio.to_thread(git, "worktree", "prune")
+
+
+async def _timed_check(ctx, request: CheckRequest, cwd: Path, **kwargs) -> CheckResult:
+    """`verify.run_check`, recorded in `check_runs` (stage known-red) when
+    the context can record (statistics only; test doubles need not)."""
+    started_at = utcnow()
+    result = await verify.run_check(request, cwd, **kwargs)
+    record = getattr(ctx, "record_direct_check", None)
+    if callable(record):
+        try:
+            record(result, started_at, stage=STAGE_KNOWN_RED)
+        except Exception:
+            log.warning("could not record check statistics for %s", request.command, exc_info=True)
+    return result
 
 
 def _log_index(ctx) -> int:
@@ -287,7 +304,8 @@ async def passing_on_rerun(ctx, template: str, tests: list[tuple[str | None, str
     if not tests:
         return set()
     files = sorted({file for file, _ in tests if file})
-    rerun = await verify.run_check(
+    rerun = await _timed_check(
+        ctx,
         CheckRequest(
             command=_rerun_command(template, files), purpose="isolated rerun of failing tests", kind="regression"
         ),
@@ -441,7 +459,8 @@ async def already_fixed(ctx) -> str | None:
     if not keys or not template:
         return None
     files = sorted({key.split("::", 1)[0] for key in keys})
-    result = await verify.run_check(
+    result = await _timed_check(
+        ctx,
         CheckRequest(
             command=_rerun_command(template, files), purpose="are the filed failures still red", kind="targeted"
         ),

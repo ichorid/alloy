@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from alloy import jobs
+from alloy import check_stats, jobs
 from alloy.beads import META_COMPLEXITY_ESTIMATED, META_STAGE, Bead, BeadsClient
 from alloy.config import Limits, RecipeConfig, RoleSpec, resolve_max_agent_calls, resolve_max_cheap_agent_calls
 from alloy.limits import breaker, harness_for_runner, parse_retry_at
@@ -91,6 +91,10 @@ class RunContext:
     """Aware-UTC wall clock of the runner breaker (tests pass a fake one)."""
     probe_rng: Any = None
     """random.Random for probe jitter (tests pass a seeded one)."""
+    _dispatch_tier: str | None = None
+    """The live-routing tier last set by `set_dispatch_tier` (statistics only)."""
+    _areas: dict[str, str | None] = field(default_factory=dict)
+    """tree fingerprint -> change area of the run's diff (see `check_area`)."""
     _budget_multiplier: int | None = None
     """The run's budget window (1 + human extensions) as last seen by
     `check_limits`; None until a node has consulted the limits in this
@@ -589,6 +593,10 @@ class RunContext:
                 iteration=iteration,
                 result=result,
                 **(exposure or {}),
+                effort=spec.effort,
+                model_alias=spec.model,
+                harness=harness_for_runner(spec.runner),
+                tier=self._dispatch_tier,
             )
             finished = True
         finally:
@@ -725,27 +733,91 @@ class RunContext:
         the origin of the execution it reuses (`CheckResult.origin`)."""
         index = len(list(self.log_dir.glob("check-*.log"))) if self.log_dir.is_dir() else 0
         path = getattr(self.worktree, "path", None)
+        started_at = utcnow()
         before = await asyncio.to_thread(tree_fingerprint, path) if path is not None else ""
         if before and not noop_reason(request.command):
             cached = self._cached_check(request, before, index)
             if cached is not None:
+                await self._record_check(cached, origin, started_at, before)
                 return cached
-        result = await run_check(
-            request,
-            self.worktree.path,
-            timeout_s=self.recipe.verification.max_command_timeout_minutes * 60 if timeout_s is None else timeout_s,
-            log_dir=self.log_dir,
-            index=index,
-        )
+        try:
+            result = await run_check(
+                request,
+                self.worktree.path,
+                timeout_s=self.recipe.verification.max_command_timeout_minutes * 60 if timeout_s is None else timeout_s,
+                log_dir=self.log_dir,
+                index=index,
+            )
+        except BaseException:
+            # Cancelled (operator stop/cancel) or crashed mid-check: the time
+            # it took is still spent, so it is recorded before re-raising.
+            interrupted = CheckResult(**request.model_dump(), exit_code=-1)
+            interrupted.origin = origin if origin in CHECK_ORIGINS else "unknown"
+            self._record_check_now(interrupted, started_at, before, outcome=check_stats.OUTCOME_INTERRUPTED)
+            raise
         after = await asyncio.to_thread(tree_fingerprint, path) if path is not None else ""
         result.fingerprint = after
         result.origin = origin if origin in CHECK_ORIGINS else "unknown"
+        await self._record_check(result, origin, started_at, before)
         if result.ok and before and after == before:
             try:
                 self.store.cache_check(self.run_id, request.command, before, result.model_dump(mode="json"))
             except Exception:
                 log.warning("could not cache check %s", request.command, exc_info=True)
         return result
+
+    def check_area(self, fingerprint: str) -> str | None:
+        """The change area (`check_stats.classify_area`) of the run's diff on
+        the tree `fingerprint`; computed once per tree, None when unknown."""
+        if fingerprint and fingerprint in self._areas:
+            return self._areas[fingerprint]
+        path = getattr(self.worktree, "path", None)
+        base = getattr(self.worktree, "base_commit", None)
+        paths = check_stats.changed_paths(path, base) if path is not None else None
+        area = check_stats.classify_area(paths) if paths is not None else None
+        if fingerprint:
+            self._areas[fingerprint] = area
+        return area
+
+    async def _record_check(self, result: CheckResult, origin: str, started_at: datetime, fingerprint: str) -> None:
+        """Statistics only (docs/stats.md): never raises, never changes `result`."""
+        try:
+            area = await asyncio.to_thread(self.check_area, fingerprint)
+        except Exception:
+            area = None
+        self._record_check_now(result, started_at, fingerprint, area=area)
+
+    def _record_check_now(
+        self,
+        result: CheckResult,
+        started_at: datetime,
+        fingerprint: str,
+        *,
+        area: str | None = None,
+        outcome: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        try:
+            row = check_stats.check_row(
+                result,
+                run_id=self.run_id,
+                bead_id=self.bead.id,
+                iteration=self._iteration,
+                stage=stage or check_stats.check_stage(result.origin, self._stage),
+                run_stage=self._stage,
+                started_at=started_at,
+                ended_at=utcnow(),
+                fingerprint=fingerprint,
+                area=area if area is not None else self._areas.get(fingerprint),
+                outcome=outcome,
+            )
+            check_stats.record_check(self.store, row)
+        except Exception:
+            log.warning("could not record check statistics for %s", result.command, exc_info=True)
+
+    def record_direct_check(self, result: CheckResult, started_at: datetime, *, stage: str) -> None:
+        """Record a check run outside `run_check` (known_red's reruns)."""
+        self._record_check_now(result, started_at, "", stage=stage)
 
     def _cached_check(self, request: CheckRequest, fingerprint: str, index: int) -> CheckResult | None:
         try:
@@ -927,6 +999,7 @@ class RunContext:
         return self.recipe.resolve_role(name, state.get("complexity"))
 
     def set_dispatch_tier(self, tier: str | None) -> None:
+        self._dispatch_tier = tier
         self.store.update_run(self.run_id, dispatch_tier=tier)
 
     def set_complexity(self, level: str, source: str, reason: str) -> None:
