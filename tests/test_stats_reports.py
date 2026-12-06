@@ -18,7 +18,7 @@ from alloy import cli
 from alloy.call_outcomes import derive_outcomes, refresh_beads
 from alloy.paths import AlloyPaths
 from alloy.stats_command import RANK_SCHEMA, REPORTS, StatsData, build, load, quantile, report_rank
-from alloy.store import Store
+from alloy.store import VIEWS, Store
 
 T0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
@@ -443,6 +443,8 @@ def test_migration_of_an_old_shape_database_is_additive_and_idempotent(tmp_path)
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
     assert conn.execute("SELECT role, effort FROM agent_calls").fetchall() == [("judge", None)]
     assert conn.execute("SELECT role, calls FROM model_quality").fetchall() == [("judge", 1)]
+    stored = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'model_quality'").fetchone()[0]
+    assert stored == VIEWS["model_quality"], "the stored view matches: later opens never drop and recreate it"
     for table in ("check_runs", "scheduler_events", "scheduler_idle"):
         assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     conn.close()

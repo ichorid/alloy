@@ -10,6 +10,7 @@ whose commands match nothing gets `other`.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 from datetime import datetime
@@ -17,6 +18,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 log = logging.getLogger("alloy.check_stats")
+
+
+def _git_env() -> dict[str, str]:
+    """Read-only git: never take the index lock for an opportunistic refresh."""
+    return {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
 
 # -- stages ------------------------------------------------------------------
 
@@ -170,6 +177,7 @@ def changed_paths(path: Path | str, base: str | None) -> list[str] | None:
             capture_output=True,
             text=True,
             timeout=60,
+            env=_git_env(),
         )
         untracked = subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
@@ -177,6 +185,7 @@ def changed_paths(path: Path | str, base: str | None) -> list[str] | None:
             capture_output=True,
             text=True,
             timeout=60,
+            env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -199,6 +208,7 @@ def committed_paths(repo: Path | str, base: str | None, head: str | None) -> lis
             capture_output=True,
             text=True,
             timeout=60,
+            env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
