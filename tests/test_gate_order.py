@@ -158,3 +158,13 @@ def test_recipe_parses_landing_gate_order():
         RecipeConfig.parse({"name": "x", "landing_gate_order": {"max_age_days": 7}})
     with pytest.raises(ConfigError):
         RecipeConfig.parse({"name": "x", "landing_gate_order": {"ranking": "a.json", "max_age_days": 0}})
+
+
+def test_a_cheap_prerequisite_moves_up_with_the_likely_red_suite_it_unblocks():
+    data = ranking(
+        flat({SG: (0.0, 40), SA: (0.25, 500), TAGS: (0.001, 5), SU: (0.07, 490)}),
+        constraints=[{"before": SG, "after": SA}, {"before": SG, "after": SU}],
+    )
+    order = order_checks(specs(SG, SU, SA, TAGS), ["packages/server/a"], data)
+    # SG alone (ratio 0) would sit behind TAGS (0.0002/s); SG+SA is 0.00046/s.
+    assert [c.cmd for c in order.checks] == [SG, SA, TAGS, SU]

@@ -25,7 +25,8 @@ The diff's bucket is the sorted names of the areas whose globs a changed path
 matches, joined by `+` ("other" when none). A command's stats come from its
 bucket, else from `*`. `constraints` are real dependencies (code generation,
 a shared resource): `before` always runs ahead of `after` when both are
-selected. Ties keep recipe order.
+selected; a check that is the last one holding back a successor is ranked by
+the pair's combined ratio when that is higher. Ties keep recipe order.
 
 Fallback to recipe order, with the reason in the gate log: no ranking
 configured, the file missing, unreadable, of another version, older than
@@ -113,6 +114,22 @@ def _stats(data: dict, command: str, bucket: str) -> dict[str, Any] | None:
     return {**stats, "p_fail": p_fail, "cost_s": cost, "ratio": p_fail / cost, "from": bucket if bucket in by_area else "*"}
 
 
+def _priority(command: str, stats: dict[str, dict[str, Any]], before: dict[str, set[str]], placed: set[str]) -> float:
+    """`command`'s ratio, or -- when it is the last thing holding back a
+    successor -- the ratio of the two run back to back, if that is higher
+    (the chain rule for precedence: a cheap code-generation gate in front of
+    a likely-red suite moves up with the suite instead of blocking it)."""
+    own = stats[command]
+    best = own["ratio"]
+    for successor, needs in before.items():
+        if successor in placed or command not in needs or needs - placed - {command}:
+            continue
+        nxt = stats[successor]
+        p_either = 1 - (1 - own["p_fail"]) * (1 - nxt["p_fail"])
+        best = max(best, p_either / (own["cost_s"] + nxt["cost_s"]))
+    return best
+
+
 def _recipe_order(checks: Sequence[CommandSpec], why: str) -> GateOrder:
     return GateOrder(list(checks), [f"  {i}. `{c.cmd}`" for i, c in enumerate(checks, 1)], fallback=why)
 
@@ -147,7 +164,7 @@ def order_checks(
         ready = [spec for spec in remaining if before[spec.cmd] <= placed]
         if not ready:  # a cycle: keep the rest in recipe order
             return _recipe_order(checks, "the ranking's constraints form a cycle")
-        best = max(ready, key=lambda spec: (stats[spec.cmd]["ratio"], -position[spec.cmd]))
+        best = max(ready, key=lambda spec: (_priority(spec.cmd, stats, before, placed), -position[spec.cmd]))
         ordered.append(best)
         remaining.remove(best)
     lines = []
