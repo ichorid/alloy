@@ -97,7 +97,8 @@ alloy cancel <bead-id>                # stop the run (in-scheduler if the schedu
 alloy reconcile [<bead-id>] [--apply] # find/fix drift between bd status, alloy_* metadata and the run ledger
 alloy assign-recipe <recipe> [--from R] [--apply]  # retarget beads pinning another recipe; skips epics and manual beads
 alloy start [--poll SECS] [--recipe N]  # scheduler: poll Beads, run READY work, concurrency 1
-alloy stop [--now]                    # stop the scheduler after the current task (--now: cancel it too)
+alloy stop [--now] [--why "<reason>"]  # stop the scheduler after the current task (--now: cancel it too); --why is the recorded stop reason
+alloy stats time|checks|gate|stops|models|waste [--since 14d] [--bead ID] [--json]  # read-only statistics; checks --rank feeds gate ordering (docs/stats.md)
 alloy monitor [--once [--json]]       # live htop-style view of every active run; --once prints one snapshot
 alloy limits [--json]                 # probe installed harness usage limits; refresh limits.json
 alloy job start -- <cmd> | wait [id] | status | log | kill   # detached long commands (agents use these)
