@@ -19,6 +19,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from alloy import lanes
 from alloy.models import COMPLEXITY_LEVELS, Complexity, ProjectSnapshot
 from alloy.paths import project_brief_source
 
@@ -26,6 +27,8 @@ log = logging.getLogger(__name__)
 _memories_unavailable_logged = False
 
 BD_BINARY = "bd"
+READY_REFETCH_MAX = 5000
+"""Past this many rows a default-lane `ready` refetch asks bd for everything."""
 
 # Lifecycle Alloy drives the bead through. `open` is Beads' own "ready".
 STATUS_READY = "open"
@@ -138,6 +141,11 @@ class Bead(BaseModel):
         return str(value) if value else None
 
     @property
+    def lane(self) -> str:
+        """The lane this bead belongs to (`lane:<name>` label, else `main`)."""
+        return lanes.lane_of_labels(self.labels)
+
+    @property
     def check_hint(self) -> str | None:
         value = self.metadata.get(META_TEST_CMD)
         return str(value) if value else None
@@ -248,15 +256,38 @@ class BeadsClient:
         recipe: str | None = None,
         limit: int = 50,
         include_unassigned: bool = False,
+        lane: str | None = None,
     ) -> list[Bead]:
-        """Open beads with no active blockers, highest priority first."""
-        args = ["ready", "--sort", "priority", "--limit", str(limit)]
+        """Open beads with no active blockers, highest priority first.
+
+        `lane` keeps one lane's beads (`alloy.lanes`); None keeps every lane.
+        A named lane is a `--label lane:<name>` filter in bd itself. The
+        default lane is every bead WITHOUT a `lane:*` label, which bd cannot
+        express (`--exclude-label` takes exact names), so it is filtered here,
+        refetching with a larger limit until `limit` default-lane beads are
+        found or bd has nothing more -- lane beads ahead of them in priority
+        order never use up the limit."""
+        filters: list[str] = []
         if recipe:
-            args += ["--metadata-field", f"{META_RECIPE}={recipe}"]
+            filters += ["--metadata-field", f"{META_RECIPE}={recipe}"]
         elif not include_unassigned:
-            args += ["--has-metadata-key", META_RECIPE]
-        beads = [Bead.model_validate(row) for row in self._json(args)]
+            filters += ["--has-metadata-key", META_RECIPE]
+        lane_label = lanes.label_for(lane) if lane is not None else None
+        if lane_label is not None:
+            filters += ["--label", lane_label]
+        fetch = limit
+        while True:
+            rows = self._json(["ready", "--sort", "priority", "--limit", str(fetch), *filters])
+            beads = [Bead.model_validate(row) for row in rows]
+            if lane is None or lane_label is not None:
+                break
+            beads = [bead for bead in beads if lanes.lane_of(bead) == lanes.DEFAULT_LANE]
+            if fetch <= 0 or len(beads) >= limit or len(rows) < fetch:
+                break
+            fetch = 0 if fetch * 4 > READY_REFETCH_MAX else fetch * 4  # 0 = unlimited
         beads.sort(key=lambda b: (b.priority, b.id))
+        if lane_label is None and lane is not None and limit > 0:
+            beads = beads[:limit]
         return beads
 
     def list_by_status(self, status: str) -> list[Bead]:
