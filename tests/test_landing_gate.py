@@ -192,10 +192,88 @@ async def test_gate_only_command_is_refused_in_the_loop_and_runs_at_landing(proj
 
     assert final["outcome"] == "done"
     refusal, landing = [check for check in final["checks"] if check["command"] == PROBE]
-    assert refusal["refused"] == "gate-only, runs at landing"
+    assert refusal["refused"].startswith("gate-only, runs at landing")
     assert landing["origin"] == "gate" and landing["exit_code"] == 0
     assert final["iteration_checks"] == 1
-    assert "gate-only, runs at landing" in fake_harnesses.calls_for("verifier")[1]["prompt"]
+    second = fake_harnesses.calls_for("verifier")[1]["prompt"]
+    assert "gate-only, runs at landing" in second
+    assert f"`{PROBE}` was not run: whole suites are gate-only" in second
+    assert "## Whole suites are not checks" in second and f"`{PROBE}`" in second.split("## Whole suites")[1]
+
+
+def _batch(*commands):
+    return {
+        "structured": {
+            "action": "run",
+            "command": "",
+            "purpose": "",
+            "kind": "regression",
+            "required": True,
+            "reason": "",
+            "checks": [
+                {"command": command, "purpose": "whole suite", "kind": "regression", "required": True}
+                for command in commands
+            ],
+        }
+    }
+
+
+SUITE_A = "AFFECTED_FULL=1 ./scripts/run_tests.sh client-affected"
+SUITE_B = "env -u X ./scripts/run_tests.sh server-affected"
+TENTURA_GATE_ONLY = [
+    r"""\brun_tests\.sh['"]?\s+['"]?[a-z]+-(?:affected|all|unit|regression)\b""",
+]
+
+
+async def test_gate_only_suites_asked_twice_end_verification_instead_of_parking(project, alloy_home, fake_harnesses):
+    """tentura-kh67.1 / 1brc.1 (2026-12-06): the verifier asked for the
+    client-affected + server-affected pair twice; both refusals counted as
+    unrunnable commands and the run parked for a human, who resumed it
+    unchanged. Now the first ask is answered, the second ends verification and
+    the acceptance gate reads the targeted evidence that did run."""
+    fake_harnesses.configure(
+        verification_script(
+            verifier=[
+                verifier_run_entry(TARGETED_SLUGIFY),
+                _batch(SUITE_A, SUITE_B),
+                _batch(SUITE_B, SUITE_A),
+                verifier_stop_entry("must not be asked"),
+            ],
+        )
+    )
+    verification = RecipeConfig.parse({"name": "x", "verification": {"gate_only": TENTURA_GATE_ONLY}}).verification
+    config = load_config(verification=verification, landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert "__interrupt__" not in final, "no human stop for gate-only suites"
+    assert final["outcome"] == "done"
+    assert len(fake_harnesses.calls_for("verifier")) == 3, "the third ask never reaches the agent"
+    refused = [check for check in final["checks"] if check["refused"]]
+    assert [check["command"] for check in refused] == [SUITE_A, SUITE_B, SUITE_B, SUITE_A]
+    assert all(check["refused"].startswith("gate-only") for check in refused)
+    assert final["iteration_checks"] == 1, "refusals spend no check budget"
+    assert final["verifier_stop"]["reason"].startswith("Alloy ended verification")
+    assert [c for c in final["checks"] if c["origin"] == "gate"][0]["command"] == PROBE
+
+
+async def test_a_gate_only_ask_followed_by_a_real_check_keeps_verifying(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(
+        verification_script(
+            verifier=[
+                _batch(SUITE_A),
+                verifier_run_entry(TARGETED_SLUGIFY),
+                _batch(SUITE_B),
+                verifier_stop_entry("green"),
+            ],
+        )
+    )
+    verification = RecipeConfig.parse({"name": "x", "verification": {"gate_only": TENTURA_GATE_ONLY}}).verification
+    config = load_config(verification=verification, landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done"
+    assert len(fake_harnesses.calls_for("verifier")) == 4, "a runnable check in between resets the count"
+    assert final["verifier_stop"]["reason"] == "green"
 
 
 async def test_budget_landing_also_needs_the_gate(project, alloy_home, fake_harnesses):

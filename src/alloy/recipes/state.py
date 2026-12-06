@@ -53,6 +53,7 @@ class TddState(TypedDict, total=False):
     last_instructions: str  # what the last implement call was told
     pending_check: dict[str, Any] | None  # the VerifierAction run_check_step executes
     unrunnable_streak: int  # consecutive checks that could not run
+    gate_only_streak: int  # consecutive verifier actions made only of gate-only suites
     verify_more_at_checks: int | None  # len(checks) when acceptance last said verify_more
     verify_more_declined: int  # verify_more rounds asked this iteration
     verify_route: str | None  # where verifier_step / run_check_step sent the run

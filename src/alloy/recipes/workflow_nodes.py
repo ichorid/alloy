@@ -786,6 +786,7 @@ def _make_node_implement(ctx, _capture_bugs):
             "iteration": iteration,
             "iteration_checks": 0,
             "unrunnable_streak": 0,
+            "gate_only_streak": 0,
             "verify_more_at_checks": None,
             "verify_more_declined": 0,
             "last_instructions": state.get("instructions", ""),
@@ -1060,6 +1061,7 @@ def _judge_verify_update(state: TddState, decision: JudgeDecision, iteration: in
         "pending_check": None,
         "verify_route": None,
         "unrunnable_streak": 0,
+        "gate_only_streak": 0,
         "iteration_checks": 0,
     }
 

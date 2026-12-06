@@ -818,9 +818,13 @@ def verifier_prompt(
     resumed: bool = False,
     pinned_checks: list[str] | None = None,
     not_ours: str = "",
+    gate_only: str = "",
 ) -> str:
     """`not_ours` is `known_red.excused_note` for the verifier: failing tests
     Alloy already excused, which no check should chase.
+
+    `gate_only` is `gate_policy.gate_only_note` when the recipe reserves
+    commands for the landing gate: whole suites are never checks.
 
     `resumed` is the continuation variant sent into the tests writer's own
     session: it drops the task brief, acceptance criteria and repository context
@@ -829,7 +833,13 @@ def verifier_prompt(
     if results:
         last = results[-1]
         last_text = f"`{last.command}` -> {last.headline()}\n\n{last.output_tail}"
-        if not last.runnable:
+        if last.refused.startswith("gate-only"):
+            last_text += (
+                f"\n\n`{last.command}` was not run: whole suites are gate-only, the landing gate "
+                "runs them on the final tree. Name a targeted check, or stop; asking only for "
+                "gate-only suites again ends verification."
+            )
+        elif not last.runnable:
             last_text += (
                 f"\n\nThe previous command could not run: `{last.command}` -> "
                 f"{last.headline()}. Name a command that exists in this repository, "
@@ -881,6 +891,8 @@ iteration {iteration}; {checks_left_iteration} more check(s) allowed this iterat
 {checks_left_run} more in this run"""
     if not_ours:
         volatile = f"{volatile}\n\n{not_ours}"
+    if gate_only:
+        volatile = f"{volatile}\n\n{gate_only}"
     if resumed:
         volatile = f"{VERIFIER_RESUMED}\n\n{volatile}"
     return assemble(VERIFIER_STATIC, _project_layer(memory), run, task, volatile).text

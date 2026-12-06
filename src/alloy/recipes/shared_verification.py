@@ -26,6 +26,8 @@ from alloy.models import (
     parse_pinned_check_hints,
 )
 from alloy.prompts import assemble
+from alloy.recipes.gate_policy import GATE_ONLY_REFUSAL, gate_only_commands, gate_only_note, is_gate_only
+from alloy.recipes.landing_gate import gate_checks
 from alloy.recipes.known_red import EVALUATOR_ADVICE, VERIFIER_ADVICE, excused_note, review_red_check
 from alloy.recipes.role_prompts import (
     _project_layer,
@@ -542,6 +544,20 @@ def _make_verifier_nodes(ctx):
             "verifier_stop": None,
         }
 
+        if int(state.get("gate_only_streak", 0) or 0) >= 2:
+            # Told once that whole suites are gate-only, the verifier asked for
+            # nothing else: its targeted checks are done. Hand the evidence that
+            # did run to the acceptance gate instead of parking the run.
+            asked = gate_only_commands(_checks_of(state, iteration)[-4:])
+            update["gate_only_streak"] = 0
+            update["verifier_stop"] = VerifierAction(
+                action="stop",
+                reason="Alloy ended verification: the verifier asked again only for gate-only suites ("
+                + ", ".join(f"`{command}`" for command in asked)
+                + "); the landing gate runs them on the final tree",
+                remaining_risks=[],
+            ).model_dump()
+            return update
         if total >= allowed_total and _checks_of(state, iteration):
             # The run's check budget is spent, but this iteration has
             # evidence: let the acceptance gate read it instead of parking a
@@ -601,6 +617,11 @@ def _make_verifier_nodes(ctx):
             repo_root=ctx.worktree.path,
             pinned_checks=parse_pinned_check_hints(state.get("memory_pinned_checks", "")),
             not_ours=excused_note(state.get("known_red") or {}, ctx.worktree.base_commit, advice=VERIFIER_ADVICE),
+            gate_only=(
+                gate_only_note([spec.cmd for spec in gate_checks(ctx.recipe.landing_gate, changed_before)])
+                if ctx.recipe.verification.gate_only
+                else ""
+            ),
         )
         result, error, session_update = await _ask_verifier(
             ctx, state, spec, tests_session, prompt_args, prompt_kwargs, iteration
@@ -672,15 +693,23 @@ def _make_check_nodes(ctx, _implementer):
         failed_required: CheckResult | None = None
         known = dict(state.get("known_red") or {})
         journal: list[str] = []
+        gate_only_refused = 0
 
         for request in requests:
             if records and ctx.wall_time_breach():
                 # The rest of a batch waits: verifier_step's gate stops the run.
                 break
-            if any(pattern.search(request.command) for pattern in ctx.recipe.verification.gate_only):
-                result = CheckResult(**request.model_dump(), exit_code=126, refused="gate-only, runs at landing")
-            else:
-                result = await ctx.run_check(request, origin="loop")
+            if is_gate_only(request.command, ctx.recipe.verification.gate_only):
+                # Not an unrunnable command: a suite the landing gate owns. It is
+                # answered with an explicit refusal and never counts towards the
+                # two-unrunnable-commands human stop (13 such parks, every one
+                # resumed unchanged by the manager).
+                result = CheckResult(**request.model_dump(), exit_code=126, refused=GATE_ONLY_REFUSAL)
+                result.iteration = iteration
+                records.append(result.model_dump(mode="json"))
+                gate_only_refused += 1
+                continue
+            result = await ctx.run_check(request, origin="loop")
             result.iteration = iteration
             result, known, excused = await review_red_check(ctx, result, known, iteration)
             journal += excused
@@ -719,6 +748,12 @@ def _make_check_nodes(ctx, _implementer):
         last = CheckResult.model_validate(records[-1]) if records else None
         label = checks_label(checks)
         ctx.set_tests_summary(f"{label}, last: {last.headline()}" if last else label)
+        # An action made only of gate-only suites: the first is answered (the
+        # refusal reaches the verifier's next prompt); asking again after that
+        # answer ends verification -- the acceptance gate reads the evidence
+        # that did run, and the landing gate runs the suites on the final tree.
+        only_gate_only = bool(requests) and gate_only_refused == len(records)
+        gate_only_streak = int(state.get("gate_only_streak", 0) or 0) + 1 if only_gate_only else 0
         update: dict[str, Any] = {
             "stage": "verify",
             "checks": records,
@@ -726,9 +761,18 @@ def _make_check_nodes(ctx, _implementer):
             "iteration_checks": iteration_checks,
             "verify_route": "verifier_step",
             "unrunnable_streak": streak,
+            "gate_only_streak": gate_only_streak,
             "known_red": known,
             "journal": journal,
         }
+        if gate_only_streak >= 2:
+            # verifier_step ends verification without asking the agent again.
+            update["journal"] = [
+                *journal,
+                f"iteration {iteration}: the verifier asked again only for gate-only suites; "
+                "verification ends, the landing gate runs them",
+            ]
+            return update
 
         if batch:
             # After a multi-check batch the verifier sees every result and

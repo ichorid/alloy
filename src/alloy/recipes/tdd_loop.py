@@ -546,6 +546,7 @@ def _tdd_initial_state(ctx: RunContext, memory: ProjectMemory | None, prompt: Pr
         iteration_checks=0,
         pending_check=None,
         unrunnable_streak=0,
+        gate_only_streak=0,
         verifier_stop=None,
         last_check=None,
         last_instructions="",
