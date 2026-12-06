@@ -982,6 +982,86 @@ def memory_promote_candidates(
     return memory_promote_candidates_impl(repo, root, json)
 
 
+gate_app = typer.Typer(
+    help="Gate batching (docs/plans/gate-batching.md): pending landings, the push guard, the batch gate.",
+    no_args_is_help=True,
+)
+app.add_typer(gate_app, name="gate")
+EXIT_GATE_PENDING = 3
+"""`alloy gate pending --fail-if-pending`: unverified landings are reachable from the ref."""
+
+
+@gate_app.command(name="pending")
+def gate_pending(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    ref: str = typer.Option("HEAD", "--ref", help="Only landings reachable from this ref (what a push would publish)"),
+    fail_if_pending: bool = typer.Option(
+        False, "--fail-if-pending", help="Exit 3 when any is found (a push recipe's first check, a pre-push hook)"
+    ),
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Landings whose batch landing gate has not been green yet (pending or red)."""
+    from alloy import gate_batch
+
+    engine = _engine(repo, root)
+    rows = gate_batch.pending_reachable(engine.store, engine.repo, ref)
+    state = gate_batch.status(engine.store, engine.repo)
+    payload = {
+        "ref": ref,
+        "state": state.get("state"),
+        "culprit": state.get("culprit"),
+        "detail": state.get("detail"),
+        "pending": [{k: r[k] for k in ("bead_id", "sha", "state", "created_at")} for r in rows],
+    }
+    if json:
+        _emit(payload, True)
+    elif rows:
+        console.print(f"gate batch {payload['state']}: {len(rows)} unverified landing(s) reachable from {ref}")
+        for r in rows:
+            console.print(f"  {r['sha'][:12]} {r['bead_id']} ({r['state']})")
+    else:
+        console.print(f"no unverified landing reachable from {ref} (gate batch {payload['state']})")
+    if fail_if_pending and rows:
+        raise typer.Exit(EXIT_GATE_PENDING)
+
+
+@gate_app.command(name="run")
+def gate_run(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    why: Optional[str] = WhyOption,
+    json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """Run the batch landing gate now, in the primary checkout (stop the scheduler first)."""
+    from alloy import gate_batch
+
+    engine = _engine(repo, root)
+    if read_pid(engine.paths.scheduler_pid) is not None:
+        _fail("the scheduler is running; it runs the batch gate itself between beads (`alloy stop` first)")
+    summary = _run_async(gate_batch.run_batch_gate(engine, reason=why or "alloy gate run"))
+    if json:
+        _emit(summary, True)
+    else:
+        console.print(summary)
+
+
+@gate_app.command(name="clear")
+def gate_clear(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    why: Optional[str] = WhyOption,
+) -> None:
+    """Mark every open landing green by hand (a flaky or environmental red batch)."""
+    from alloy import gate_batch
+
+    if not why or not why.strip():
+        _fail("--why is required: say why the open landings count as green")
+    engine = _engine(repo, root)
+    cleared = gate_batch.clear(engine.store, engine.beads, engine.repo, why.strip())
+    console.print(f"cleared {len(cleared)} landing(s): {', '.join(cleared) or '-'}")
+
+
 stats_app = typer.Typer(
     help="Read-only statistics: wall time, checks, landing gate, downtime, model quality, waste.",
     no_args_is_help=True,
