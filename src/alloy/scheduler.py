@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from alloy import beads as bd
-from alloy import lanes
+from alloy import gate_batch, lanes
 from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError
 from alloy.events import EVENT_STALLED
@@ -313,6 +313,13 @@ class Scheduler:
     async def recover(self) -> list[str]:
         """Adopt runs whose process died -- the reboot-survival path."""
         self.engine.store.reconcile_inflight()
+        try:
+            restored = gate_batch.restore_checkout(self.engine.store, self.engine.repo)
+        except Exception:
+            log.exception("could not restore the checkout after an interrupted gate-batch bisect")
+        else:
+            if restored:
+                log.warning("%s", restored)
         self._drain_outbox()
         # Before adoption: a hand-landed run must be booked done, not re-run.
         self._finish_hand_landings()
@@ -382,12 +389,39 @@ class Scheduler:
             return True
         if await self._close_completed_epics():
             return True
+        return await self._pick_and_run()
+
+    async def _pick_and_run(self) -> bool:
+        """A due batch landing gate first (alloy.gate_batch: a full batch,
+        or one more when nothing else is dispatchable), else the next pick."""
+        if await self._gate_batch(queue_empty=False):
+            return True
         with self._beads_snapshot():
             bead = self.next_task()
+        if bead is None and self._hold is None and await self._gate_batch(queue_empty=True):
+            return True
         if bead is None or self._dirty_checkout_holds(bead):
             self._idle_why = IDLE_HOLD if self._hold is not None else IDLE_NO_READY
             return False
         return await self._run_picked(bead)
+
+    async def _gate_batch(self, *, queue_empty: bool) -> bool:
+        """Run the batch landing gate when it is due (alloy.gate_batch; only
+        recipes with `gate_batching.enabled` ever create landings for it).
+        True when it ran."""
+        store, repo = self.engine.store, self.engine.repo
+        why = gate_batch.due(store, repo, queue_empty=queue_empty)
+        if why is None:
+            return False
+        try:
+            summary = await gate_batch.run_batch_gate(self.engine, reason=why)
+        except Exception:
+            log.exception("batch landing gate failed to run; left pending for the next tick")
+            return False
+        if summary["result"] == "skipped":
+            return False
+        log.info("batch landing gate (%s): %s", why, summary)
+        return True
 
     def _escalation_leftover(self) -> str | None:
         """The bead whose escalated run (fast-track `escalate:`) left its edits
@@ -660,7 +694,7 @@ class Scheduler:
                 continue
             if self._dispatch_policy_skips(bead):
                 continue
-            holder = self._dispatch_holder(bead.id)
+            holder = self._pick_holder(bead.id)
             if holder is not None:
                 held_by = held_by or holder
                 held_ready += 1
@@ -938,6 +972,11 @@ class Scheduler:
                 self._default_recipe,
             )
 
+    def _pick_holder(self, bead_id: str) -> tuple[str, str] | None:
+        """What holds `bead_id` at pick time: a red gate batch (every bead but
+        its culprit, alloy.gate_batch), else `_dispatch_holder`."""
+        return gate_batch.holder(self.engine.store, self.engine.repo, bead_id) or self._dispatch_holder(bead_id)
+
     def _top_level_unit(self, bead_id: str) -> str:
         """The epic root a bead belongs to, or the bead itself when standalone."""
         return self.engine.beads.epic_root(bead_id) or bead_id
@@ -1102,7 +1141,10 @@ class Scheduler:
                 self._epic_block_logged.add(blocker)
             return True
         latest = self.engine.store.latest_run_for_bead(bead_id)
-        return latest is not None and latest["status"] == RUN_DONE
+        if latest is None or latest["status"] != RUN_DONE:
+            return False
+        # A landed child runs again only as a red gate batch's culprit (alloy.gate_batch).
+        return gate_batch.status(self.engine.store, self.engine.repo).get("culprit") != bead_id
 
     def _epic_blocking_sibling(self, epic_id: str) -> str | None:
         """Return a descendant id whose run holds the shared epic worktree."""

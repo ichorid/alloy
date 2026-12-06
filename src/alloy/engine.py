@@ -21,7 +21,7 @@ from typing import Any
 from langgraph.types import Command
 
 from alloy import beads as bd
-from alloy import recipes
+from alloy import gate_batch, recipes
 from alloy.beads import Bead, BeadsClient
 from alloy.brief_lint import is_ship_context, lint_bead
 from alloy.checkpoints import has_pending_interrupt, open_checkpointer, read_checkpoint
@@ -1010,8 +1010,9 @@ class Engine:
             # permanently occupy the scheduler's (usually one) concurrency
             # slot. So a raised commit_wip is caught here specifically, just
             # to settle the run as failed, then re-raised unchanged.
+            gate_pending = final.get("gate_pending") or None
             try:
-                commit_sha = ctx.worktrees.commit_wip(ctx.worktree, f"{bead.id}: {bead.title}")
+                commit_sha = ctx.worktrees.commit_wip(ctx.worktree, gate_batch.commit_message(bead, gate_pending))
             except Exception as exc:
                 log.exception("%s: run %s verified done but commit_wip failed", bead.id, run_id)
                 settled = self.store.finish_run(
@@ -1063,6 +1064,8 @@ class Engine:
                     *(_budget_landed_outbox(landed) if landed else []),
                 ],
             )
+            if settled:
+                self._record_gate_landing(ctx, bead.id, run_id, commit_sha, recipe_name, gate_pending)
             if settled and landed:
                 log.warning(
                     "%s: run %s budget-landed (%s); marked %s for audit",
@@ -1103,6 +1106,37 @@ class Engine:
             raise self._lost_settle(bead.id, run_id, outcome)
         deliver_pending(self.store, self.beads, bead_id=bead.id)
         return RunResult(bead.id, run_id, outcome, reason=reason, worktree=str(ctx.worktree.path))
+
+    def _record_gate_landing(
+        self,
+        ctx: RunContext,
+        bead_id: str,
+        run_id: str,
+        sha: str | None,
+        recipe_name: str,
+        pending: dict[str, Any] | None,
+    ) -> None:
+        """A landing that belongs to a gate batch (alloy.gate_batch): never
+        fatal -- the commit is made and the run settled; a lost row only
+        means the next batch gate does not count this landing. Nothing for a
+        run outside a batch or with nothing committed."""
+        if not pending or not sha:
+            return
+        try:
+            gate_batch.record_landing(
+                self.store,
+                self.beads,
+                repo=self.repo,
+                bead_id=bead_id,
+                run_id=run_id,
+                sha=sha,
+                paths=list(pending.get("paths") or []),
+                recipe=recipe_name,
+                batch_size=ctx.recipe.gate_batching.batch_size,
+                deferred=bool(pending.get("deferred")),
+            )
+        except Exception:
+            log.exception("%s: could not record the gate-batch landing of %s", bead_id, sha)
 
     def _settle_reroute(
         self, ctx: RunContext, bead: Bead, recipe_name: str, run_id: str, reroute: dict[str, Any]

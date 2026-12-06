@@ -201,6 +201,16 @@ def _make_node_landing_gate(ctx):
         ctx.set_stage("landing-gate", iteration=iteration)
         changed = ctx.worktrees.changed_files(ctx.worktree, keep_lockfiles=True)
         selected = gate_checks(ctx.recipe.landing_gate, changed)
+        member = _batch_membership(ctx, state, changed, selected)
+        if member is not None and member["deferred"]:
+            log.info("%s: landing gate %s", ctx.bead.id, member["why"])
+            return {
+                "checks": [],
+                "stage": "landing-gate",
+                "landing_gate_route": "finish",
+                "gate_pending": member,
+                "journal": [f"iteration {iteration}: landing gate {member['why']}"],
+            }
         records: list[dict[str, Any]] = []
         memo = dict(state.get("landing_gate_base_failures") or {})
         known_red = dict(state.get("known_red") or {})
@@ -238,9 +248,30 @@ def _make_node_landing_gate(ctx):
             "landing_gate_base_failures": memo,
             "known_red": known_red,
             "journal": journal,
+            # While a gate batch is red the landing still joins it, so the
+            # next batch gate covers it (alloy.gate_batch).
+            "gate_pending": member,
         }
 
     return landing_gate
+
+
+def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: list[CommandSpec]):
+    """`gate_batching` (off by default): {paths, deferred, checks, why} when
+    this landing belongs to a gate batch -- deferred (its gate runs with the
+    batch) or, while the batch is red, after its own gate -- else None."""
+    spec = getattr(ctx.recipe, "gate_batching", None)
+    if spec is None or not spec.enabled:
+        return None
+    from alloy import gate_batch
+
+    repo = ctx.worktrees.repo
+    defer, why = gate_batch.defer_reason(
+        ctx.recipe, changed, selected, store=ctx.store, repo=repo, budget_landed=bool(state.get("budget_landed"))
+    )
+    if not defer and not gate_batch.is_red(ctx.store, repo):
+        return None
+    return {"paths": list(changed), "deferred": defer, "checks": [s.cmd for s in selected], "why": why}
 
 
 def _gate_failed(ctx, state: dict[str, Any], spec: CommandSpec, result: CheckResult) -> dict[str, Any]:
