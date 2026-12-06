@@ -496,6 +496,7 @@ def start(
         "beads fall back to fast-track",
     ),
     foreground: bool = typer.Option(False, "--foreground", help="Do not detach"),
+    why: Optional[str] = typer.Option(None, "--why", help="Why the scheduler is started (lifecycle statistics)"),
 ) -> None:
     """Start the scheduler: poll for ready beads and run them one at a time."""
     engine = _engine(repo, root)
@@ -516,6 +517,7 @@ def start(
             stall_minutes=stall_minutes,
             recipe=recipe,
             log_file=engine.paths.scheduler_log,
+            why=why,
         )
         console.print(f"scheduler started (pid {pid}); log: {engine.paths.scheduler_log}")
         return
@@ -525,6 +527,7 @@ def start(
         poll_seconds=poll,
         recipe_filter=recipe,
         stall_minutes=stall_minutes,
+        start_reason=why,
     )
     try:
         asyncio.run(scheduler.serve())
@@ -595,14 +598,40 @@ def stop(
     root: Optional[Path] = RootOption,
     now: bool = typer.Option(False, "--now", help="Also cancel the task being run; it stays resumable"),
     json: bool = typer.Option(False, "--json"),
+    why: Optional[str] = typer.Option(
+        None, "--why", help="Why the scheduler is stopped (lifecycle statistics; 'unknown' when absent)"
+    ),
 ) -> None:
     """Signal the scheduler to stop after the current task (or right away)."""
     paths = AlloyPaths.resolve(root)
+    _record_stop_request(paths, why, now)
     pid = signal_stop(paths.scheduler_pid, now=now)
     if json:
         _emit({"stopped": pid is not None, "pid": pid, "now": now}, True)
         return
     console.print(f"sent stop{' --now' if now else ''} to pid {pid}" if pid else "scheduler is not running")
+
+
+def _record_stop_request(paths: AlloyPaths, why: str | None, now: bool) -> None:
+    """The `stop-requested` lifecycle row the scheduler reads back as its
+    stop reason. Statistics only: written before the signal, never fatal,
+    and nothing at all when no scheduler is running."""
+    from alloy.lifecycle import EV_STOP_REQUESTED, actor, record_event
+
+    pid = read_pid(paths.scheduler_pid)
+    if pid is None or not paths.alloy_db.exists():
+        return
+    try:
+        record_event(
+            Store(paths.alloy_db),
+            EV_STOP_REQUESTED,
+            reason=why,
+            pid=pid,
+            who=actor(),
+            detail={"now": now, "why_given": bool(why and why.strip())},
+        )
+    except Exception:
+        logging.getLogger("alloy.cli").warning("could not record the stop request", exc_info=True)
 
 
 @app.command()
@@ -879,6 +908,137 @@ def memory_promote_candidates(
     """Enforceable lessons shown in at least 3 distinct beads, with a
     suggested mechanism. A report only: files nothing."""
     return memory_promote_candidates_impl(repo, root, json)
+
+
+stats_app = typer.Typer(
+    help="Read-only statistics: wall time, checks, landing gate, downtime, model quality, waste.",
+    no_args_is_help=True,
+)
+app.add_typer(stats_app, name="stats")
+StatsSince = typer.Option("14d", "--since", help="Window start (30m, 2h, 14d or an ISO time)")
+StatsBead = typer.Option(None, "--bead", help="Only this bead and its descendants")
+StatsJson = typer.Option(False, "--json", help="Machine-readable output")
+
+
+@stats_app.command(name="time")
+def stats_time(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+) -> None:
+    """Wall time split per stage and per recipe; landed-bead median and p90."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("time", repo, root, json, since, bead)
+
+
+@stats_app.command(name="checks")
+def stats_checks(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+    rank: bool = typer.Option(
+        False, "--rank", help="Per command and change area: smoothed p_fail, duration, p_fail/cost (schema in docs)"
+    ),
+    stage: Optional[str] = typer.Option(
+        None, "--stage", help="Only checks of this stage (loop, verifier, landing-gate, baseline, known-red)"
+    ),
+    limit: int = typer.Option(20, "--limit", help="Rows per table"),
+) -> None:
+    """Top check commands by total and median time, identical reruns on an
+    unchanged tree, and flaky checks (fail then pass on the same tree)."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("checks", repo, root, json, since, bead, rank=rank, stage=stage, limit=limit)
+
+
+@stats_app.command(name="gate")
+def stats_gate(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+    limit: int = typer.Option(30, "--limit", help="Rows per table"),
+) -> None:
+    """Landing-gate time per command."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("gate", repo, root, json, since, bead, limit=limit)
+
+
+@stats_app.command(name="stops")
+def stats_stops(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+) -> None:
+    """Scheduler downtime by reason and the idle-time attribution."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("stops", repo, root, json, since, bead)
+
+
+@stats_app.command(name="models")
+def stats_models(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+) -> None:
+    """Calls, duration, tokens, cost, bounce and rework rate per role, model and effort."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("models", repo, root, json, since, bead)
+
+
+@stats_app.command(name="waste")
+def stats_waste(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: str = StatsSince,
+    bead: Optional[str] = StatsBead,
+    json: bool = StatsJson,
+) -> None:
+    """Extra iterations, cancelled and redone runs, needs-human stops by cause
+    with time parked, and the false-alarm rate."""
+    from alloy.stats_cli import stats_impl
+
+    stats_impl("waste", repo, root, json, since, bead)
+
+
+@stats_app.command(name="backfill")
+def stats_backfill(
+    repo: Optional[Path] = RepoOption,
+    root: Optional[Path] = RootOption,
+    since: Optional[str] = typer.Option(None, "--since", help="Only runs started since (default: all)"),
+    json: bool = StatsJson,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count what would be written; write nothing"),
+) -> None:
+    """Best-effort history: check_runs from logs/<run>/check-*.log and
+    lifecycle rows from scheduler.log, marked source='backfill', estimated=1.
+    Idempotent: replaces earlier backfill rows, never touches live ones."""
+    from alloy.stats_backfill import backfill
+
+    paths = AlloyPaths.resolve(root, project=repo)
+    try:
+        start = parse_since(since) if since else None
+    except ValueError as exc:
+        _fail(str(exc))
+        return
+    summary = backfill(paths, repo=Path(repo or Path.cwd()).resolve(), since=start, dry_run=dry_run)
+    if json:
+        _emit(summary, True)
+        return
+    for key, value in summary.items():
+        console.print(f"{key}: {value}")
 
 
 manager_app = typer.Typer(help="Track manager focus, promises and owner questions.", no_args_is_help=True)

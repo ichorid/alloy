@@ -25,6 +25,18 @@ from alloy import beads as bd
 from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError, RunResult
 from alloy.events import EVENT_STALLED
+from alloy.lifecycle import (
+    IDLE_BD_UNAVAILABLE,
+    IDLE_HOLD,
+    IDLE_IDLE,
+    IDLE_NO_READY,
+    IDLE_REFUSED,
+    IDLE_RESUME_REFUSED,
+    IDLE_SLOT_BUSY,
+    IDLE_STOPPING,
+    LifecycleRecorder,
+    hold_kind,
+)
 from alloy.memory_embed import last_review_date
 from alloy.memory_schedule import (
     MEMORY_REVIEW_RECIPE,
@@ -120,6 +132,11 @@ class Scheduler:
     at most every UPSTREAM_REREAD_SECONDS, not once per ready bead."""
     _park_failed: set[str] = field(default_factory=set, init=False)
     memory_skip_reason: str | None = field(default=None, init=False)
+    start_reason: str | None = None
+    """`alloy start --why`: recorded on the `start` lifecycle event."""
+    _lifecycle: LifecycleRecorder | None = field(default=None, init=False)
+    _idle_why: str | None = field(default=None, init=False)
+    """Why the last tick started nothing (statistics only; see _record_idle)."""
     """Why the last tick that reached memory maintenance did not run it; None
     after a tick that ran it (alloy-cgf.7: measure starvation first)."""
 
@@ -131,8 +148,11 @@ class Scheduler:
 
     async def serve(self) -> None:
         self._write_pidfile()
+        previous_session = read_session(self.engine.paths) if hasattr(self.engine, "paths") else None
         self._write_session()
         self._install_signal_handlers()
+        self._start_lifecycle(previous_session)
+        error: BaseException | None = None
         log.info(
             "scheduler up (pid %d, poll %.0fs, repo %s, alloy %s)",
             os.getpid(),
@@ -145,6 +165,7 @@ class Scheduler:
         try:
             await self.recover()
             while not self._stopping:
+                self._idle_why = None
                 try:
                     started = await self.tick()
                 except bd.BeadsError as exc:
@@ -155,15 +176,23 @@ class Scheduler:
                     if self.once:
                         raise
                     log.warning("tick skipped, bd unavailable: %s", exc)
+                    self._record_idle(False, bd_error=str(exc))
                     await self._sleep(self.poll_seconds)
                     continue
+                self._record_idle(started)
                 if self.once:
                     return
                 if not started:
                     await self._sleep(self.poll_seconds)
+        except BaseException as exc:
+            if not isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+                error = exc
+            raise
         finally:
             if watcher is not None:
                 watcher.cancel()
+            if self._lifecycle is not None:
+                self._lifecycle.stopped(error=error, once=self.once)
             self._finish_session()
             self._remove_pidfile()
             log.info("scheduler down")
@@ -298,6 +327,7 @@ class Scheduler:
         self._drain_outbox()
         self._resolve_stuck_claims()
         if len(self._running()) >= self.concurrency:
+            self._idle_why = IDLE_SLOT_BUSY
             return False
         # A run whose process died mid-session (or a stuck claim the sweep
         # above just promoted) is adopted here, not only at startup: nothing
@@ -311,6 +341,7 @@ class Scheduler:
                 continue
             adopted = await self._adopt(record)
             if adopted is None:
+                self._idle_why = IDLE_STOPPING
                 return False
             if adopted:
                 return True
@@ -325,6 +356,7 @@ class Scheduler:
         with self._beads_snapshot():
             bead = self.next_task()
         if bead is None or self._dirty_checkout_holds(bead):
+            self._idle_why = IDLE_HOLD if self._hold is not None else IDLE_NO_READY
             return False
         return await self._run_picked(bead)
 
@@ -371,6 +403,7 @@ class Scheduler:
             return True
         except EngineError as exc:
             log.warning("%s refused: %s", bead.id, exc)
+            self._idle_why = IDLE_REFUSED
             return False
         except Exception:
             log.exception("%s failed", bead.id)
@@ -406,6 +439,7 @@ class Scheduler:
         except EngineError as exc:
             log.warning("%s could not be resumed: %s", bead_id, exc)
             self.engine.store.update_run(record["run_id"], retry_at=None)
+            self._idle_why = IDLE_RESUME_REFUSED
             return False
         except Exception:
             log.exception("%s failed after auto-resume", bead_id)
@@ -420,6 +454,8 @@ class Scheduler:
         resume_instructions: str = "",
     ):
         """Run one bead as a task we can cancel from a signal handler."""
+        if self._lifecycle is not None:
+            self._lifecycle.note(None)  # dispatching: any idle interval ends here
         coro = (
             self.engine.resume(bead_id, resume_instructions)
             if resume
@@ -1017,6 +1053,41 @@ class Scheduler:
         self._current.cancel()
         return True
 
+    def _on_stop_signal(self, sig: signal.Signals) -> None:
+        """SIGINT/SIGTERM: recorded for the lifecycle statistics, then `stop`."""
+        if self._lifecycle is not None:
+            self._lifecycle.signal(signal.Signals(sig).name)
+        self.stop()
+
+    def _start_lifecycle(self, previous_session: dict | None) -> None:
+        """Statistics only (alloy.lifecycle): never fatal."""
+        store = getattr(self.engine, "store", None)
+        if store is None:
+            return
+        try:
+            self._lifecycle = LifecycleRecorder(store=store, repo=str(self.engine.repo), clock=self.clock)
+            self._lifecycle.started(
+                reason=self.start_reason,
+                previous_session=previous_session,
+                detail={"alloy": alloy_commit(), "poll_seconds": self.poll_seconds, "once": self.once},
+            )
+        except Exception:
+            log.warning("could not record the scheduler start", exc_info=True)
+
+    def _record_idle(self, started: bool, *, bd_error: str | None = None) -> None:
+        """Attribute the coming poll interval (statistics only)."""
+        if self._lifecycle is None:
+            return
+        if started:
+            self._lifecycle.note(None)
+        elif bd_error is not None:
+            self._lifecycle.note((IDLE_IDLE, IDLE_BD_UNAVAILABLE, None, bd_error))
+        elif self._idle_why == IDLE_HOLD and self._hold is not None:
+            holder, why = self._hold
+            self._lifecycle.note((IDLE_HOLD, hold_kind(holder, why), holder, why))
+        else:
+            self._lifecycle.note((IDLE_IDLE, self._idle_why or IDLE_NO_READY, None, ""))
+
     def _on_cancel_signal(self) -> None:
         """SIGUSR1 from `alloy cancel`: the bead to cancel is in scheduler_cancel."""
         path = self.engine.paths.scheduler_cancel
@@ -1037,7 +1108,7 @@ class Scheduler:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError, ValueError):
-                loop.add_signal_handler(sig, self.stop)
+                loop.add_signal_handler(sig, self._on_stop_signal, sig)
         with contextlib.suppress(NotImplementedError, ValueError, AttributeError):
             loop.add_signal_handler(signal.SIGUSR1, self._on_cancel_signal)
 
@@ -1258,6 +1329,7 @@ def spawn_detached(
     log_file: Path | None = None,
     stall_minutes: float = DEFAULT_STALL_MINUTES,
     recipe: str | None = None,
+    why: str | None = None,
 ) -> int:
     """Start `alloy start --foreground` as a background process.
 
@@ -1279,6 +1351,8 @@ def spawn_detached(
     ]
     if recipe:
         argv += ["--recipe", recipe]
+    if why:
+        argv += ["--why", why]
     if root:
         argv += ["--root", str(root)]
     if log_file is not None:
