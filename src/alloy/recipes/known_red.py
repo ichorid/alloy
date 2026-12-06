@@ -40,6 +40,7 @@ from typing import Any, Iterable
 
 from alloy import verify
 from alloy.check_stats import STAGE_KNOWN_RED
+from alloy.lanes import with_lane
 from alloy.models import CheckRequest, CheckResult, clip, utcnow
 from alloy.recipes.role_prompts import log
 
@@ -408,7 +409,7 @@ def file_outside_bugs(ctx, found: dict[str, str], result: CheckResult) -> list[s
                 claim=False,
                 discovered_from=ctx.bead.id,
                 priority=3,
-                labels=[LABEL_BUG],
+                labels=with_lane([LABEL_BUG], ctx.bead),
                 metadata=metadata,
             )
         except Exception:

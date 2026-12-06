@@ -9,6 +9,7 @@ from langgraph.types import Send, interrupt
 
 from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERED_IN_RUN, META_REFINED
 from alloy.config import RoleSpec
+from alloy.lanes import with_lane
 from alloy.memory_lock import MemoryLockUnavailable, memory_write_lock
 from alloy.memory_meta import make_lesson_meta, update_lesson_meta
 from alloy.memory_retrieval import retrieved_keys as lesson_keys
@@ -855,7 +856,7 @@ def _make_node__file_bug(ctx):
         if ctx.beads is None:
             return "(unfiled)"
         severity = verdict.severity
-        labels = [LABEL_BUG] + ([LABEL_HUMAN] if severity == "needs-human" else [])
+        labels = with_lane([LABEL_BUG] + ([LABEL_HUMAN] if severity == "needs-human" else []), ctx.bead)
         # No alloy_recipe copied from the parent: a pinned recipe outranks the
         # scheduler's --recipe and alloy:default:recipe, and dispatch stamps
         # one on every parent, so a one-line bug found by a tdd-loop run was
@@ -1023,7 +1024,7 @@ def _file_follow_up(ctx, request: str) -> str | None:
             acceptance=request,
             discovered_from=ctx.bead.id,
             priority=3,
-            labels=[LABEL_BUG],
+            labels=with_lane([LABEL_BUG], ctx.bead),
             metadata={META_DISCOVERED_IN_RUN: ctx.run_id},
             claim=False,
         )
