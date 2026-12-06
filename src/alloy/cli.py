@@ -85,6 +85,7 @@ from alloy.runners import BUILTIN, RunnerRegistry
 from alloy.runners.base import AGENT_ENV, MANAGER_AGENT
 from alloy.scheduler import (
     DEFAULT_STALL_MINUTES,
+    EXIT_SCHEDULER_BUSY,
     Scheduler,
     SchedulerBusy,
     read_pid,
@@ -548,7 +549,8 @@ def start(
     try:
         asyncio.run(scheduler.serve())
     except SchedulerBusy as exc:
-        _fail(str(exc))
+        err.print(f"[red]error:[/red] {exc}")
+        raise typer.Exit(EXIT_SCHEDULER_BUSY)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
 

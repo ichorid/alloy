@@ -24,7 +24,7 @@ from typing import Callable
 from alloy import beads as bd
 from alloy import lanes
 from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
-from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError, RunResult
+from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError
 from alloy.events import EVENT_STALLED
 from alloy.lifecycle import (
     IDLE_BD_UNAVAILABLE,
@@ -52,7 +52,6 @@ from alloy.memory_schedule import (
 from alloy.models import (
     DEFAULT_RECIPE_KEY,
     EMBED_STALE_KEY,
-    Outcome,
     ProjectMemory,
     utcnow,
 )
@@ -87,6 +86,13 @@ log = logging.getLogger("alloy.scheduler")
 
 class SchedulerBusy(RuntimeError):
     pass
+
+
+EXIT_SCHEDULER_BUSY = 75
+"""Exit code of `alloy start --foreground` when this root's scheduler is
+already running (EX_TEMPFAIL). Distinct from 1 so a supervisor
+(scripts/alloy-scheduler@.service, `RestartPreventExitStatus=75`) does not
+restart a second scheduler against the pid file forever."""
 
 
 class RunCancelled(Exception):

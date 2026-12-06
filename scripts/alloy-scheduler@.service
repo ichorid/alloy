@@ -1,0 +1,50 @@
+# Alloy scheduler restart watchdog -- a systemd *user* unit template.
+#
+# Not installed by anything. The instance name is the systemd-escaped path of
+# the repository the scheduler serves:
+#
+#   cp scripts/alloy-scheduler@.service ~/.config/systemd/user/
+#   # edit ExecStart below: the absolute path of your `alloy` (venv) binary
+#   systemctl --user daemon-reload
+#   systemctl --user start "alloy-scheduler@$(systemd-escape --path ~/src/project).service"
+#
+# Contract (docs/downtime-analysis-2026-12.md, "Restart watchdog contract"):
+# - restarted after an unexpected death: a non-zero exit (an exception in
+#   `serve`) or a signal it did not handle (SIGKILL, the OOM killer);
+# - NOT restarted after a clean stop: `alloy stop` / `systemctl --user stop`
+#   send SIGTERM, the scheduler finishes (or with --now cancels) its run and
+#   exits 0;
+# - NOT restarted when the root already has a scheduler: `alloy start
+#   --foreground` exits 75 then (alloy.scheduler.EXIT_SCHEDULER_BUSY);
+# - gives up after 5 failed starts in 30 minutes (`systemctl --user status`
+#   then shows it failed), so a broken recipe or a missing `bd` does not spin.
+# Under this unit, start and restart the scheduler with systemctl, not with a
+# detached `alloy start` (that one would run outside the unit, unsupervised).
+# A second lane: add `--root <checkout>/.alloy --lane <name>` in a copy of
+# this unit (or a drop-in) for that checkout.
+
+[Unit]
+Description=Alloy scheduler for %f
+Documentation=file://%f/.alloy/scheduler.log
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%f
+# Edit: the absolute path of the alloy entry point (e.g. <alloy>/.venv/bin/alloy).
+ExecStart=%h/MY_SRC/alloy/.venv/bin/alloy start --foreground --repo %f --why "watchdog: systemd start"
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=75
+SuccessExitStatus=0
+# A stop waits for the current run like `alloy stop` does; never SIGKILL a landing.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+Slice=alloy.slice
+StandardOutput=append:%f/.alloy/scheduler.log
+StandardError=append:%f/.alloy/scheduler.log
+
+[Install]
+WantedBy=default.target
