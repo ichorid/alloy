@@ -16,16 +16,19 @@ from dataclasses import replace
 
 import pytest
 from conftest import bd_create
+from support import make_bead, make_harness
 from test_fast_track import done_entry, run_check_entry
-from test_landing_gate import GATE_CMD, GATE_FILE, GREEN_GATED_FAST_TRACK, gate, harness_for
+from test_landing_gate import GATE_CMD, GATE_FILE, GREEN_GATED_FAST_TRACK, PROBE, gate, harness_for
 from typer.testing import CliRunner
 
-from alloy import gate_batch
+from alloy import gate_batch, gate_plan
+from alloy import gate_policy as gp
 from alloy.cli import EXIT_GATE_PENDING
 from alloy.cli import app as cli_app
 from alloy.config import BUILTIN_RECIPE_DIR, ConfigError, GateBatchSpec, RecipeConfig, load_recipe
 from alloy.engine import Engine
 from alloy.scheduler import Scheduler
+from alloy.store import Store
 
 BUILTIN_TDD_LOOP = BUILTIN_RECIPE_DIR / "tdd-loop.yaml"
 BROKEN_CHECK = "! grep -rq BROKEN mypkg"
@@ -177,7 +180,7 @@ def test_due_after_batch_size_landings_or_an_empty_queue(engine):
     assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None
     assert "queue empty" in gate_batch.due(engine.store, engine.repo, queue_empty=True)
     _land(engine, "two", {"mypkg/b.py": "B = 1\n"})
-    assert "batch_size 2" in gate_batch.due(engine.store, engine.repo, queue_empty=False)
+    assert "group cap 2" in gate_batch.due(engine.store, engine.repo, queue_empty=False)
 
 
 async def test_a_green_batch_gate_clears_every_landing_and_moves_the_green_ref(engine):
@@ -190,7 +193,7 @@ async def test_a_green_batch_gate_clears_every_landing_and_moves_the_green_ref(e
     assert summary["result"] == "green" and summary["landings"] == beads
     assert gate_batch.open_rows(engine.store, engine.repo) == []
     assert _git(engine.repo, "rev-parse", gate_batch.GREEN_REF) == head
-    assert engine.beads.show(beads[0]).metadata[gate_batch.META_GATE] == "green"
+    assert engine.beads.show(beads[0]).metadata[gate_batch.META_GATE_STATE] == "green"
     with engine.store.connect() as conn:
         rows = conn.execute("SELECT stage, outcome FROM check_runs WHERE stage = 'batch-gate'").fetchall()
     assert [tuple(r) for r in rows] == [("batch-gate", "pass")], "the batch gate ran once, for three landings"
@@ -210,7 +213,7 @@ async def test_a_red_batch_bisects_to_the_culprit_reopens_it_and_holds_the_rest(
     assert _git(engine.repo, "rev-parse", "HEAD") == head
     assert _git(engine.repo, "symbolic-ref", "--short", "HEAD") == "main", "the bisect checked the branch out again"
     reopened = engine.beads.show(culprit)
-    assert reopened.status == "open" and reopened.metadata[gate_batch.META_GATE] == "red"
+    assert reopened.status == "open" and reopened.metadata[gate_batch.META_GATE_STATE] == "red"
     assert [r["bead_id"] for r in gate_batch.open_rows(engine.store, engine.repo)] == [first, culprit, third]
     assert gate_batch.holder(engine.store, engine.repo, culprit) is None
     held = gate_batch.holder(engine.store, engine.repo, later)
@@ -338,7 +341,7 @@ async def test_a_batched_run_commits_with_the_trailer_and_records_its_landing(
     assert row["bead_id"] == bead_id and row["sha"] == _git(beads_project, "rev-parse", "HEAD")
     assert row["state"] == "pending" and "mypkg/__init__.py" in row["paths"]
     bead = engine.beads.show(bead_id)
-    assert bead.status == "closed" and bead.metadata[gate_batch.META_GATE] == "pending"
+    assert bead.status == "closed" and bead.metadata[gate_batch.META_GATE_STATE] == "pending"
 
 
 async def test_without_batching_a_run_records_nothing(beads_project, alloy_home, fake_harnesses, monkeypatch):
@@ -377,3 +380,477 @@ def test_a_reopened_culprit_that_is_an_epic_child_dispatches_again(engine, beads
 
     gate_batch._set_status(store, engine.repo, gate_batch.RED, culprit=child, detail="red")
     assert not scheduler._epic_dispatch_blocked(child), "except as the red gate batch's culprit"
+
+
+# == marked mode: landing groups by judgement ===========================================
+
+MARKED = GateBatchSpec(enabled=True, mode="marked")
+
+
+def _bd(repo, *args):
+    return subprocess.run(["bd", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+
+def test_marked_mode_parses_off_by_default_and_every_threshold_is_configurable():
+    assert GateBatchSpec().marked is False
+    spec = GateBatchSpec.parse(
+        {
+            "mode": "marked",
+            "max_group": 5,
+            "chain_cap": 3,
+            "max_packages": 2,
+            "max_files": 9,
+            "small_files": 2,
+            "p_fail_high": 0.5,
+            "foundation_paths": ["design_system/**"],
+            "wire_paths": "api/**",
+            "defer_complexity": ["simple"],
+            "package_roots": ["packages"],
+            "neutral_paths": [],
+        }
+    )
+    assert spec.enabled and spec.marked and spec.group_cap == 5 and spec.chain_cap == 3
+    assert (spec.max_packages, spec.max_files, spec.small_files, spec.p_fail_high) == (2, 9, 2, 0.5)
+    assert spec.foundation_paths == ("design_system/**",) and spec.wire_paths == ("api/**",)
+    assert GateBatchSpec.parse({"enabled": True}).mode == "count", "the N-count mode stays the default mode"
+    for bad in (
+        {"mode": "smart"},
+        {"mode": "marked", "enabled": False},
+        {"mode": "marked", "max_group": 0},
+        {"p_fail_high": 2},
+    ):
+        with pytest.raises(ConfigError):
+            GateBatchSpec.parse(bad)
+
+
+def _decide(
+    *,
+    mark="auto",
+    paths=("mypkg/a.py",),
+    complexity="simple",
+    p_fail=None,
+    pending=0,
+    chain_pending=0,
+    place=gp.Place(),
+    spec=MARKED,
+):
+    return gp.decide(
+        spec,
+        mark=mark,
+        diff=gp.shape(spec, paths),
+        complexity=complexity,
+        p_fail=p_fail,
+        pending=pending,
+        chain_pending=chain_pending,
+        place=place,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "action", "rule"),
+    [
+        ({}, "defer", "small"),
+        ({"complexity": "complex"}, "gate-now", "default"),
+        ({"complexity": None}, "gate-now", "default"),
+        ({"paths": [f"mypkg/m{i}.py" for i in range(5)]}, "gate-now", "default"),
+        ({"paths": ["packages/a/x.py", "packages/b/y.py"]}, "gate-now", "default"),
+        ({"paths": ["mypkg/a.py", "docs/plan.md", "README.md"]}, "defer", "small"),
+        ({"paths": ["db/migrations/0001.sql"]}, "gate-now", "foundation"),
+        ({"paths": ["packages/client/pubspec.yaml"]}, "gate-now", "foundation"),
+        ({"paths": ["api/schema.graphql"]}, "gate-now", "wire"),
+        ({"paths": [f"p{i}/x.py" for i in range(4)]}, "gate-now", "wide"),
+        ({"paths": [f"mypkg/m{i}.py" for i in range(16)]}, "gate-now", "wide"),
+        ({"p_fail": 0.4}, "gate-now", "p-fail"),
+        ({"p_fail": 0.1}, "defer", "small"),
+        ({"mark": "here"}, "gate-now", "marked-here"),
+        ({"mark": "defer", "paths": ["db/migrations/1.sql"]}, "defer", "marked-defer"),
+        ({"mark": "defer", "pending": 6}, "gate-now", "cap"),
+        ({"pending": 6}, "gate-now", "cap"),
+        ({"mark": "defer", "place": gp.Place(epic="e", epic_completing=True)}, "gate-now", "epic-complete"),
+        ({"complexity": "complex", "place": gp.Place(epic="e", has_next=True)}, "defer", "chain"),
+        ({"place": gp.Place(epic="e", has_next=True), "chain_pending": 4}, "gate-now", "chain-cap"),
+        ({"complexity": "complex", "place": gp.Place(epic="e", after_pending=True)}, "gate-now", "chain-end"),
+        ({"paths": ["db/migrations/1.sql"], "place": gp.Place(epic="e", has_next=True)}, "gate-now", "foundation"),
+    ],
+)
+def test_the_auto_policy_rules(kwargs, action, rule):
+    decision = _decide(**kwargs)
+    assert (decision.action, decision.rule) == (action, rule), decision.reason
+
+
+def test_unknown_marks_are_auto_and_packages_group_by_root():
+    assert gp.mark_of({"alloy_gate": "HERE"}) == "here"
+    assert gp.mark_of({"alloy_gate": "later"}) == gp.mark_of(None) == "auto"
+    roots = MARKED.package_roots
+    assert gp.package_of("packages/client/lib/a.dart", roots) == "packages/client"
+    assert gp.package_of("scripts/run_tests.sh", roots) == "scripts"
+    assert gp.package_of("pubspec.yaml", roots) == "."
+
+
+def _epic_with_chain(repo):
+    from test_scheduler import _create_epic, _create_epic_child
+
+    epic = _create_epic(repo, "epic")
+    first = _create_epic_child(repo, "first", epic, alloy_recipe="tdd-loop", alloy_complexity="simple")
+    second = _create_epic_child(repo, "second", epic, alloy_recipe="tdd-loop", alloy_complexity="simple")
+    third = _create_epic_child(repo, "third", epic, alloy_recipe="tdd-loop", alloy_complexity="simple")
+    _bd(repo, "dep", "add", second, first)
+    _bd(repo, "dep", "add", third, second)
+    return epic, first, second, third
+
+
+def test_the_bead_graph_places_a_bead_in_its_epic_chain(beads_project):
+    epic, first, second, third = _epic_with_chain(beads_project)
+    other_lane = bd_create(beads_project, "unrelated", alloy_recipe="tdd-loop")
+    graph = gp.BeadGraph.load(engine_beads := Engine.open(beads_project, beads_project / ".alloy-home").beads)
+
+    assert graph.epic(second) == epic and graph.blockers(second) == [first] and graph.dependents(first) == [second]
+    head = gp.place_of(graph, first, [])
+    assert head.has_next and not head.after_pending and not head.epic_completing
+    middle = gp.place_of(graph, second, [first])
+    assert middle.has_next and middle.after_pending
+    assert gp.place_of(graph, other_lane, []) == gp.Place(), "no epic, no chain"
+    assert "unreadable" in gp.place_of(None, first, []).note
+
+    engine_beads.close(first)
+    engine_beads.close(second)
+    end = gp.place_of(gp.BeadGraph.load(engine_beads), third, [first, second])
+    assert end.after_pending and not end.has_next and end.epic_completing, "the last open bead of its epic"
+
+    _bd(beads_project, "label", "add", third, "lane:client")
+    assert not gp.place_of(gp.BeadGraph.load(engine_beads), third, [second]).after_pending, "another lane"
+
+
+# -- marked mode in the landing gate node ---------------------------------------------
+
+
+def _marked_fast_track(gate_cmd=GATE_CMD, **batching):
+    config = load_recipe("fast-track")
+    spec = replace(MARKED, **batching)
+    return replace(config, landing_gate=gate(["mypkg/**"], cmd=gate_cmd), gate_batching=spec)
+
+
+def _marked_harness(project, alloy_home, store, *, gate_cmd=GATE_CMD, **metadata):
+    bead = make_bead(metadata={"alloy_recipe": "fast-track", **metadata})
+    return make_harness(
+        project, alloy_home, bead=bead, config=_marked_fast_track(gate_cmd), recipe_name="fast-track", store=store
+    )
+
+
+def _decisions(store):
+    with store.connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM gate_decisions ORDER BY id").fetchall()]
+
+
+async def test_marked_a_small_simple_landing_defers_and_records_its_decision(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    store = Store(alloy_home / "alloy.db")
+    final = await _marked_harness(project, alloy_home, store, alloy_complexity="simple").start()
+
+    assert final["outcome"] == "done"
+    assert all(c["command"] != GATE_CMD for c in final["checks"]), "deferred: the (red) gate never ran"
+    pending = final["gate_pending"]
+    assert pending["deferred"] and not pending["gate_request"] and pending["rule"] == "small"
+    assert any("gate decision defer (small)" in line for line in final["journal"])
+    [row] = _decisions(store)
+    assert (row["mode"], row["mark"], row["action"], row["rule"], row["group_size"]) == (
+        "marked",
+        "auto",
+        "defer",
+        "small",
+        1,
+    )
+    assert row["files"] == 1 and row["packages"] == 1
+
+
+async def test_marked_gate_now_with_nothing_pending_runs_its_own_gate(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    store = Store(alloy_home / "alloy.db")
+    final = await _marked_harness(project, alloy_home, store, gate_cmd=PROBE, alloy_complexity="complex").start()
+
+    assert final["outcome"] == "done"
+    assert any(c["command"] == PROBE and c["purpose"] == "package suite" for c in final["checks"]), "own gate ran"
+    assert final.get("gate_pending") is None, "a group of one: no landing row"
+    [row] = _decisions(store)
+    assert (row["action"], row["rule"]) == ("own-gate", "default")
+
+
+async def test_marked_here_with_pending_landings_lands_and_requests_the_group_gate(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    store = Store(alloy_home / "alloy.db")
+    gate_batch.record_landing(
+        store,
+        None,
+        repo=project,
+        bead_id="t-0",
+        run_id="r0",
+        sha="0" * 40,
+        paths=["mypkg/z.py"],
+        recipe="fast-track",
+        batch_size=7,
+        deferred=True,
+        rule="small",
+    )
+    final = await _marked_harness(project, alloy_home, store, alloy_gate="here").start()
+
+    pending = final["gate_pending"]
+    assert pending["deferred"] and pending["gate_request"] and pending["rule"] == "marked-here"
+    assert all(c["command"] != GATE_CMD for c in final["checks"]), "the group's gate runs after the landing"
+    [row] = _decisions(store)
+    assert (row["mark"], row["action"], row["group_size"]) == ("here", "gate-now", 2)
+
+
+async def test_marked_cap_overrides_a_defer_mark(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    store = Store(alloy_home / "alloy.db")
+    for i in range(6):
+        gate_batch.record_landing(
+            store,
+            None,
+            repo=project,
+            bead_id=f"t-p{i}",
+            run_id=f"r{i}",
+            sha="0" * 40,
+            paths=["mypkg/z.py"],
+            recipe="fast-track",
+            batch_size=7,
+            deferred=True,
+        )
+    final = await _marked_harness(project, alloy_home, store, alloy_gate="defer").start()
+
+    assert final["gate_pending"]["gate_request"] and final["gate_pending"]["rule"] == "cap"
+
+
+async def test_marked_a_gate_always_path_wins_over_a_defer_mark(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    store = Store(alloy_home / "alloy.db")
+    config = replace(_marked_fast_track(PROBE), gate_batching=replace(MARKED, gate_always=("mypkg/**",)))
+    bead = make_bead(metadata={"alloy_recipe": "fast-track", "alloy_gate": "defer"})
+    harness = make_harness(project, alloy_home, bead=bead, config=config, recipe_name="fast-track", store=store)
+    final = await harness.start()
+
+    assert any(c["command"] == PROBE and c["purpose"] == "package suite" for c in final["checks"]), "own gate ran"
+    assert final.get("gate_pending") is None
+
+
+# -- the group lifecycle: requests, the cap and the queue -------------------------------
+
+
+def _marked_recipe(project, check=BROKEN_CHECK):
+    import yaml
+
+    raw = yaml.safe_load(BUILTIN_TDD_LOOP.read_text(encoding="utf-8"))
+    raw.update(
+        {
+            "name": "marky",
+            "graph": "tdd-loop",
+            "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": check, "purpose": "package suite"}]}],
+            "gate_batching": {"mode": "marked", "max_group": 7},
+        }
+    )
+    recipes = project / ".alloy" / "recipes"
+    recipes.mkdir(parents=True, exist_ok=True)
+    (recipes / "marky.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return "marky"
+
+
+def _land_marked(engine, title, files, **fields):
+    repo = engine.repo
+    bead = bd_create(repo, title, alloy_recipe="marky")
+    for path, text in files.items():
+        (repo / path).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", f"{bead}: {title}\n\nAlloy-Gate: pending")
+    engine.beads.close(bead)
+    gate_batch.record_landing(
+        engine.store,
+        engine.beads,
+        repo=repo,
+        bead_id=bead,
+        run_id=f"run-{bead}",
+        sha=_git(repo, "rev-parse", "HEAD"),
+        paths=list(files),
+        recipe="marky",
+        batch_size=7,
+        deferred=True,
+        **fields,
+    )
+    return bead
+
+
+async def test_a_gate_request_runs_the_group_gate_at_once_and_covers_every_pending_landing(engine):
+    _marked_recipe(engine.repo, check="test -f mypkg/a.py")
+    first = _land_marked(engine, "small one", {"mypkg/a.py": "A = 1\n"}, rule="small", est_gate_s=120.0)
+    assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None, "deferred: the group stays open"
+    here = _land_marked(
+        engine, "the here bead", {"mypkg/b.py": "B = 1\n"}, gate_request=True, rule="marked-here", est_gate_s=100.0
+    )
+    assert f"gate requested by {here}" in gate_batch.due(engine.store, engine.repo, queue_empty=False)
+
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+    assert await scheduler.tick() is True
+    assert gate_batch.open_rows(engine.store, engine.repo) == []
+    assert engine.beads.show(first).metadata[gate_batch.META_GATE_STATE] == "green"
+    with engine.store.connect() as conn:
+        [run] = [dict(r) for r in conn.execute("SELECT * FROM gate_batch_runs").fetchall()]
+    assert run["landings"] == 2 and run["result"] == "green" and "gate requested" in run["reason"]
+
+
+def test_the_group_cap_and_an_empty_queue_are_safety_nets_in_marked_mode(engine):
+    _marked_recipe(engine.repo)
+    for i in range(6):
+        _land_marked(engine, f"d{i}", {f"mypkg/m{i}.py": f"X = {i}\n"})
+    assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None
+    assert "queue empty" in gate_batch.due(engine.store, engine.repo, queue_empty=True)
+    _land_marked(engine, "d6", {"mypkg/m6.py": "X = 6\n"})
+    assert "group cap 7" in gate_batch.due(engine.store, engine.repo, queue_empty=False)
+
+
+def test_an_explicit_request_before_a_push_and_its_cli(engine):
+    _marked_recipe(engine.repo)
+    root = str(engine.paths.root)
+    result = CliRunner().invoke(cli_app, ["gate", "request", "--repo", str(engine.repo), "--root", root])
+    assert result.exit_code != 0, "--why is required"
+    result = CliRunner().invoke(
+        cli_app, ["gate", "request", "--why", "push: release", "--repo", str(engine.repo), "--root", root]
+    )
+    assert result.exit_code == 0 and "0 open landing" in result.stdout
+    assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None
+    assert gate_batch.status(engine.store, engine.repo).get("request") is None, "nothing pending: the request is done"
+
+    _land_marked(engine, "d0", {"mypkg/a.py": "A = 1\n"})
+    assert gate_batch.request(engine.store, engine.repo, "lane merge: client") == 1
+    assert "requested (lane merge: client)" in gate_batch.due(engine.store, engine.repo, queue_empty=False)
+    gate_batch.clear(engine.store, engine.beads, engine.repo, "test")
+    assert gate_batch.status(engine.store, engine.repo).get("request") is None
+
+
+async def test_a_red_group_still_bisects_and_reopens_in_marked_mode(engine):
+    _marked_recipe(engine.repo)
+    _land_marked(engine, "fine", {"mypkg/a.py": "A = 1\n"})
+    culprit = _land_marked(engine, "breaks", {"mypkg/b.py": "BROKEN = 1\n"}, gate_request=True)
+    summary = await gate_batch.run_batch_gate(engine, reason="test")
+    assert summary["result"] == "red" and summary["culprit"] == culprit
+    assert engine.beads.show(culprit).status == "open"
+    with engine.store.connect() as conn:
+        [run] = [dict(r) for r in conn.execute("SELECT * FROM gate_batch_runs").fetchall()]
+    assert run["result"] == "red" and run["culprit"] == culprit
+
+
+async def test_marked_engine_landing_row_carries_the_decision(engine, beads_project, fake_harnesses, monkeypatch):
+    config = _marked_fast_track()
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    bead_id = bd_create(beads_project, "add slugify", alloy_recipe="fast-track", alloy_complexity="simple")
+
+    assert (await engine.run(bead_id)).outcome == "done", [d["reason"] for d in _decisions(engine.store)]
+    [row] = gate_batch.open_rows(engine.store, engine.repo)
+    assert (row["bead_id"], row["rule"], row["gate_request"], row["batch_size"]) == (bead_id, "small", 0, 7)
+    assert "Alloy-Gate: pending" in _git(beads_project, "log", "-1", "--format=%B")
+    assert engine.beads.show(bead_id).metadata.get(gp.META_GATE_MARK) is None, "the mark is never overwritten"
+
+
+# -- the planner ------------------------------------------------------------------------
+
+
+def test_named_paths_reads_repository_paths_from_bead_text(tmp_path):
+    (tmp_path / "packages" / "client").mkdir(parents=True)
+    (tmp_path / "scripts").mkdir()
+    text = (
+        "Fix `packages/client/lib/a.dart` and scripts/run_tests.sh (see docs/plans/x.md, https://x.org/a/b.py). "
+        "Use and/or lib/rel.dart."
+    )
+    assert gate_plan.named_paths(text, tmp_path) == ["packages/client/lib/a.dart", "scripts/run_tests.sh"]
+
+
+def test_gate_plan_proposes_chains_small_runs_and_singletons_and_apply_writes_marks(beads_project):
+    (beads_project / "mypkg").mkdir(exist_ok=True)
+    (beads_project / "db").mkdir(exist_ok=True)
+    epic, first, second, third = _epic_with_chain(beads_project)
+    small_a = bd_create(
+        beads_project, "typo in mypkg/a.py", priority=1, alloy_recipe="tdd-loop", alloy_complexity="simple"
+    )
+    small_b = bd_create(
+        beads_project, "rename in mypkg/b.py", priority=2, alloy_recipe="tdd-loop", alloy_complexity="medium"
+    )
+    found = bd_create(beads_project, "add db/migrations/0002.sql", alloy_recipe="tdd-loop")
+    unknown = bd_create(beads_project, "something vague", alloy_recipe="tdd-loop")
+    manual = bd_create(beads_project, "a human step", alloy_recipe="tdd-loop", alloy_manual="true")
+    beads = Engine.open(beads_project, beads_project / ".alloy-home").beads
+
+    result = gate_plan.plan(gp.BeadGraph.load(beads), GateBatchSpec(), repo=beads_project)
+    marks = {b["id"]: b["mark"] for g in result["groups"] for b in g["beads"]}
+    kinds = {g["kind"]: g for g in result["groups"]}
+    assert marks[first] == marks[second] == "defer" and marks[third] == "here", "a chain gates at its end"
+    assert kinds["chain"]["key"] == epic
+    assert (marks[small_a], marks[small_b]) == ("defer", "here"), "the last small fix in queue order gates"
+    assert marks[found] == "here" and "foundation" in kinds["here"]["reason"]
+    assert unknown in {b["id"] for b in result["auto"]} and manual not in marks
+    assert "no code paths named" in next(b["reason"] for b in result["auto"] if b["id"] == unknown)
+    assert all(b.metadata.get("alloy_gate") is None for b in [beads.show(first)]), "planning writes nothing"
+
+    capped = gate_plan.plan(gp.BeadGraph.load(beads), GateBatchSpec(chain_cap=2), repo=beads_project)
+    chain = [g for g in capped["groups"] if g["kind"] == "chain"]
+    assert [[b["mark"] for b in g["beads"]] for g in chain] == [["defer", "here"]], (
+        "chain_cap splits; a lone tail is auto"
+    )
+
+    written = gate_plan.apply(beads, result)
+    assert (first, "defer") in written and (third, "here") in written and (found, "here") in written
+    assert beads.show(first).metadata["alloy_gate"] == "defer"
+    assert gate_plan.apply(beads, gate_plan.plan(gp.BeadGraph.load(beads), GateBatchSpec(), repo=beads_project)) == []
+
+
+def test_gate_plan_cli_is_read_only_and_filters_by_lane(beads_project):
+    epic, first, second, third = _epic_with_chain(beads_project)
+    result = CliRunner().invoke(cli_app, ["gate", "plan", "--repo", str(beads_project)])
+    assert result.exit_code == 0, result.stdout
+    assert "ESTIMATED" in result.stdout and first in result.stdout
+    as_json = json.loads(CliRunner().invoke(cli_app, ["gate", "plan", "--json", "--repo", str(beads_project)]).stdout)
+    assert as_json["applied"] == [] and as_json["groups"][0]["kind"] == "chain"
+    other = json.loads(
+        CliRunner().invoke(cli_app, ["gate", "plan", "--json", "--lane", "client", "--repo", str(beads_project)]).stdout
+    )
+    assert other["beads"] == 0
+    assert (
+        Engine.open(beads_project, beads_project / ".alloy-home").beads.show(first).metadata.get("alloy_gate") is None
+    )
+
+
+# -- stats ------------------------------------------------------------------------------
+
+
+async def test_stats_gate_reports_group_sizes_decision_reasons_and_time_saved(engine):
+    from alloy.stats_command import build, load, resolve_since
+
+    _marked_recipe(engine.repo, check="test -f mypkg/a.py")
+    _land_marked(engine, "a", {"mypkg/a.py": "A = 1\n"}, rule="small", est_gate_s=1800.0)
+    _land_marked(engine, "b", {"mypkg/b.py": "B = 1\n"}, gate_request=True, rule="marked-here", est_gate_s=1800.0)
+    for rule, action in (("small", "defer"), ("marked-here", "gate-now"), ("default", "own-gate")):
+        gate_batch.record_decision(
+            engine.store,
+            repo=engine.repo,
+            run_id="r",
+            bead_id="t-x",
+            mode="marked",
+            mark="auto",
+            action=action,
+            rule=rule,
+            reason=rule,
+            files=1,
+            packages=1,
+            p_fail=None,
+            est_gate_s=None,
+            group_size=1,
+        )
+    await gate_batch.run_batch_gate(engine, reason="test")
+
+    data = load(engine.store.path, None, since=resolve_since("1d"))
+    report = build("gate", data)["batching"]
+    assert report["groups"] == 1 and report["group_size_max"] == 2 and report["results"] == {"green": 1}
+    assert {r["rule"]: r["decisions"] for r in report["rules"]} == {"small": 1, "marked-here": 1, "default": 1}
+    assert report["own_gates_skipped_h"] == 1.0 and report["saved_h"] <= 1.0 and report["saved_h"] > 0.9
+    result = CliRunner().invoke(
+        cli_app, ["stats", "gate", "--repo", str(engine.repo), "--root", str(engine.paths.root), "--since", "1d"]
+    )
+    assert result.exit_code == 0 and "gate batching: 1 group gate" in result.stdout
