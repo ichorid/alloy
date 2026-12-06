@@ -372,9 +372,7 @@ def _make_node_refine(ctx):
         if answer is default:
             return {"stage": "refine", "journal": [f"refine: no answer ({answer.reason}); criteria unchanged"]}
         journal = f"refine: {answer.decision}"
-        if (answer.decision == "refined" and answer.criteria) or (
-            answer.decision == "unchanged" and answer.evidence
-        ):
+        if (answer.decision == "refined" and answer.criteria) or (answer.decision == "unchanged" and answer.evidence):
             text = refined_acceptance(ctx.bead.acceptance_criteria, answer)
             ctx.bead = ctx.bead.model_copy(update={"acceptance_criteria": text})
             _best_effort(ctx, lambda beads: beads.set_acceptance(ctx.bead.id, text))

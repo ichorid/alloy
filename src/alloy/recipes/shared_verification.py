@@ -27,8 +27,8 @@ from alloy.models import (
 )
 from alloy.prompts import assemble
 from alloy.recipes.gate_policy import GATE_ONLY_REFUSAL, gate_only_commands, gate_only_note, is_gate_only
-from alloy.recipes.landing_gate import gate_checks
 from alloy.recipes.known_red import EVALUATOR_ADVICE, VERIFIER_ADVICE, excused_note, review_red_check
+from alloy.recipes.landing_gate import gate_checks
 from alloy.recipes.role_prompts import (
     _project_layer,
     _render_history,
@@ -516,6 +516,46 @@ more evidence but a run budget was spent -- the one "nothing is wrong, it
 just wants more checks" stop that a budget-stop auto-land may finish."""
 
 
+GATE_ONLY_AGAIN = "the verifier asked again only for gate-only suites; verification ends, the landing gate runs them"
+
+
+def _gate_only_end(state: TddState, iteration: int) -> dict[str, Any]:
+    """Told once that whole suites are gate-only, the verifier asked for
+    nothing else (`gate_only_streak` 2): its targeted checks are done. The
+    update that hands the evidence that did run to the acceptance gate
+    instead of parking the run; {} otherwise."""
+    if int(state.get("gate_only_streak", 0) or 0) < 2:
+        return {}
+    asked = gate_only_commands(_checks_of(state, iteration)[-4:])
+    return {
+        "gate_only_streak": 0,
+        "verifier_stop": VerifierAction(
+            action="stop",
+            reason="Alloy ended verification: the verifier asked again only for gate-only suites ("
+            + ", ".join(f"`{command}`" for command in asked)
+            + "); the landing gate runs them on the final tree",
+            remaining_risks=[],
+        ).model_dump(),
+    }
+
+
+def _gate_only_prompt_note(ctx: RunContext, changed: list[str]) -> str:
+    """The verifier prompt's gate-only paragraph, naming the landing-gate
+    commands this diff selects; "" for a recipe without gate_only."""
+    if not ctx.recipe.verification.gate_only:
+        return ""
+    return gate_only_note([spec.cmd for spec in gate_checks(ctx.recipe.landing_gate, changed)])
+
+
+def _gate_only_streak(state: TddState, requests: list, records: list, refused: int) -> int:
+    """Consecutive verifier actions made only of gate-only suites: the first
+    is answered (the refusal reaches the verifier's next prompt), a second in
+    a row ends verification (`_gate_only_end`); any check that ran resets it."""
+    if requests and refused == len(records):
+        return int(state.get("gate_only_streak", 0) or 0) + 1
+    return 0
+
+
 def _make_verifier_nodes(ctx):
 
     async def verifier_step(state: TddState) -> dict[str, Any]:
@@ -544,20 +584,9 @@ def _make_verifier_nodes(ctx):
             "verifier_stop": None,
         }
 
-        if int(state.get("gate_only_streak", 0) or 0) >= 2:
-            # Told once that whole suites are gate-only, the verifier asked for
-            # nothing else: its targeted checks are done. Hand the evidence that
-            # did run to the acceptance gate instead of parking the run.
-            asked = gate_only_commands(_checks_of(state, iteration)[-4:])
-            update["gate_only_streak"] = 0
-            update["verifier_stop"] = VerifierAction(
-                action="stop",
-                reason="Alloy ended verification: the verifier asked again only for gate-only suites ("
-                + ", ".join(f"`{command}`" for command in asked)
-                + "); the landing gate runs them on the final tree",
-                remaining_risks=[],
-            ).model_dump()
-            return update
+        gate_only_end = _gate_only_end(state, iteration)
+        if gate_only_end:
+            return {**update, **gate_only_end}
         if total >= allowed_total and _checks_of(state, iteration):
             # The run's check budget is spent, but this iteration has
             # evidence: let the acceptance gate read it instead of parking a
@@ -617,11 +646,7 @@ def _make_verifier_nodes(ctx):
             repo_root=ctx.worktree.path,
             pinned_checks=parse_pinned_check_hints(state.get("memory_pinned_checks", "")),
             not_ours=excused_note(state.get("known_red") or {}, ctx.worktree.base_commit, advice=VERIFIER_ADVICE),
-            gate_only=(
-                gate_only_note([spec.cmd for spec in gate_checks(ctx.recipe.landing_gate, changed_before)])
-                if ctx.recipe.verification.gate_only
-                else ""
-            ),
+            gate_only=_gate_only_prompt_note(ctx, changed_before),
         )
         result, error, session_update = await _ask_verifier(
             ctx, state, spec, tests_session, prompt_args, prompt_kwargs, iteration
@@ -748,12 +773,7 @@ def _make_check_nodes(ctx, _implementer):
         last = CheckResult.model_validate(records[-1]) if records else None
         label = checks_label(checks)
         ctx.set_tests_summary(f"{label}, last: {last.headline()}" if last else label)
-        # An action made only of gate-only suites: the first is answered (the
-        # refusal reaches the verifier's next prompt); asking again after that
-        # answer ends verification -- the acceptance gate reads the evidence
-        # that did run, and the landing gate runs the suites on the final tree.
-        only_gate_only = bool(requests) and gate_only_refused == len(records)
-        gate_only_streak = int(state.get("gate_only_streak", 0) or 0) + 1 if only_gate_only else 0
+        gate_only_streak = _gate_only_streak(state, requests, records, gate_only_refused)
         update: dict[str, Any] = {
             "stage": "verify",
             "checks": records,
@@ -765,13 +785,8 @@ def _make_check_nodes(ctx, _implementer):
             "known_red": known,
             "journal": journal,
         }
-        if gate_only_streak >= 2:
-            # verifier_step ends verification without asking the agent again.
-            update["journal"] = [
-                *journal,
-                f"iteration {iteration}: the verifier asked again only for gate-only suites; "
-                "verification ends, the landing gate runs them",
-            ]
+        if gate_only_streak >= 2:  # verifier_step ends verification without asking again
+            update["journal"] = [*journal, f"iteration {iteration}: {GATE_ONLY_AGAIN}"]
             return update
 
         if batch:

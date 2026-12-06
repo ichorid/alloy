@@ -34,12 +34,14 @@ GATE_ONLY = [
     "scripts/run_tests.sh --dry-run client-affected",
     "./scripts/run_with_test_cleanup.sh -- scripts/run_tests.sh server-regression",
     "bash -o pipefail -c './scripts/run_tests.sh server-affected 2>&1 | tail -n 80'",
-    "bash -o pipefail -c 'AFFECTED_FULL=1 scripts/run_tests.sh server-affected 2>&1 | awk '\\''/\\[E\\]/ { c=12 }'\\'''",
-    "log=$(mktemp) || exit 1; trap 'rm -f \"$log\"' EXIT; rc=0; scripts/run_tests.sh server-affected >\"$log\" 2>&1 || rc=$?",
+    "bash -o pipefail -c 'AFFECTED_FULL=1 scripts/run_tests.sh server-affected 2>&1 "
+    "| awk '\\''/\\[E\\]/ { c=12 }'\\'''",
+    "log=$(mktemp) || exit 1; trap 'rm -f \"$log\"' EXIT; rc=0; "
+    'scripts/run_tests.sh server-affected >"$log" 2>&1 || rc=$?',
     "log=$(mktemp /tmp/tentura-client-affected.XXXXXX) || exit 1\n"
-    "AFFECTED_FULL=1 ./scripts/run_tests.sh client-affected >\"$log\" 2>&1\nstatus=$?",
+    'AFFECTED_FULL=1 ./scripts/run_tests.sh client-affected >"$log" 2>&1\nstatus=$?',
     "rc=0; scripts/run_tests.sh client-gates || rc=1; scripts/run_tests.sh client-all || rc=1; "
-    "scripts/run_tests.sh server-regression || rc=1; exit \"$rc\"",
+    'scripts/run_tests.sh server-regression || rc=1; exit "$rc"',
     "scripts/run_tests.sh client-gates && scripts/run_tests.sh client-all && scripts/run_tests.sh server-regression",
     "nice -n 19 ./scripts/run_tests.sh server-unit",
     "timeout 30m scripts/run_tests.sh server-unit",
@@ -48,12 +50,12 @@ GATE_ONLY = [
 # Missed by CURRENT: the profile reaches run_tests.sh through a loop variable
 # (two such runs took 28 min each in the loop).
 LOOPED = [
-    "bash -c 'log=$(mktemp) || exit 1; trap \"rm -f -- \\\"$log\\\"\" EXIT; status=0; "
+    'bash -c \'log=$(mktemp) || exit 1; trap "rm -f -- \\"$log\\"" EXIT; status=0; '
     "for profile in server-affected client-affected; do rc=0; "
-    "scripts/run_tests.sh \"$profile\" >\"$log\" 2>&1 || rc=$?; printf \"\\n%s exit code %s\\n\" \"$profile\" \"$rc\"; "
-    "done; exit \"$status\"'",
+    'scripts/run_tests.sh "$profile" >"$log" 2>&1 || rc=$?; printf "\\n%s exit code %s\\n" "$profile" "$rc"; '
+    'done; exit "$status"\'',
     "scripts/test_job.sh start -- bash -c 'rc=0; for profile in client-gates client-all server-regression; "
-    "do status=0; scripts/run_tests.sh \"$profile\" || status=$?; done; exit \"$rc\"'",
+    'do status=0; scripts/run_tests.sh "$profile" || status=$?; done; exit "$rc"\'',
 ]
 
 # Targeted checks and log searches: never gate-only.

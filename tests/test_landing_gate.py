@@ -413,4 +413,6 @@ async def test_without_a_ranking_file_the_gate_keeps_recipe_order(project, alloy
     final = await harness_for(project, alloy_home, config, "tdd-loop").start()
 
     assert [c["command"] for c in final["checks"] if c["origin"] == "gate"] == [first, second]
-    assert any("(recipe order: ranking file no/such.json not found)" in line for line in final["journal"]), final["journal"]
+    assert any("(recipe order: ranking file no/such.json not found)" in line for line in final["journal"]), final[
+        "journal"
+    ]

@@ -73,7 +73,9 @@ def bucket_of(areas: dict[str, Sequence[str]], changed_paths: Iterable[str]) -> 
     return "+".join(hit) or "other"
 
 
-def load_ranking(spec: GateOrderSpec | None, roots: Sequence[Path], now: datetime | None = None) -> tuple[dict | None, str]:
+def load_ranking(
+    spec: GateOrderSpec | None, roots: Sequence[Path], now: datetime | None = None
+) -> tuple[dict | None, str]:
     """The ranking mapping, or None and why it cannot be used."""
     if spec is None:
         return None, "no landing_gate_order configured"
@@ -111,7 +113,13 @@ def _stats(data: dict, command: str, bucket: str) -> dict[str, Any] | None:
         cost = max(float(stats["cost_s"]), MIN_COST_S)
     except (KeyError, TypeError, ValueError):
         return None
-    return {**stats, "p_fail": p_fail, "cost_s": cost, "ratio": p_fail / cost, "from": bucket if bucket in by_area else "*"}
+    return {
+        **stats,
+        "p_fail": p_fail,
+        "cost_s": cost,
+        "ratio": p_fail / cost,
+        "from": bucket if bucket in by_area else "*",
+    }
 
 
 def _priority(command: str, stats: dict[str, dict[str, Any]], before: dict[str, set[str]], placed: set[str]) -> float:

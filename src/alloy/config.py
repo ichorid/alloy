@@ -453,9 +453,7 @@ class CommandSpec:
             optional[key] = value.strip() if value else None
         if optional["base_setup"] and not optional["rerun_on_base"]:
             raise ConfigError(f"{where} entry has base_setup without rerun_on_base: {raw!r}")
-        return cls(
-            cmd=cmd.strip(), purpose=str(raw.get("purpose") or ""), timeout_minutes=timeout, **optional
-        )
+        return cls(cmd=cmd.strip(), purpose=str(raw.get("purpose") or ""), timeout_minutes=timeout, **optional)
 
 
 def _parse_commands(raw: Any, *, where: str) -> tuple[CommandSpec, ...]:

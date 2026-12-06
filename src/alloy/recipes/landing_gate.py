@@ -187,9 +187,8 @@ def _ordered(ctx, selected: list[CommandSpec], changed: list[str], iteration: in
         except OSError:
             log.warning("could not write the landing gate order log", exc_info=True)
     summary = ", ".join(f"`{check.cmd}`" for check in order.checks)
-    return order.checks, (
-        f"landing gate order ({'recipe order: ' + order.fallback if order.fallback else 'ranked p_fail/cost, ' + order.bucket}): {summary}"
-    )
+    how = f"recipe order: {order.fallback}" if order.fallback else f"ranked p_fail/cost, {order.bucket}"
+    return order.checks, f"landing gate order ({how}): {summary}"
 
 
 def _label(spec: CommandSpec) -> str:
