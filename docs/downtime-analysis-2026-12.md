@@ -158,8 +158,11 @@ checkout, escalation leftover) has kept at least one ready bead idle for
 
 - it emits one `stalled` event with `stage: held-idle` and the fields
   `ready_idle`, `idle_minutes`, `hold_kind`. The reason reads `held-idle: 4
-  ready bead(s) idle for 16 min behind tentura-x (waiting-human)`. The
-  attention feed (`alloy events --attention`) already includes `stalled`;
+  ready bead(s) idle for 16 min; dispatch held by tentura-x (waiting-human):
+  ...`. The attention feed (`alloy events --attention`) already includes
+  `stalled`. It stands in for that period's `dispatch-hold` announcement, so
+  a hold still produces one `stalled` event per `stall_minutes`; the first
+  one just comes earlier when ready beads are idle;
 - the existing 30-minute `dispatch-hold` re-announcement carries the same
   count;
 - `scheduler.json` carries `held_idle` (holder, hold kind, since, ready

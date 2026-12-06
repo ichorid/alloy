@@ -113,6 +113,27 @@ def test_held_idle_is_announced_once_with_the_ready_count(scheduler, beads_proje
     assert "held-idle" in plain.stdout and "2 ready bead(s)" in plain.stdout
 
 
+def test_held_idle_counts_as_the_periods_dispatch_hold_announcement(scheduler, beads_project, clock):
+    stuck = bd_create(beads_project, "stuck", priority=0, alloy_recipe="tdd-loop")
+    bd_create(beads_project, "next", priority=1, alloy_recipe="tdd-loop")
+    _seed_waiting_run(scheduler, beads_project, stuck, "tdd-loop", minutes_ago=1)
+    scheduler.stall_minutes = 30
+
+    def stalled():
+        return _events(scheduler, "held-idle") + _events(scheduler, "dispatch-hold")
+
+    assert scheduler.next_task() is None
+    clock.advance(16)
+    assert scheduler.next_task() is None
+    assert len(stalled()) == 1, "held-idle at 16 min"
+    clock.advance(20)
+    assert scheduler.next_task() is None
+    assert len(stalled()) == 1, "no second event at 36 min: held-idle was this period's announcement"
+    clock.advance(15)
+    assert scheduler.next_task() is None
+    assert [e["stage"] for e in stalled()] == ["held-idle", "dispatch-hold"], "re-announced a period later"
+
+
 def test_held_idle_clears_when_the_hold_ends(scheduler, beads_project, clock):
     stuck = bd_create(beads_project, "stuck", priority=0, alloy_recipe="tdd-loop")
     other = bd_create(beads_project, "next", priority=1, alloy_recipe="tdd-loop")

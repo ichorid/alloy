@@ -1076,8 +1076,12 @@ class Scheduler:
             self._write_held_idle(holder, kind, since, refresh_only=True)
             return
         self._held_idle_announced = holder
+        # It is this period's hold announcement too: one `stalled` event per
+        # stall period, the first one earlier when ready beads are idle.
+        self._hold_announced = now
         reason = (
-            f"held-idle: {self._held_ready} ready bead(s) idle for {int(minutes)} min behind {holder} ({kind}): {why}"
+            f"held-idle: {self._held_ready} ready bead(s) idle for {int(minutes)} min; "
+            f"dispatch held by {holder} ({kind}): {why}; `alloy reconcile {holder}` shows what is out of step"
         )
         log.warning("%s", reason)
         self.engine.store.events.emit(
