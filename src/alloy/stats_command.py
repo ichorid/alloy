@@ -1,0 +1,772 @@
+"""`alloy stats`: where the factory's time goes (docs/stats.md).
+
+Read-only: the database is opened with `mode=ro` and never migrated, so a
+report is safe beside a live scheduler and works on a database older than
+the statistics tables (missing tables read as empty). Every report is a pure
+function over the rows `load` returns, so tests can call them directly.
+
+Rows with `source='backfill'` (see alloy.stats_backfill) are estimates; every
+report says how many of its rows were backfilled.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import statistics
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from alloy.call_outcomes import derive_outcomes
+from alloy.check_stats import EXECUTED_OUTCOMES, OUTCOME_CACHED, OUTCOME_INTERRUPTED, STAGE_GATE
+from alloy.events import EventLog, parse_since
+from alloy.metrics_command import needs_human_cause
+from alloy.usage import normalize
+
+DEFAULT_SINCE = "14d"
+RANK_SCHEMA = "alloy.stats.checks.rank/1"
+RANK_PSEUDO_COUNT = 2.0
+"""Beta prior strength (in observations) for the smoothed failure rate."""
+BACKFILL_WEIGHT = 0.5
+"""Weight of a backfilled check row in the rank's failure counts and mean cost."""
+
+_RESOLVING_EVENTS = ("resumed", "cancelled", "done", "hand-landed", "budget-landed", "escalated", "failed")
+_LANDING_EVENTS = ("done", "hand-landed", "budget-landed")
+
+
+# -- loading ------------------------------------------------------------------
+
+
+def open_readonly(path: Path) -> sqlite3.Connection | None:
+    """A read-only connection, or None when the database does not exist."""
+    if not Path(path).exists():
+        return None
+    conn = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
+
+
+def _select(conn: sqlite3.Connection | None, tables: set[str], table: str, where: str = "", params=()) -> list[dict]:
+    if conn is None or table not in tables:
+        return []
+    return [dict(row) for row in conn.execute(f"SELECT * FROM {table} {where}", tuple(params)).fetchall()]
+
+
+def _bead_match(bead_id: str | None, bead: str | None) -> bool:
+    """`--bead X` matches X and its descendants (X.1, X.1.2, ...)."""
+    return bead is None or bead_id == bead or str(bead_id or "").startswith(bead + ".")
+
+
+@dataclass
+class StatsData:
+    since: datetime
+    bead: str | None = None
+    now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    runs: list[dict] = field(default_factory=list)
+    """Runs started in the window (matching --bead)."""
+    bead_runs: list[dict] = field(default_factory=list)
+    """Every run of the beads in `runs`, any time (rework detection)."""
+    calls: list[dict] = field(default_factory=list)
+    checks: list[dict] = field(default_factory=list)
+    landings: list[dict] = field(default_factory=list)
+    scheduler_events: list[dict] = field(default_factory=list)
+    idle: list[dict] = field(default_factory=list)
+    events: list[dict] = field(default_factory=list)
+    has_check_runs: bool = False
+    has_lifecycle: bool = False
+
+    @property
+    def since_iso(self) -> str:
+        return self.since.isoformat()
+
+
+def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str | None = None) -> StatsData:
+    data = StatsData(since=since, bead=bead)
+    conn = open_readonly(db_path)
+    try:
+        tables = _tables(conn) if conn is not None else set()
+        data.has_check_runs = "check_runs" in tables
+        data.has_lifecycle = "scheduler_events" in tables
+        since_iso = since.isoformat()
+        runs = _select(conn, tables, "runs", "WHERE started_at >= ? ORDER BY started_at", (since_iso,))
+        data.runs = [r for r in runs if _bead_match(r.get("bead_id"), bead)]
+        bead_ids = sorted({r["bead_id"] for r in data.runs})
+        if bead_ids and conn is not None:
+            marks = ",".join("?" for _ in bead_ids)
+            data.bead_runs = _select(conn, tables, "runs", f"WHERE bead_id IN ({marks})", bead_ids)
+            data.landings = _select(conn, tables, "landing_operations", f"WHERE bead_id IN ({marks})", bead_ids)
+        run_ids = [r["run_id"] for r in data.runs]
+        if run_ids and conn is not None:
+            marks = ",".join("?" for _ in run_ids)
+            data.calls = _select(conn, tables, "agent_calls", f"WHERE run_id IN ({marks}) ORDER BY id", run_ids)
+        if data.has_check_runs:
+            checks = _select(conn, tables, "check_runs", "WHERE started_at >= ? ORDER BY started_at, id", (since_iso,))
+            data.checks = [c for c in checks if _bead_match(c.get("bead_id"), bead)]
+        if bead is None:
+            data.scheduler_events = _select(
+                conn, tables, "scheduler_events", "WHERE at >= ? ORDER BY at, id", (since_iso,)
+            )
+            data.idle = _select(
+                conn,
+                tables,
+                "scheduler_idle",
+                "WHERE COALESCE(ended_at, '9999') >= ? ORDER BY started_at, id",
+                (since_iso,),
+            )
+    finally:
+        if conn is not None:
+            conn.close()
+    if events_path is not None and Path(events_path).exists():
+        data.events = [e for e in EventLog(Path(events_path)).read(since=since) if _bead_match(e.get("bead"), bead)]
+    return data
+
+
+# -- small helpers ------------------------------------------------------------
+
+
+def _parse(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
+def quantile(values: Iterable[float], p: float) -> float | None:
+    """Nearest-rank quantile; None for no values."""
+    ordered = sorted(v for v in values if v is not None)
+    if not ordered:
+        return None
+    rank = max(1, math.ceil(p * len(ordered)))
+    return ordered[min(len(ordered), rank) - 1]
+
+
+def median(values: Iterable[float]) -> float | None:
+    items = [v for v in values if v is not None]
+    return statistics.median(items) if items else None
+
+
+def _round(value: float | None, digits: int = 1) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def _hours(seconds: float) -> float:
+    return round(seconds / 3600.0, 2)
+
+
+def _command_key(command: str) -> str:
+    return " ".join((command or "").split())
+
+
+def _wall_s(run: dict, now: datetime) -> float:
+    start = _parse(run.get("started_at"))
+    end = _parse(run.get("ended_at")) or (now if run.get("status") in ("running", "claiming") else None)
+    end = end or _parse(run.get("updated_at")) or start
+    if start is None or end is None:
+        return 0.0
+    return max(0.0, (end - start).total_seconds())
+
+
+def _paused_s(run: dict, now: datetime) -> float:
+    paused = float(run.get("paused_s") or 0.0)
+    since = _parse(run.get("paused_at"))
+    if since is not None and not run.get("ended_at"):
+        paused += max(0.0, (now - since).total_seconds())
+    return paused
+
+
+def _check_s(check: dict) -> float:
+    if check.get("outcome") in EXECUTED_OUTCOMES or check.get("outcome") == OUTCOME_INTERRUPTED:
+        return float(check.get("duration_ms") or 0) / 1000.0
+    return 0.0
+
+
+def _backfilled(rows: Iterable[dict]) -> int:
+    return sum(1 for row in rows if row.get("source") == "backfill")
+
+
+def _usable_call(call: dict) -> bool:
+    try:
+        usage = json.loads(call.get("usage_json") or "{}")
+    except ValueError:
+        usage = {}
+    return not (isinstance(usage, dict) and usage.get("unavailable"))
+
+
+# -- time ---------------------------------------------------------------------
+
+
+def report_time(data: StatsData) -> dict[str, Any]:
+    now = data.now
+    agent_by_run: dict[str, float] = defaultdict(float)
+    agent_by_role: dict[str, float] = defaultdict(float)
+    for call in data.calls:
+        agent_by_run[call["run_id"]] += float(call.get("duration_s") or 0)
+        agent_by_role[call.get("role") or "?"] += float(call.get("duration_s") or 0)
+    check_by_run: dict[str, float] = defaultdict(float)
+    check_by_stage: dict[str, float] = defaultdict(float)
+    run_ids = {r["run_id"] for r in data.runs}
+    for check in data.checks:
+        if check["run_id"] not in run_ids:
+            continue
+        seconds = _check_s(check)
+        check_by_run[check["run_id"]] += seconds
+        check_by_stage[check.get("stage") or "?"] += seconds
+
+    total_wall = total_paused = total_other = 0.0
+    recipes: dict[str, dict[str, Any]] = {}
+    for run in data.runs:
+        wall = _wall_s(run, now)
+        paused = min(wall, _paused_s(run, now))
+        agent = agent_by_run[run["run_id"]]
+        checks = check_by_run[run["run_id"]]
+        other = max(0.0, wall - paused - agent - checks)
+        total_wall += wall
+        total_paused += paused
+        total_other += other
+        row = recipes.setdefault(
+            run["recipe"],
+            {"runs": 0, "done": 0, "cancelled": 0, "failed": 0, "wall_s": 0.0, "agent_s": 0.0, "check_s": 0.0},
+        )
+        row["runs"] += 1
+        if run.get("status") in ("done", "cancelled", "failed"):
+            row[run["status"]] += 1
+        row["wall_s"] += wall
+        row["agent_s"] += agent
+        row["check_s"] += checks
+        row.setdefault("paused_s", 0.0)
+        row["paused_s"] += paused
+
+    stages = [{"stage": f"agent:{role}", "hours": _hours(s)} for role, s in agent_by_role.items()]
+    stages += [{"stage": f"check:{stage}", "hours": _hours(s)} for stage, s in check_by_stage.items()]
+    stages += [{"stage": "paused (waiting for a human)", "hours": _hours(total_paused)}]
+    stages += [{"stage": "other (setup, git, harvest, unrecorded checks)", "hours": _hours(total_other)}]
+    stages.sort(key=lambda row: -row["hours"])
+
+    # Landed beads: lead time = active wall (wall - paused) over every run of
+    # the bead that started in the window.
+    by_bead: dict[str, list[dict]] = defaultdict(list)
+    for run in data.runs:
+        by_bead[run["bead_id"]].append(run)
+    lead: list[float] = []
+    lead_by_recipe: dict[str, list[float]] = defaultdict(list)
+    for runs in by_bead.values():
+        final = max(runs, key=lambda r: r.get("started_at") or "")
+        if final.get("status") != "done":
+            continue
+        minutes = sum(_wall_s(r, now) - min(_wall_s(r, now), _paused_s(r, now)) for r in runs) / 60.0
+        lead.append(minutes)
+        lead_by_recipe[final["recipe"]].append(minutes)
+    recipe_rows = []
+    for name, row in sorted(recipes.items(), key=lambda kv: -kv[1]["wall_s"]):
+        landed = lead_by_recipe.get(name, [])
+        recipe_rows.append(
+            {
+                "recipe": name,
+                "runs": row["runs"],
+                "done": row["done"],
+                "cancelled": row["cancelled"],
+                "failed": row["failed"],
+                "wall_h": _hours(row["wall_s"]),
+                "agent_h": _hours(row["agent_s"]),
+                "check_h": _hours(row["check_s"]),
+                "paused_h": _hours(row["paused_s"]),
+                "landed_beads": len(landed),
+                "landed_median_min": _round(median(landed)),
+                "landed_p90_min": _round(quantile(landed, 0.9)),
+            }
+        )
+    return {
+        "runs": len(data.runs),
+        "wall_h": _hours(total_wall),
+        "checks_recorded": data.has_check_runs and bool(data.checks),
+        "stages": stages,
+        "recipes": recipe_rows,
+        "landed": {
+            "beads": len(lead),
+            "median_min": _round(median(lead)),
+            "p90_min": _round(quantile(lead, 0.9)),
+        },
+        "backfilled_check_rows": _backfilled(data.checks),
+    }
+
+
+# -- checks -------------------------------------------------------------------
+
+
+def _executed(checks: Iterable[dict]) -> list[dict]:
+    return [c for c in checks if c.get("outcome") in EXECUTED_OUTCOMES]
+
+
+def _command_rows(checks: list[dict], limit: int) -> list[dict]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for check in checks:
+        groups[_command_key(check["command"])].append(check)
+    rows = []
+    for command, items in groups.items():
+        seconds = [_check_s(c) for c in items]
+        rows.append(
+            {
+                "command": command,
+                "kind": items[0].get("kind"),
+                "stages": sorted({c.get("stage") or "?" for c in items}),
+                "runs": len(items),
+                "fails": sum(1 for c in items if c.get("outcome") != "pass"),
+                "total_s": round(sum(seconds), 1),
+                "median_s": _round(median(seconds)),
+                "p90_s": _round(quantile(seconds, 0.9)),
+                "estimated": any(c.get("estimated") for c in items),
+            }
+        )
+    rows.sort(key=lambda r: -r["total_s"])
+    return rows[:limit] if limit else rows
+
+
+def report_checks(data: StatsData, *, limit: int = 20, stage: str | None = None) -> dict[str, Any]:
+    checks = [c for c in data.checks if stage is None or c.get("stage") == stage]
+    executed = _executed(checks)
+    by_total = _command_rows(executed, limit)
+    by_median = sorted((r for r in _command_rows(executed, 0) if r["runs"] >= 2), key=lambda r: -(r["median_s"] or 0))[
+        :limit
+    ]
+    kinds: dict[str, list[float]] = defaultdict(list)
+    for check in executed:
+        kinds[check.get("kind") or "other"].append(_check_s(check))
+    kind_rows = sorted(
+        (
+            {"kind": k, "runs": len(v), "total_h": _hours(sum(v)), "median_s": _round(median(v))}
+            for k, v in kinds.items()
+        ),
+        key=lambda r: -r["total_h"],
+    )
+
+    # Same command on the same tree fingerprint: everything after the first
+    # execution is a rerun; a fail followed by a pass there is flaky.
+    same: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    cached_on_same: Counter = Counter()
+    for check in checks:
+        if not check.get("fingerprint"):
+            continue
+        key = (_command_key(check["command"]), check["fingerprint"])
+        if check.get("outcome") == OUTCOME_CACHED:
+            cached_on_same[key] += 1
+        elif check.get("outcome") in EXECUTED_OUTCOMES:
+            same[key].append(check)
+    reruns = []
+    flaky = []
+    for (command, fingerprint), items in same.items():
+        items.sort(key=lambda c: c.get("started_at") or "")
+        if len(items) > 1:
+            reruns.append(
+                {
+                    "command": command,
+                    "fingerprint": fingerprint,
+                    "executions": len(items),
+                    "wasted_s": round(sum(_check_s(c) for c in items[1:]), 1),
+                    "runs": sorted({c["run_id"] for c in items}),
+                    "outcomes": [c["outcome"] for c in items],
+                    "estimated": any(c.get("estimated") for c in items),
+                }
+            )
+        outcomes = [c["outcome"] for c in items]
+        first_fail = next((i for i, o in enumerate(outcomes) if o != "pass"), None)
+        if first_fail is not None and "pass" in outcomes[first_fail + 1 :]:
+            flaky.append(
+                {
+                    "command": command,
+                    "fingerprint": fingerprint,
+                    "outcomes": outcomes,
+                    "runs": sorted({c["run_id"] for c in items}),
+                    "estimated": any(c.get("estimated") for c in items),
+                }
+            )
+    reruns.sort(key=lambda r: -r["wasted_s"])
+    return {
+        "executed": len(executed),
+        "total_h": _hours(sum(_check_s(c) for c in executed)),
+        "cached": sum(1 for c in checks if c.get("outcome") == OUTCOME_CACHED),
+        "not_a_check": sum(1 for c in checks if c.get("outcome") == "not-a-check"),
+        "interrupted": sum(1 for c in checks if c.get("outcome") == OUTCOME_INTERRUPTED),
+        "by_total": by_total,
+        "by_median": by_median,
+        "kinds": kind_rows,
+        "reruns": {
+            "count": sum(r["executions"] - 1 for r in reruns),
+            "wasted_h": _hours(sum(r["wasted_s"] for r in reruns)),
+            "cache_hits": sum(cached_on_same.values()),
+            "top": reruns[:limit],
+        },
+        "flaky": flaky[:limit],
+        "flaky_count": len(flaky),
+        "backfilled_rows": _backfilled(checks),
+        "checks_recorded": data.has_check_runs,
+    }
+
+
+def report_rank(data: StatsData, *, stage: str | None = None) -> dict[str, Any]:
+    """Per (command, change area): smoothed failure rate, duration and
+    p_fail/cost, for ordering checks so likely failures run first (schema
+    RANK_SCHEMA, docs/stats.md). An `area` of `*` aggregates every area."""
+    executed = [c for c in _executed(data.checks) if stage is None or c.get("stage") == stage]
+
+    def weight(check: dict) -> float:
+        return BACKFILL_WEIGHT if check.get("source") == "backfill" else 1.0
+
+    total_w = sum(weight(c) for c in executed)
+    fails_w = sum(weight(c) for c in executed if c["outcome"] != "pass")
+    prior = fails_w / total_w if total_w else 0.0
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for check in executed:
+        command = _command_key(check["command"])
+        groups[(command, check.get("area") or "unknown")].append(check)
+        groups[(command, "*")].append(check)
+    rows = []
+    for (command, area), items in groups.items():
+        w = sum(weight(c) for c in items)
+        wf = sum(weight(c) for c in items if c["outcome"] != "pass")
+        p_fail = (wf + RANK_PSEUDO_COUNT * prior) / (w + RANK_PSEUDO_COUNT)
+        durations = [float(c.get("duration_ms") or 0) for c in items]
+        cost = sum(weight(c) * float(c.get("duration_ms") or 0) for c in items) / w if w else 0.0
+        backfill = sum(1 for c in items if c.get("source") == "backfill")
+        rows.append(
+            {
+                "command": command,
+                "area": area,
+                "runs": len(items),
+                "fails": sum(1 for c in items if c["outcome"] != "pass"),
+                "p_fail_smoothed": round(p_fail, 4),
+                "median_ms": int(median(durations) or 0),
+                "p90_ms": int(quantile(durations, 0.9) or 0),
+                "expected_cost_ms": int(cost),
+                "ratio": round(p_fail / max(cost, 1.0) * 60000.0, 6),
+                "estimated": backfill > 0 or any(c.get("estimated") for c in items),
+                "live_runs": len(items) - backfill,
+                "backfill_runs": backfill,
+            }
+        )
+    rows.sort(key=lambda r: (-r["ratio"], r["command"], r["area"]))
+    return {
+        "schema": RANK_SCHEMA,
+        "since": data.since_iso,
+        "stage": stage,
+        "prior": {
+            "p_fail_global": round(prior, 4),
+            "pseudo_count": RANK_PSEUDO_COUNT,
+            "backfill_weight": BACKFILL_WEIGHT,
+        },
+        "rows": rows,
+    }
+
+
+# -- gate ---------------------------------------------------------------------
+
+
+def report_gate(data: StatsData, *, limit: int = 30) -> dict[str, Any]:
+    gate = [c for c in data.checks if c.get("stage") == STAGE_GATE]
+    executed = _executed(gate)
+    total = sum(_check_s(c) for c in executed)
+    rows = _command_rows(executed, limit)
+    for row in rows:
+        row["share"] = round(row["total_s"] / total, 3) if total else 0.0
+    per_run: dict[str, float] = defaultdict(float)
+    for check in executed:
+        per_run[check["run_id"]] += _check_s(check)
+    per_area: dict[str, float] = defaultdict(float)
+    for check in executed:
+        per_area[check.get("area") or "unknown"] += _check_s(check)
+    return {
+        "executions": len(executed),
+        "total_h": _hours(total),
+        "runs": len(per_run),
+        "per_run_median_min": _round((median(per_run.values()) or 0) / 60.0) if per_run else None,
+        "per_run_p90_min": _round((quantile(per_run.values(), 0.9) or 0) / 60.0) if per_run else None,
+        "commands": rows,
+        "areas": {area: _hours(s) for area, s in sorted(per_area.items(), key=lambda kv: -kv[1])},
+        "cached": sum(1 for c in gate if c.get("outcome") == OUTCOME_CACHED),
+        "backfilled_rows": _backfilled(gate),
+    }
+
+
+# -- stops --------------------------------------------------------------------
+
+
+def report_stops(data: StatsData) -> dict[str, Any]:
+    now = data.now
+    events = sorted(data.scheduler_events, key=lambda e: (e.get("at") or "", e.get("id") or 0))
+    downtime: dict[str, list[float]] = defaultdict(list)
+    gaps = []
+    last_end: dict[str, Any] | None = None
+    stops = []
+    for event in events:
+        kind = event.get("event")
+        if kind in ("stop", "crash-detected"):
+            last_end = event
+            detail = _detail(event)
+            stops.append(
+                {
+                    "at": event["at"],
+                    "event": kind,
+                    "pid": event.get("pid"),
+                    "reason": "crash" if kind == "crash-detected" else event.get("reason") or "unknown",
+                    "requested_by": detail.get("requested_by"),
+                    "trigger": detail.get("trigger"),
+                    "source": event.get("source"),
+                    "estimated": bool(event.get("estimated")),
+                }
+            )
+        elif kind == "start" and last_end is not None:
+            start, end = _parse(event["at"]), _parse(last_end["at"])
+            if start and end:
+                seconds = max(0.0, (start - end).total_seconds())
+                reason = "crash" if last_end["event"] == "crash-detected" else last_end.get("reason") or "unknown"
+                downtime[reason].append(seconds)
+                gaps.append({"from": last_end["at"], "to": event["at"], "hours": _hours(seconds), "reason": reason})
+            last_end = None
+    ongoing = None
+    if last_end is not None:
+        end = _parse(last_end["at"])
+        if end is not None:
+            seconds = max(0.0, (now - end).total_seconds())
+            reason = "crash" if last_end["event"] == "crash-detected" else last_end.get("reason") or "unknown"
+            downtime[reason].append(seconds)
+            ongoing = {"since": last_end["at"], "hours": _hours(seconds), "reason": reason}
+    by_reason = sorted(
+        ({"reason": r, "count": len(v), "hours": _hours(sum(v))} for r, v in downtime.items()),
+        key=lambda r: -r["hours"],
+    )
+
+    idle_kinds: dict[tuple[str, str], float] = defaultdict(float)
+    holders: dict[tuple[str, str], float] = defaultdict(float)
+    for row in data.idle:
+        start = max(_parse(row.get("started_at")) or now, data.since)
+        end = _parse(row.get("ended_at")) or now
+        seconds = max(0.0, (end - start).total_seconds())
+        idle_kinds[(row.get("kind") or "?", row.get("hold_kind") or "?")] += seconds
+        if row.get("holder"):
+            holders[(row["holder"], row.get("hold_kind") or "?")] += seconds
+    return {
+        "lifecycle_recorded": data.has_lifecycle,
+        "starts": sum(1 for e in events if e.get("event") == "start"),
+        "stops": len(stops),
+        "downtime_h": _hours(sum(sum(v) for v in downtime.values())),
+        "downtime_by_reason": by_reason,
+        "gaps": gaps,
+        "ongoing": ongoing,
+        "stop_events": stops,
+        "idle_h": _hours(sum(idle_kinds.values())),
+        "idle_by_kind": sorted(
+            ({"kind": k, "hold_kind": h, "hours": _hours(s)} for (k, h), s in idle_kinds.items()),
+            key=lambda r: -r["hours"],
+        ),
+        "top_holders": sorted(
+            ({"holder": b, "hold_kind": h, "hours": _hours(s)} for (b, h), s in holders.items()),
+            key=lambda r: -r["hours"],
+        )[:20],
+        "backfilled_rows": _backfilled(events) + _backfilled(data.idle),
+    }
+
+
+def _detail(row: dict) -> dict:
+    try:
+        value = json.loads(row.get("detail_json") or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+# -- models -------------------------------------------------------------------
+
+
+def report_models(data: StatsData) -> dict[str, Any]:
+    calls = [c for c in data.calls if _usable_call(c)]
+    derived = derive_outcomes(data.bead_runs or data.runs, calls, data.checks, data.landings)
+    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    for call in calls:
+        model = call.get("model") or call.get("model_alias") or call.get("runner") or "?"
+        groups[(call.get("role") or "?", model, call.get("effort") or "")].append(call)
+    rows = []
+    for (role, model, effort), items in groups.items():
+        durations = [float(c.get("duration_s") or 0) for c in items]
+        usage = [normalize(_usage(c)) for c in items]
+        outcomes = [derived.get(int(c["id"]), (None, None, None)) for c in items]
+        bounced = [o[1] for o in outcomes if o[1] is not None]
+        rework = [o[2] for o in outcomes if o[2] is not None]
+        cost = [u["cost_usd"] for u in usage if u.get("cost_usd") is not None]
+        rows.append(
+            {
+                "role": role,
+                "model": model,
+                "effort": effort or None,
+                "harness": items[0].get("harness"),
+                "calls": len(items),
+                "failed_calls": sum(1 for c in items if not c.get("ok")),
+                "median_s": _round(median(durations)),
+                "p90_s": _round(quantile(durations, 0.9)),
+                "total_h": _hours(sum(durations)),
+                "input_tokens": sum(u.get("input_tokens") or 0 for u in usage),
+                "output_tokens": sum(u.get("output_tokens") or 0 for u in usage),
+                "cost_usd": round(sum(cost), 4) if cost else None,
+                "bounce_known": len(bounced),
+                "bounce_rate": _round(sum(bounced) / len(bounced), 3) if bounced else None,
+                "rework_known": len(rework),
+                "rework_rate": _round(sum(rework) / len(rework), 3) if rework else None,
+            }
+        )
+    rows.sort(key=lambda r: (r["role"], -r["calls"]))
+    return {"calls": len(calls), "rows": rows, "effort_recorded": any(c.get("effort") for c in calls)}
+
+
+def _usage(call: dict) -> dict:
+    try:
+        value = json.loads(call.get("usage_json") or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+# -- waste --------------------------------------------------------------------
+
+
+def report_waste(data: StatsData) -> dict[str, Any]:
+    now = data.now
+    later_iter_agent = sum(float(c.get("duration_s") or 0) for c in data.calls if int(c.get("iteration") or 0) >= 2)
+    later_iter_checks = sum(_check_s(c) for c in data.checks if int(c.get("iteration") or 0) >= 2)
+    beyond = [r for r in data.runs if int(r.get("iteration") or 0) >= 2]
+    cancelled = [r for r in data.runs if r.get("status") == "cancelled"]
+    by_bead: dict[str, list[dict]] = defaultdict(list)
+    for run in data.runs:
+        by_bead[run["bead_id"]].append(run)
+    redone = {b: rs for b, rs in by_bead.items() if len(rs) > 1}
+    redone_wall = sum(
+        _wall_s(r, now) for rs in redone.values() for r in sorted(rs, key=lambda r: r.get("started_at") or "")[:-1]
+    )
+    cancel_reasons: dict[str, list[float]] = defaultdict(list)
+    for run in cancelled:
+        cancel_reasons[(run.get("outcome_reason") or "")[:60]].append(_wall_s(run, now))
+
+    # needs-human episodes: from the event to the next resolving event of the run.
+    events = sorted(data.events, key=lambda e: e.get("ts") or "")
+    episodes = []
+    open_by_run: dict[str, dict] = {}
+    for event in events:
+        run = event.get("run") or event.get("bead")
+        if event.get("event") == "needs-human":
+            open_by_run[run] = event
+        elif event.get("event") in _RESOLVING_EVENTS and run in open_by_run:
+            start = open_by_run.pop(run)
+            episodes.append((start, event))
+    for start in open_by_run.values():
+        episodes.append((start, None))
+    runs_by_id = {r["run_id"]: r for r in (data.bead_runs or data.runs)}
+    landing_events = [e for e in events if e.get("event") in _LANDING_EVENTS]
+    causes: dict[str, list[float]] = defaultdict(list)
+    resolved = false_alarms = 0
+    for start, end in episodes:
+        begin = _parse(start.get("ts"))
+        finish = _parse(end.get("ts")) if end else now
+        seconds = max(0.0, (finish - begin).total_seconds()) if begin and finish else 0.0
+        causes[needs_human_cause(start)].append(seconds)
+        if end is None:
+            continue
+        resolved += 1
+        if _false_alarm(start, end, landing_events, runs_by_id):
+            false_alarms += 1
+    cause_rows = sorted(
+        (
+            {
+                "cause": c,
+                "count": len(v),
+                "parked_h": _hours(sum(v)),
+                "median_min": _round((median(v) or 0) / 60.0),
+            }
+            for c, v in causes.items()
+        ),
+        key=lambda r: -r["parked_h"],
+    )
+    return {
+        "runs": len(data.runs),
+        "runs_beyond_first_iteration": len(beyond),
+        "extra_iterations": sum(max(0, int(r.get("iteration") or 0) - 1) for r in data.runs),
+        "later_iteration_agent_h": _hours(later_iter_agent),
+        "later_iteration_check_h": _hours(later_iter_checks),
+        "cancelled_runs": len(cancelled),
+        "cancelled_wall_h": _hours(sum(_wall_s(r, now) for r in cancelled)),
+        "cancel_reasons": sorted(
+            ({"reason": k, "count": len(v), "wall_h": _hours(sum(v))} for k, v in cancel_reasons.items()),
+            key=lambda r: -r["wall_h"],
+        )[:15],
+        "redone_beads": len(redone),
+        "redone_wall_h": _hours(redone_wall),
+        "needs_human": {
+            "episodes": len(episodes),
+            "open": sum(1 for _, end in episodes if end is None),
+            "parked_h": _hours(sum(sum(v) for v in causes.values())),
+            "by_cause": cause_rows,
+            "resolved": resolved,
+            "false_alarms": false_alarms,
+            "false_alarm_rate": _round(false_alarms / resolved, 3) if resolved else None,
+            "false_alarm_estimated": True,
+        },
+    }
+
+
+def _false_alarm(start: dict, end: dict, landings: list[dict], runs_by_id: dict[str, dict]) -> bool:
+    """The stop's bead landed afterwards with no code change by the manager
+    (as far as the ledger can tell): its run resumed and ended done, or the
+    bead was hand-landed on the run's own commit (or on a commit with no run
+    commit to compare, e.g. "already fixed on main")."""
+    bead = start.get("bead")
+    landed = next((e for e in landings if e.get("bead") == bead and (e.get("ts") or "") >= (end.get("ts") or "")), None)
+    if landed is None:
+        return False
+    if landed.get("event") == "hand-landed":
+        run = runs_by_id.get(start.get("run") or "") or {}
+        committed = run.get("committed_sha")
+        return not committed or committed == "none" or committed == landed.get("commit")
+    return end.get("event") == "resumed" and landed.get("run") == start.get("run")
+
+
+REPORTS = ("time", "checks", "gate", "stops", "models", "waste")
+
+
+def build(name: str, data: StatsData, **options: Any) -> dict[str, Any]:
+    if name == "time":
+        body = report_time(data)
+    elif name == "checks":
+        body = (
+            report_rank(data, stage=options.get("stage"))
+            if options.get("rank")
+            else report_checks(data, limit=options.get("limit", 20), stage=options.get("stage"))
+        )
+    elif name == "gate":
+        body = report_gate(data, limit=options.get("limit", 30))
+    elif name == "stops":
+        body = report_stops(data)
+    elif name == "models":
+        body = report_models(data)
+    elif name == "waste":
+        body = report_waste(data)
+    else:
+        raise ValueError(f"unknown report {name!r}")
+    if options.get("rank"):
+        return body
+    return {"report": name, "since": data.since_iso, "bead": data.bead, **body}
+
+
+def resolve_since(value: str | None, now: datetime | None = None) -> datetime:
+    return parse_since(value or DEFAULT_SINCE, now=now)
+
+
+def window_days(data: StatsData) -> float:
+    return (data.now - data.since) / timedelta(days=1)
