@@ -293,14 +293,23 @@ def _make_node_record_memory_contradictions(ctx):
 REFINED_HEADING = "## Refined by Alloy"
 
 
+EVIDENCE_HEADING = "Criterion -> test matrix (the tests role covers every row):"
+
+
 def refined_acceptance(original: str, answer: RefinedSpec) -> str:
     """The operator's acceptance criteria with the refine role's additions
-    below them, under a heading that says who wrote them."""
-    lines = [REFINED_HEADING, "Testable criteria added for behaviour the description names:"]
-    lines += [f"- {criterion}" for criterion in answer.criteria]
+    below them, under a heading that says who wrote them, then the
+    criterion -> test matrix when refine gave one."""
+    lines = [REFINED_HEADING]
+    if answer.criteria:
+        lines += ["Testable criteria added for behaviour the description names:"]
+        lines += [f"- {criterion}" for criterion in answer.criteria]
     if answer.assumptions:
         lines += ["", "Assumptions made where the description is vague:"]
         lines += [f"- {assumption}" for assumption in answer.assumptions]
+    if answer.evidence:
+        lines += ["", EVIDENCE_HEADING]
+        lines += [f"- {row}" for row in answer.evidence]
     return "\n".join([original.rstrip(), "", *lines]).strip()
 
 
@@ -363,11 +372,14 @@ def _make_node_refine(ctx):
         if answer is default:
             return {"stage": "refine", "journal": [f"refine: no answer ({answer.reason}); criteria unchanged"]}
         journal = f"refine: {answer.decision}"
-        if answer.decision == "refined" and answer.criteria:
+        if (answer.decision == "refined" and answer.criteria) or (answer.decision == "unchanged" and answer.evidence):
             text = refined_acceptance(ctx.bead.acceptance_criteria, answer)
             ctx.bead = ctx.bead.model_copy(update={"acceptance_criteria": text})
             _best_effort(ctx, lambda beads: beads.set_acceptance(ctx.bead.id, text))
-            journal += f" -- {len(answer.criteria)} criteria, {len(answer.assumptions)} assumptions added"
+            journal += (
+                f" -- {len(answer.criteria)} criteria, {len(answer.assumptions)} assumptions, "
+                f"{len(answer.evidence)} criterion -> test rows added"
+            )
         elif answer.decision == "unclear":
             _best_effort(ctx, lambda beads: beads.add_label(ctx.bead.id, LABEL_NEEDS_SPEC))
             _best_effort(
@@ -786,6 +798,7 @@ def _make_node_implement(ctx, _capture_bugs):
             "iteration": iteration,
             "iteration_checks": 0,
             "unrunnable_streak": 0,
+            "gate_only_streak": 0,
             "verify_more_at_checks": None,
             "verify_more_declined": 0,
             "last_instructions": state.get("instructions", ""),
@@ -1060,6 +1073,7 @@ def _judge_verify_update(state: TddState, decision: JudgeDecision, iteration: in
         "pending_check": None,
         "verify_route": None,
         "unrunnable_streak": 0,
+        "gate_only_streak": 0,
         "iteration_checks": 0,
     }
 

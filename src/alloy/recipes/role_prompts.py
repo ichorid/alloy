@@ -170,10 +170,16 @@ description asks for that no criterion names will be left out. Make the criteria
   criterion for it, and none that needs one of them done first.
 - Keep every existing criterion. Add nothing the task does not ask for, and give no
   implementation advice. At most 12 criteria.
+- Map every criterion, the existing ones and yours, to the test that will prove it, in
+  `evidence`: one row per criterion, "<criterion, in a few words> -> <test file to add or
+  extend and what its test asserts>". Use the project's test layout and runner. A criterion no
+  test can honestly prove (a manual measurement, a generated-file diff) names the shell check
+  that verifies it instead. The tests role must cover every row.
 
-Answer `decision` "refined" with `criteria` (the added ones only) and `assumptions`;
-"unchanged" when the existing criteria already name every behaviour testably; "unclear" only
-when the task has no discernible goal or contradicts itself -- say why in `reason`."""
+Answer `decision` "refined" with `criteria` (the added ones only), `assumptions` and
+`evidence`; "unchanged" (still with `evidence`) when the existing criteria already name every
+behaviour testably; "unclear" only when the task has no discernible goal or contradicts
+itself -- say why in `reason`."""
 
 
 def refine_prompt(
@@ -211,6 +217,9 @@ TESTS_STATIC = f"""Write failing tests for this task. Do not implement the behav
 
 Requirements:
 - Add tests that encode the acceptance criteria, following this repo's existing test conventions.
+  When the acceptance has a criterion -> test matrix, cover every row: write the test it names
+  (or a better one for the same criterion), and in `summary` list each criterion with the test
+  that proves it. A criterion without a test is a gap the review sends back.
 - The tests must fail right now, because the behavior does not exist yet. Run each one and see it
   fail for that reason -- the missing behaviour, not an import error, a typo or a missing fixture.
 - Test behaviour, not implementation: call the code the way its user does and assert what that user
@@ -818,9 +827,13 @@ def verifier_prompt(
     resumed: bool = False,
     pinned_checks: list[str] | None = None,
     not_ours: str = "",
+    gate_only: str = "",
 ) -> str:
     """`not_ours` is `known_red.excused_note` for the verifier: failing tests
     Alloy already excused, which no check should chase.
+
+    `gate_only` is `gate_policy.gate_only_note` when the recipe reserves
+    commands for the landing gate: whole suites are never checks.
 
     `resumed` is the continuation variant sent into the tests writer's own
     session: it drops the task brief, acceptance criteria and repository context
@@ -829,7 +842,13 @@ def verifier_prompt(
     if results:
         last = results[-1]
         last_text = f"`{last.command}` -> {last.headline()}\n\n{last.output_tail}"
-        if not last.runnable:
+        if last.refused.startswith("gate-only"):
+            last_text += (
+                f"\n\n`{last.command}` was not run: whole suites are gate-only, the landing gate "
+                "runs them on the final tree. Name a targeted check, or stop; asking only for "
+                "gate-only suites again ends verification."
+            )
+        elif not last.runnable:
             last_text += (
                 f"\n\nThe previous command could not run: `{last.command}` -> "
                 f"{last.headline()}. Name a command that exists in this repository, "
@@ -881,6 +900,8 @@ iteration {iteration}; {checks_left_iteration} more check(s) allowed this iterat
 {checks_left_run} more in this run"""
     if not_ours:
         volatile = f"{volatile}\n\n{not_ours}"
+    if gate_only:
+        volatile = f"{volatile}\n\n{gate_only}"
     if resumed:
         volatile = f"{VERIFIER_RESUMED}\n\n{volatile}"
     return assemble(VERIFIER_STATIC, _project_layer(memory), run, task, volatile).text

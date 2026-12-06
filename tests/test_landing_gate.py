@@ -192,10 +192,88 @@ async def test_gate_only_command_is_refused_in_the_loop_and_runs_at_landing(proj
 
     assert final["outcome"] == "done"
     refusal, landing = [check for check in final["checks"] if check["command"] == PROBE]
-    assert refusal["refused"] == "gate-only, runs at landing"
+    assert refusal["refused"].startswith("gate-only, runs at landing")
     assert landing["origin"] == "gate" and landing["exit_code"] == 0
     assert final["iteration_checks"] == 1
-    assert "gate-only, runs at landing" in fake_harnesses.calls_for("verifier")[1]["prompt"]
+    second = fake_harnesses.calls_for("verifier")[1]["prompt"]
+    assert "gate-only, runs at landing" in second
+    assert f"`{PROBE}` was not run: whole suites are gate-only" in second
+    assert "## Whole suites are not checks" in second and f"`{PROBE}`" in second.split("## Whole suites")[1]
+
+
+def _batch(*commands):
+    return {
+        "structured": {
+            "action": "run",
+            "command": "",
+            "purpose": "",
+            "kind": "regression",
+            "required": True,
+            "reason": "",
+            "checks": [
+                {"command": command, "purpose": "whole suite", "kind": "regression", "required": True}
+                for command in commands
+            ],
+        }
+    }
+
+
+SUITE_A = "AFFECTED_FULL=1 ./scripts/run_tests.sh client-affected"
+SUITE_B = "env -u X ./scripts/run_tests.sh server-affected"
+TENTURA_GATE_ONLY = [
+    r"""\brun_tests\.sh['"]?\s+['"]?[a-z]+-(?:affected|all|unit|regression)\b""",
+]
+
+
+async def test_gate_only_suites_asked_twice_end_verification_instead_of_parking(project, alloy_home, fake_harnesses):
+    """tentura-kh67.1 / 1brc.1 (2026-12-06): the verifier asked for the
+    client-affected + server-affected pair twice; both refusals counted as
+    unrunnable commands and the run parked for a human, who resumed it
+    unchanged. Now the first ask is answered, the second ends verification and
+    the acceptance gate reads the targeted evidence that did run."""
+    fake_harnesses.configure(
+        verification_script(
+            verifier=[
+                verifier_run_entry(TARGETED_SLUGIFY),
+                _batch(SUITE_A, SUITE_B),
+                _batch(SUITE_B, SUITE_A),
+                verifier_stop_entry("must not be asked"),
+            ],
+        )
+    )
+    verification = RecipeConfig.parse({"name": "x", "verification": {"gate_only": TENTURA_GATE_ONLY}}).verification
+    config = load_config(verification=verification, landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert "__interrupt__" not in final, "no human stop for gate-only suites"
+    assert final["outcome"] == "done"
+    assert len(fake_harnesses.calls_for("verifier")) == 3, "the third ask never reaches the agent"
+    refused = [check for check in final["checks"] if check["refused"]]
+    assert [check["command"] for check in refused] == [SUITE_A, SUITE_B, SUITE_B, SUITE_A]
+    assert all(check["refused"].startswith("gate-only") for check in refused)
+    assert final["iteration_checks"] == 1, "refusals spend no check budget"
+    assert final["verifier_stop"]["reason"].startswith("Alloy ended verification")
+    assert [c for c in final["checks"] if c["origin"] == "gate"][0]["command"] == PROBE
+
+
+async def test_a_gate_only_ask_followed_by_a_real_check_keeps_verifying(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(
+        verification_script(
+            verifier=[
+                _batch(SUITE_A),
+                verifier_run_entry(TARGETED_SLUGIFY),
+                _batch(SUITE_B),
+                verifier_stop_entry("green"),
+            ],
+        )
+    )
+    verification = RecipeConfig.parse({"name": "x", "verification": {"gate_only": TENTURA_GATE_ONLY}}).verification
+    config = load_config(verification=verification, landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done"
+    assert len(fake_harnesses.calls_for("verifier")) == 4, "a runnable check in between resets the count"
+    assert final["verifier_stop"]["reason"] == "green"
 
 
 async def test_budget_landing_also_needs_the_gate(project, alloy_home, fake_harnesses):
@@ -282,3 +360,59 @@ async def test_moving_a_file_out_of_a_gated_package_still_runs_its_gate(project,
 
     assert final["outcome"] == "done"
     assert any(c["purpose"] == "package suite" for c in final["checks"]), "the mypkg gate must have run"
+
+
+# -- order (landing_gate_order) -----------------------------------------------
+
+
+async def test_the_gate_runs_in_ranking_order_and_logs_why(project, alloy_home, fake_harnesses, tmp_path):
+    import json
+    from datetime import datetime, timezone
+
+    from alloy.config import GateOrderSpec
+
+    first, second = "test -f mypkg/__init__.py", "test -d mypkg"
+    ranking = tmp_path / "ranking.json"
+    ranking.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "areas": {"pkg": ["mypkg/**"]},
+                "commands": {
+                    first: {"by_area": {"*": {"p_fail": 0.01, "cost_s": 600}}},
+                    second: {"by_area": {"pkg": {"p_fail": 0.2, "cost_s": 10, "n": 9}}},
+                },
+            }
+        )
+    )
+    fake_harnesses.configure(verification_script())
+    landing = RecipeConfig.parse(
+        {"name": "x", "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": first}, {"cmd": second}]}]}
+    ).landing_gate
+    config = load_config(landing_gate=landing, landing_gate_order=GateOrderSpec(ranking=str(ranking)))
+    harness = harness_for(project, alloy_home, config, "tdd-loop")
+    final = await harness.start()
+
+    assert final["outcome"] == "done"
+    assert [c["command"] for c in final["checks"] if c["origin"] == "gate"] == [second, first]
+    assert any("landing gate order (ranked p_fail/cost, pkg)" in line for line in final["journal"])
+    logs = [*alloy_home.rglob("landing-gate-order-*.log"), *project.rglob("landing-gate-order-*.log")]
+    assert logs and "ratio=" in logs[0].read_text(), "the order and its reasons are in the run's log dir"
+
+
+async def test_without_a_ranking_file_the_gate_keeps_recipe_order(project, alloy_home, fake_harnesses):
+    from alloy.config import GateOrderSpec
+
+    first, second = "test -f mypkg/__init__.py", "test -d mypkg"
+    fake_harnesses.configure(verification_script())
+    landing = RecipeConfig.parse(
+        {"name": "x", "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": first}, {"cmd": second}]}]}
+    ).landing_gate
+    config = load_config(landing_gate=landing, landing_gate_order=GateOrderSpec(ranking="no/such.json"))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert [c["command"] for c in final["checks"] if c["origin"] == "gate"] == [first, second]
+    assert any("(recipe order: ranking file no/such.json not found)" in line for line in final["journal"]), final[
+        "journal"
+    ]

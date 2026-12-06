@@ -11,7 +11,7 @@ from workflow_support import script
 
 from alloy.config import RoleSpec
 from alloy.models import RefinedSpec
-from alloy.recipes.workflow_nodes import REFINED_HEADING, refined_acceptance
+from alloy.recipes.workflow_nodes import EVIDENCE_HEADING, REFINED_HEADING, refined_acceptance
 
 ANSWER = {
     "decision": "refined",
@@ -154,3 +154,56 @@ async def test_refine_sees_the_other_open_tasks_and_fits_the_code(project, alloy
     # bench full-11/toy-8: a guess in the context role's risks became an open question for a human.
     assert "never a question or a decision left to the user" in prompt
     assert "another agent's quick read of the code" in prompt
+
+
+MATRIX_ANSWER = {
+    **ANSWER,
+    "evidence": [
+        "slugify('A B') -> tests/test_slugify.py::test_spaces_become_dashes asserts 'a-b'",
+        "slugify('') -> tests/test_slugify.py::test_empty_stays_empty asserts ''",
+    ],
+}
+
+
+def test_the_criterion_to_test_matrix_follows_the_criteria():
+    text = refined_acceptance("Slugs are lowercase.", RefinedSpec.model_validate(MATRIX_ANSWER))
+    criteria, matrix = text.split(EVIDENCE_HEADING)
+    assert "- slugify('') returns ''" in criteria
+    assert matrix.strip().splitlines()[0].startswith("- slugify('A B') -> tests/test_slugify.py")
+
+
+def test_an_answer_without_evidence_still_parses():
+    assert RefinedSpec.model_validate(ANSWER).evidence == []
+    assert "evidence" in RefinedSpec.schema_for_agents()["required"]
+
+
+async def test_the_matrix_reaches_the_tests_role_and_the_tests_prompt_asks_to_cover_it(
+    project, alloy_home, fake_harnesses
+):
+    fake_harnesses.configure(script(refine=[{"structured": MATRIX_ANSWER}]))
+    harness = make_harness(project, alloy_home, config=_config())
+    try:
+        final = await harness.start()
+    finally:
+        harness.close()
+
+    tests_prompt = fake_harnesses.calls_for("tests")[0]["prompt"]
+    assert EVIDENCE_HEADING in tests_prompt and "test_empty_stays_empty" in tests_prompt
+    assert "cover every row" in tests_prompt
+    refine_prompt_text = fake_harnesses.calls_for("refine")[0]["prompt"]
+    assert "`evidence`: one row per criterion" in refine_prompt_text
+    assert any("2 criterion -> test rows added" in line for line in final["journal"])
+
+
+async def test_an_unchanged_answer_with_a_matrix_still_records_it(project, alloy_home, fake_harnesses):
+    unchanged = {**MATRIX_ANSWER, "decision": "unchanged", "criteria": [], "assumptions": []}
+    fake_harnesses.configure(script(refine=[{"structured": unchanged}]))
+    harness = make_harness(project, alloy_home, config=_config())
+    try:
+        await harness.start()
+    finally:
+        harness.close()
+
+    tests_prompt = fake_harnesses.calls_for("tests")[0]["prompt"]
+    assert EVIDENCE_HEADING in tests_prompt
+    assert "Testable criteria added" not in tests_prompt

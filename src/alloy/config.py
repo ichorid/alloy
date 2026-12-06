@@ -453,9 +453,7 @@ class CommandSpec:
             optional[key] = value.strip() if value else None
         if optional["base_setup"] and not optional["rerun_on_base"]:
             raise ConfigError(f"{where} entry has base_setup without rerun_on_base: {raw!r}")
-        return cls(
-            cmd=cmd.strip(), purpose=str(raw.get("purpose") or ""), timeout_minutes=timeout, **optional
-        )
+        return cls(cmd=cmd.strip(), purpose=str(raw.get("purpose") or ""), timeout_minutes=timeout, **optional)
 
 
 def _parse_commands(raw: Any, *, where: str) -> tuple[CommandSpec, ...]:
@@ -489,6 +487,33 @@ class LandingGateEntry:
         if not checks:
             raise ConfigError(f"landing_gate entry needs at least one entry in 'checks': {raw!r}")
         return cls(paths=tuple(p.strip() for p in paths), checks=checks)
+
+
+@dataclass(frozen=True)
+class GateOrderSpec:
+    """`landing_gate_order:` -- run the selected landing-gate checks in the
+    order a project's ranking file gives (alloy.recipes.gate_order): highest
+    expected value of failing early (p_fail / cost) first. Without it, or when
+    the file is missing, unreadable or older than `max_age_days`, the gate runs
+    in recipe order, as before."""
+
+    ranking: str
+    """The ranking JSON, relative to the worktree (then the repository)."""
+    max_age_days: float = 30.0
+
+    @classmethod
+    def parse(cls, raw: Any) -> "GateOrderSpec | None":
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("ranking"), str) or not raw["ranking"].strip():
+            raise ConfigError(f"recipe 'landing_gate_order' needs a 'ranking' file path, got {raw!r}")
+        try:
+            max_age = float(raw.get("max_age_days", cls.max_age_days))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"landing_gate_order.max_age_days must be a number: {raw!r}") from exc
+        if max_age <= 0:
+            raise ConfigError(f"landing_gate_order.max_age_days must be positive: {raw!r}")
+        return cls(ranking=raw["ranking"].strip(), max_age_days=max_age)
 
 
 def _parse_landing_gate(raw: Any) -> tuple[LandingGateEntry, ...]:
@@ -643,6 +668,8 @@ class RecipeConfig:
     """Checks a bead must pass on its final tree before it finishes done,
     selected by the paths its diff touches (alloy.recipes.landing_gate).
     Empty: no gate, the run finishes as before."""
+    landing_gate_order: GateOrderSpec | None = None
+    """How the selected landing-gate checks are ordered (None: recipe order)."""
     escalate: EscalateSpec | None = None
     """fast-track only: reroute a mis-sized bead to a fuller recipe. None: off."""
     dispatch: DispatchSpec = field(default_factory=DispatchSpec)
@@ -705,6 +732,7 @@ class RecipeConfig:
             prepare=prepare,
             checks=checks,
             landing_gate=landing_gate,
+            landing_gate_order=GateOrderSpec.parse(raw.get("landing_gate_order")),
             escalate=escalate,
             graph=graph.strip() if graph else None,
             branch_from_tests=bool(sessions.get("branch_from_tests", True)),

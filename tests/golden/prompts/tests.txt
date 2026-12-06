@@ -2,6 +2,9 @@ Write failing tests for this task. Do not implement the behavior itself.
 
 Requirements:
 - Add tests that encode the acceptance criteria, following this repo's existing test conventions.
+  When the acceptance has a criterion -> test matrix, cover every row: write the test it names
+  (or a better one for the same criterion), and in `summary` list each criterion with the test
+  that proves it. A criterion without a test is a gap the review sends back.
 - The tests must fail right now, because the behavior does not exist yet. Run each one and see it
   fail for that reason -- the missing behaviour, not an import error, a typo or a missing fixture.
 - Test behaviour, not implementation: call the code the way its user does and assert what that user
