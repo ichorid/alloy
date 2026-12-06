@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from alloy import beads as bd
+from alloy import lanes
 from alloy.engine import Engine, EngineError
 from alloy.models import Outcome
 from alloy.procs import pid_alive, read_pid
@@ -58,6 +59,7 @@ def reconcile(engine: Engine, bead_ids: list[str] | None = None, *, apply: bool 
     `--apply`, happen afterward and are never snapshotted.
     """
     scheduler_pid = read_pid(engine.paths.scheduler_pid)
+    lane = lanes.root_lane(engine.paths.root)
     findings: list[Finding] = []
     with engine.beads.snapshot():
         ids = bead_ids or _touched_beads(engine)
@@ -66,6 +68,19 @@ def reconcile(engine: Engine, bead_ids: list[str] | None = None, *, apply: bool 
             bead = resolved.get(bead_id)
             if bead is None:
                 findings.append(Finding(bead_id, "bd cannot show it", "none; check the id"))
+                continue
+            if bead.lane != lane and engine.store.latest_run_for_bead(bead_id) is None:
+                # Another lane's scheduler (its own --root, its own run ledger)
+                # owns it: with no run here, its `implementing` would read as
+                # drift and --apply would reopen a bead that lane is running.
+                if bead_ids:
+                    findings.append(
+                        Finding(
+                            bead_id,
+                            f"belongs to lane {bead.lane}; this state directory serves lane {lane}",
+                            f"none here; run `alloy reconcile` with lane {bead.lane}'s --root",
+                        )
+                    )
                 continue
             findings += _check_bead(engine, bead, scheduler_pid)
     if apply:

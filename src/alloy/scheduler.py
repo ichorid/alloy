@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from alloy import beads as bd
+from alloy import lanes
 from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError, RunResult
 from alloy.events import EVENT_STALLED
@@ -134,6 +135,10 @@ class Scheduler:
     memory_skip_reason: str | None = field(default=None, init=False)
     start_reason: str | None = None
     """`alloy start --why`: recorded on the `start` lifecycle event."""
+    lane: str = lanes.DEFAULT_LANE
+    """The lane this scheduler serves (`alloy.lanes`): it dispatches, and holds
+    dispatch on, only beads of this lane. The default lane is every bead
+    without a `lane:*` label."""
     _lifecycle: LifecycleRecorder | None = field(default=None, init=False)
     _idle_why: str | None = field(default=None, init=False)
     """Why the last tick started nothing (statistics only; see _record_idle)."""
@@ -141,6 +146,7 @@ class Scheduler:
     after a tick that ran it (alloy-cgf.7: measure starvation first)."""
 
     def __post_init__(self) -> None:
+        self.lane = lanes.normalize(self.lane)
         if self.recipe_filter is not None:
             self.engine.validate_recipe(self.recipe_filter)
 
@@ -154,10 +160,11 @@ class Scheduler:
         self._start_lifecycle(previous_session)
         error: BaseException | None = None
         log.info(
-            "scheduler up (pid %d, poll %.0fs, repo %s, alloy %s)",
+            "scheduler up (pid %d, poll %.0fs, repo %s, lane %s, alloy %s)",
             os.getpid(),
             self.poll_seconds,
             self.engine.repo,
+            self.lane,
             alloy_commit(),
         )
         self._report_sandbox()
@@ -391,7 +398,7 @@ class Scheduler:
         return True
 
     async def _run_picked(self, bead: bd.Bead) -> bool:
-        log.info("picked %s (%s, P%d)", bead.id, bead.title, bead.priority)
+        log.info("picked %s (%s, P%d, lane %s)", bead.id, bead.title, bead.priority, self.lane)
         recipe_name = bead.recipe or self._default_recipe
         try:
             await self._run_current(bead.id, recipe_name=recipe_name)
@@ -492,13 +499,24 @@ class Scheduler:
         log.log(level, "memory maintenance skipped: %s", reason)
         return False
 
+    def _memory_maintenance_blocked(self) -> str | None:
+        """Why maintenance cannot run at all now, before any bd read."""
+        if self.lane != lanes.DEFAULT_LANE:
+            # Project memory is one per Beads database: the default lane's
+            # scheduler reviews it, or every lane would review it each day.
+            return f"lane {self.lane}: memory maintenance is lane {lanes.DEFAULT_LANE}'s"
+        running = self._running()
+        if running:
+            return f"run active ({', '.join(run['run_id'] for run in running)})"
+        return None
+
     async def _memory_maintenance(self) -> bool:
         """Run `memory review --apply` then embed when due: at most once per
         calendar day and never while a run is active. True if it ran. Every
         skip logs its reason (`_skip_memory_maintenance`)."""
-        running = self._running()
-        if running:
-            return self._skip_memory_maintenance(f"run active ({', '.join(run['run_id'] for run in running)})")
+        blocked = self._memory_maintenance_blocked()
+        if blocked is not None:
+            return self._skip_memory_maintenance(blocked)
         store = self.engine.store
         today = self.clock().date()
         last_ran_day = _parse_day(store.last_memory_review_day())
@@ -595,7 +613,7 @@ class Scheduler:
             discover_recipes(alloy_root=self.engine.paths.shared_root, project=self.engine.repo)
         )
         self._resolve_default_recipe(known)
-        ready = self.engine.beads.ready(include_unassigned=self._default_recipe is not None)
+        ready = self.engine.beads.ready(include_unassigned=self._default_recipe is not None, lane=self.lane)
         self._report_pinned_recipes(ready)
         held_by: tuple[str, str] | None = None
         leftover = self._escalation_leftover()
@@ -848,6 +866,8 @@ class Scheduler:
         for held in self.engine.beads.list_by_status(bd.STATUS_REVIEW_READY):
             if held.metadata.get(bd.META_LAND_REPAIR) == bead_id:
                 continue
+            if not lanes.in_lane(held, self.lane):
+                continue  # another lane's scheduler holds on it, not this one
             if self._top_level_unit(held.id) != unit:
                 return held.id, self._review_ready_hold_reason(held)
         return None
@@ -873,7 +893,7 @@ class Scheduler:
         now = self.clock()
         if self._hold is None or self._hold[0] != hold[0]:
             self._hold, self._hold_since, self._hold_announced = hold, now, now
-            log.info("dispatch held by %s: %s", hold[0], hold[1])
+            log.info("dispatch held by %s: %s (lane %s)", hold[0], hold[1], self.lane)
             return
         self._hold = hold
         if self.stall_minutes <= 0 or hold[1].startswith(_LIVE_RUN_PREFIX):
@@ -916,6 +936,8 @@ class Scheduler:
     def _epic_blocking_sibling(self, epic_id: str) -> str | None:
         """Return a descendant id whose run holds the shared epic worktree."""
         for sibling in self.engine.beads.open_descendants(epic_id):
+            if not lanes.in_lane(sibling, self.lane):
+                continue  # an epic child belongs to its own label's lane, not the epic's
             run = self.engine.store.latest_run_for_bead(sibling.id)
             if run is None:
                 continue
@@ -945,7 +967,7 @@ class Scheduler:
         ]
         if not parked:
             return None  # the common idle case: skip the bd read entirely
-        ready_ids = {bead.id for bead in self.engine.beads.ready(limit=1000)}
+        ready_ids = {bead.id for bead in self.engine.beads.ready(limit=1000, lane=self.lane)}
         for run in parked:
             bead_id = run["bead_id"]
             if bead_id not in ready_ids:
@@ -998,7 +1020,7 @@ class Scheduler:
         alone -- a descendant carrying `alloy_run_id` is the signal)."""
         due: list[str] = []
         for bead in self.engine.beads.list_by_status(bd.STATUS_READY):
-            if bead.issue_type != "epic" or bead.manual:
+            if bead.issue_type != "epic" or bead.manual or not lanes.in_lane(bead, self.lane):
                 continue
             if self.engine.beads.open_descendants(bead.id):
                 continue
@@ -1069,7 +1091,12 @@ class Scheduler:
             self._lifecycle.started(
                 reason=self.start_reason,
                 previous_session=previous_session,
-                detail={"alloy": alloy_commit(), "poll_seconds": self.poll_seconds, "once": self.once},
+                detail={
+                    "alloy": alloy_commit(),
+                    "poll_seconds": self.poll_seconds,
+                    "once": self.once,
+                    "lane": self.lane,
+                },
             )
         except Exception:
             log.warning("could not record the scheduler start", exc_info=True)
@@ -1156,6 +1183,9 @@ class Scheduler:
             "pid": os.getpid(),
             "started_at": self.clock().isoformat(),
             "ended_at": None,
+            # Read back by `alloy.lanes` (status, monitor, the next start).
+            "lane": self.lane,
+            "repo": str(self.engine.repo),
         }
         path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -1171,19 +1201,20 @@ class Scheduler:
         path.write_text(json.dumps(data), encoding="utf-8")
 
 
+SESSION_KEYS = ("pid", "started_at", "ended_at")
+
+
 def read_session(paths: AlloyPaths) -> dict | None:
-    """Scheduler session metadata from scheduler.json, or None if absent/unreadable."""
+    """Scheduler session metadata from scheduler.json (pid, started_at,
+    ended_at), or None if absent/unreadable. The `lane` and `repo` the file
+    also carries are read by `alloy.lanes`."""
     try:
         data = json.loads(paths.scheduler_session.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
-    if not isinstance(data, dict) or set(data.keys()) != {
-        "pid",
-        "started_at",
-        "ended_at",
-    }:
+    if not isinstance(data, dict) or not set(SESSION_KEYS) <= set(data.keys()):
         return None
-    return data
+    return {key: data[key] for key in SESSION_KEYS}
 
 
 def alloy_commit(source: Path | None = None) -> str:
@@ -1330,6 +1361,7 @@ def spawn_detached(
     stall_minutes: float = DEFAULT_STALL_MINUTES,
     recipe: str | None = None,
     why: str | None = None,
+    lane: str | None = None,
 ) -> int:
     """Start `alloy start --foreground` as a background process.
 
@@ -1353,6 +1385,8 @@ def spawn_detached(
         argv += ["--recipe", recipe]
     if why:
         argv += ["--why", why]
+    if lane:
+        argv += ["--lane", lane]
     if root:
         argv += ["--root", str(root)]
     if log_file is not None:
