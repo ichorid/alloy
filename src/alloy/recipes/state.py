@@ -77,6 +77,7 @@ class TddState(TypedDict, total=False):
     cycles, since anything a later check finds is a direct result of its own
     diff."""
     landing_gate_route: str | None  # where the landing gate sent the run (alloy.recipes.landing_gate)
+    gate_pending: dict[str, Any] | None  # {paths, deferred, checks}: a batched landing (alloy.gate_batch)
     landing_gate_base_failures: dict[str, Any]  # gate cmd -> {files, failures} rerun on the base commit
     known_red: dict[str, str]  # failing test key -> pre-existing | flaky (alloy.recipes.known_red)
     final_pass: bool
@@ -155,6 +156,7 @@ class FastTrackState(TypedDict, total=False):
     journal: Annotated[list[str], operator.add]
     final_pass: bool
     landing_gate_route: str | None
+    gate_pending: dict[str, Any] | None
     landing_gate_base_failures: dict[str, Any]
     known_red: dict[str, str]
     reroute: dict[str, Any] | None  # {recipe, reason} once `escalate:` fired; the engine reroutes

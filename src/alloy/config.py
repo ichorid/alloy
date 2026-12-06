@@ -660,6 +660,54 @@ def _parse_hold_policy(raw: Any) -> float | None:
     return minutes
 
 
+@dataclass(frozen=True)
+class GateBatchSpec:
+    """`gate_batching:` -- run the landing gate once per batch of landings
+    instead of once per bead (docs/plans/gate-batching.md). Off by default.
+
+    enabled: a bead whose own checks are green lands (commits, closes) with
+        a `gate-pending` marker instead of running its landing gate; the
+        scheduler runs the gate over the batch between beads.
+    batch_size: pending landings that trigger the batch gate (also run when
+        nothing is dispatchable).
+    gate_always: path globs; a bead touching one runs its full gate itself.
+    base_env: the environment variable the batch gate sets to the last
+        gate-green commit (also substituted for `{base}` in its commands):
+        a project script that diffs against HEAD must honour it, or an
+        affected-tests command selects nothing on a committed tree.
+    """
+
+    enabled: bool = False
+    batch_size: int = 3
+    gate_always: tuple[str, ...] = ()
+    base_env: str = "ALLOY_GATE_BASE"
+
+    @classmethod
+    def parse(cls, raw: Any) -> "GateBatchSpec":
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ConfigError(f"recipe 'gate_batching' must be a mapping, got {raw!r}")
+        unknown = raw.keys() - {"enabled", "batch_size", "gate_always", "base_env"}
+        if unknown:
+            raise ConfigError(f"unknown gate_batching keys: {', '.join(sorted(map(repr, unknown)))}")
+        enabled = raw.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"gate_batching.enabled must be true or false, got {enabled!r}")
+        size = raw.get("batch_size", 3)
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ConfigError(f"gate_batching.batch_size must be a positive integer, got {size!r}")
+        always = raw.get("gate_always") or []
+        if isinstance(always, str):
+            always = [always]
+        if not isinstance(always, list) or not all(isinstance(g, str) and g.strip() for g in always):
+            raise ConfigError(f"gate_batching.gate_always must be a list of globs, got {always!r}")
+        env = raw.get("base_env", "ALLOY_GATE_BASE")
+        if not isinstance(env, str) or not env.strip().isidentifier():
+            raise ConfigError(f"gate_batching.base_env must be an environment variable name, got {env!r}")
+        return cls(enabled=enabled, batch_size=size, gate_always=tuple(g.strip() for g in always), base_env=env)
+
+
 SCRIPT_GRAPH = "script"
 """The registered graph that runs `prepare:` and `checks:` with no agent."""
 
@@ -703,6 +751,8 @@ class RecipeConfig:
     """fast-track only: reroute a mis-sized bead to a fuller recipe. None: off."""
     dispatch: DispatchSpec = field(default_factory=DispatchSpec)
     """The scheduler's dispatch policy for this recipe's beads (see DispatchSpec)."""
+    gate_batching: GateBatchSpec = field(default_factory=GateBatchSpec)
+    """Batch the landing gate across landings (see GateBatchSpec). Off by default."""
 
     def role(self, name: str) -> RoleSpec:
         try:
@@ -762,6 +812,7 @@ class RecipeConfig:
             checks=checks,
             landing_gate=landing_gate,
             landing_gate_order=GateOrderSpec.parse(raw.get("landing_gate_order")),
+            gate_batching=GateBatchSpec.parse(raw.get("gate_batching")),
             escalate=escalate,
             graph=graph.strip() if graph else None,
             branch_from_tests=bool(sessions.get("branch_from_tests", True)),
