@@ -64,11 +64,73 @@ def column_align(name: str) -> str:
     return "right" if name in RIGHT_ALIGNED else "left"
 
 
-def visible_columns(width: int) -> tuple[str, ...]:
-    """Column keys shown in DataTable#runs at the given terminal width."""
-    if width >= WIDE_WIDTH:
-        return COLUMNS
-    return tuple(name for name in COLUMNS if name not in _WIDE_ONLY_COLUMNS)
+LANE_COLUMN = "lane"
+"""Shown after `bead` only while lanes are in play (`lanes_in_play`)."""
+_DEFAULT_LANE = "main"
+
+
+def lanes_in_play(snapshot: dict[str, Any] | None) -> bool:
+    """True when the snapshot covers more than the default lane: a scheduler,
+    run or queued bead of another lane, several schedulers, or a lane filter.
+    A one-lane project keeps the table it always had."""
+    if not snapshot:
+        return False
+    if snapshot.get("lane_filter") or len(snapshot.get("schedulers") or []) > 1:
+        return True
+    queue = snapshot.get("queue") or {}
+    entries = [
+        snapshot.get("scheduler") or {},
+        *(snapshot.get("runs") or []),
+        *(queue.get("ready") or []),
+        *(queue.get("blocked") or []),
+    ]
+    return any(entry.get("lane") not in (None, _DEFAULT_LANE) for entry in entries)
+
+
+def visible_columns(width: int, snapshot: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Column keys shown in DataTable#runs at the given terminal width; with
+    `snapshot`, the lane column joins after `bead` while lanes are in play."""
+    columns = COLUMNS if width >= WIDE_WIDTH else tuple(name for name in COLUMNS if name not in _WIDE_ONLY_COLUMNS)
+    if lanes_in_play(snapshot):
+        columns = (columns[0], LANE_COLUMN, *columns[1:])
+    return columns
+
+
+def lane_positions(ready: list[dict[str, Any]]) -> list[int]:
+    """Each queued bead's place in its own lane's queue: every lane's
+    scheduler works through its own queue, so a merged view counts per lane."""
+    depth: dict[str, int] = {}
+    positions = []
+    for bead in ready:
+        lane = bead.get("lane") or _DEFAULT_LANE
+        depth[lane] = depth.get(lane, 0) + 1
+        positions.append(depth[lane])
+    return positions
+
+
+def once_table(snapshot: dict[str, Any], mode: str | None = None) -> tuple[tuple[str, ...], list[tuple[str, ...]]]:
+    """Columns and rows of `alloy monitor --once`: every run, then every
+    queued bead (`ready`, with its queue position) -- with a lane column
+    while lanes are in play."""
+    with_lane = lanes_in_play(snapshot)
+    columns = (COLUMNS[0], LANE_COLUMN, *COLUMNS[1:]) if with_lane else COLUMNS
+    rows: list[tuple[str, ...]] = []
+    for run in snapshot.get("runs") or []:
+        row = _row(run, mode)
+        rows.append((row[0], _text(run.get("lane")), *row[1:]) if with_lane else row)
+    if with_lane:
+        queue = snapshot.get("queue") or {}
+        ready = queue.get("ready") or []
+        for position, bead in zip(lane_positions(ready), ready):
+            cells = _blank_cells(
+                bead=bead["bead_id"],
+                status="ready",
+                tests=f"queued #{position}",
+                complexity=_complexity(bead.get("complexity"), mode, recipe=bead.get("recipe")),
+            )
+            cells[LANE_COLUMN] = _text(bead.get("lane"))
+            rows.append(tuple(str(cells.get(column, "-")) for column in columns))
+    return columns, rows
 
 
 def header_line(snapshot: dict[str, Any], mode: str | None = None) -> str:
@@ -115,12 +177,27 @@ def _bead_recipe_suffix(run: dict[str, Any]) -> str:
     return f"({bead_id} · {recipe})"
 
 
+def _schedulers_ascii(snapshot: dict[str, Any]) -> str:
+    """`main running (pid 1), client stopped` for a several-root view."""
+    parts = []
+    for entry in snapshot.get("schedulers") or []:
+        state = f"running (pid {entry.get('pid')})" if entry.get("running") else "stopped"
+        parts.append(f"{entry.get('lane') or _DEFAULT_LANE} {state}")
+    return "schedulers: " + ", ".join(parts)
+
+
 def _header_line_ascii(snapshot: dict[str, Any]) -> str:
     scheduler = snapshot.get("scheduler") or {}
-    if scheduler.get("running"):
-        sched = f"scheduler running (pid {scheduler.get('pid')})"
+    lane = scheduler.get("lane")
+    lane_note = f", lane {lane}" if lane and lane != _DEFAULT_LANE else ""
+    if len(snapshot.get("schedulers") or []) > 1:
+        sched = _schedulers_ascii(snapshot)
+    elif scheduler.get("running"):
+        sched = f"scheduler running (pid {scheduler.get('pid')}{lane_note})"
     else:
-        sched = "scheduler stopped"
+        sched = f"scheduler stopped{f' (lane {lane})' if lane_note else ''}"
+    if snapshot.get("lane_filter"):
+        sched += f"  |  lane filter {snapshot['lane_filter']}"
     ready = f"ready {snapshot.get('ready_count', 0)} (capped at {snapshot.get('ready_capped_at')})"
     lifetime = snapshot.get("lifetime") or {}
     totals = (
@@ -140,10 +217,16 @@ def _header_line_styled(snapshot: dict[str, Any], mode: str) -> str:
     scheduler = snapshot.get("scheduler") or {}
     lifetime = snapshot.get("lifetime") or {}
     arrow = icon("arrow", mode)
-    if scheduler.get("running"):
-        sched = f" {icon('scheduler', mode)} scheduler pid {scheduler.get('pid')}"
+    lane = scheduler.get("lane")
+    lane_note = f" lane {lane}" if lane and lane != _DEFAULT_LANE else ""
+    if len(snapshot.get("schedulers") or []) > 1:
+        sched = f" {icon('scheduler', mode)} {_schedulers_ascii(snapshot)}"
+    elif scheduler.get("running"):
+        sched = f" {icon('scheduler', mode)} scheduler pid {scheduler.get('pid')}{lane_note}"
     else:
-        sched = f" {icon('scheduler', mode)} scheduler stopped"
+        sched = f" {icon('scheduler', mode)} scheduler stopped{lane_note}"
+    if snapshot.get("lane_filter"):
+        sched += f" {icon('arrow_thin', mode)} lane {snapshot['lane_filter']}"
     ready = f" {icon('queue', mode)} ready {snapshot.get('ready_count', 0)}"
     totals = (
         f"  {icon('done', mode)} {lifetime.get('done', 0)}"
@@ -262,7 +345,7 @@ def _queue_tree_rows(ready, blocked, ready_total, queue_open, mode) -> list[Tree
             )
         )
     if queue_open:
-        for index, bead in enumerate(ready, start=1):
+        for index, bead in zip(lane_positions(ready), ready):
             rows.append(_queued_row(bead, queue_index=index, depth=1, mode=mode))
         if ready_total > _QUEUE_READY_CAP:
             more = ready_total - _QUEUE_READY_CAP
@@ -374,7 +457,9 @@ def _epic_bead_label(epic: dict[str, Any], toggle: str, mode: str | None) -> str
 
 
 def _cells_from_run(run: dict[str, Any], mode: str | None = None) -> dict[str, str | Text]:
-    return dict(zip(COLUMNS, _row(run, mode)))
+    cells: dict[str, str | Text] = dict(zip(COLUMNS, _row(run, mode)))
+    cells[LANE_COLUMN] = _text(run.get("lane"))
+    return cells
 
 
 def _prefix_tree_children(children: list[TreeRow]) -> list[TreeRow]:
@@ -418,30 +503,21 @@ def _queued_row(
         row_key = f"epic/{epic_scope}/queued/{bead_id}"
     else:
         row_key = f"queue/{bead_id}"
-    return TreeRow(
-        key=row_key,
-        kind="queued",
-        depth=depth,
-        cells=_blank_cells(
-            bead=bead_id,
-            status="ready",
-            tests=tests,
-            complexity=_complexity(bead.get("complexity"), mode, recipe=bead.get("recipe")),
-        ),
+    cells = _blank_cells(
+        bead=bead_id,
+        status="ready",
+        tests=tests,
+        complexity=_complexity(bead.get("complexity"), mode, recipe=bead.get("recipe")),
     )
+    cells[LANE_COLUMN] = _text(bead.get("lane"))
+    return TreeRow(key=row_key, kind="queued", depth=depth, cells=cells)
 
 
 def _blocked_row(bead: dict[str, Any], depth: int) -> TreeRow:
     blockers = ", ".join(bead.get("blocked_by") or [])
-    return TreeRow(
-        key=f"queue/{bead['bead_id']}",
-        kind="blocked",
-        depth=depth,
-        cells=_blank_cells(
-            bead=f"⊘ {bead['bead_id']}",
-            status=f"by {blockers}",
-        ),
-    )
+    cells = _blank_cells(bead=f"⊘ {bead['bead_id']}", status=f"by {blockers}")
+    cells[LANE_COLUMN] = _text(bead.get("lane"))
+    return TreeRow(key=f"queue/{bead['bead_id']}", kind="blocked", depth=depth, cells=cells)
 
 
 def _done_fold_row(epic: dict[str, Any], depth: int) -> TreeRow:

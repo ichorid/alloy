@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from alloy import beads as bd
+from alloy import lanes
 from alloy.config import ConfigError, RecipeConfig
 from alloy.engine import Engine
 from alloy.limits import installed_harnesses, read_cache, unavailable
@@ -140,6 +141,16 @@ class _BeadIndex:
             if bd._parent_id(r) == parent_id
         ]
 
+    def lane(self, bead_id: str, default: str) -> str:
+        """The bead's lane from its labels; `default` when bd cannot say."""
+        if self.rows is None:
+            try:
+                return self._beads.show(bead_id).lane
+            except (bd.BeadsError, OSError, AttributeError):
+                return default
+        row = self.rows.get(bead_id)
+        return lanes.lane_of(row) if row is not None else default
+
     def summary(self, bead_id: str) -> str | None:
         """The bead's title, or a snippet of its description when it has none."""
         if self.rows is None:
@@ -156,11 +167,15 @@ class _BeadIndex:
         return _bead_summary(row.get("title"), row.get("description"))
 
 
-def build_snapshot(engine: Engine) -> dict[str, Any]:
-    """One frozen-shape view of the scheduler, the queue and every active run."""
+def build_snapshot(engine: Engine, lane: str | None = None) -> dict[str, Any]:
+    """One frozen-shape view of the scheduler, the queue and every active run.
+
+    `lane` keeps one lane's queue and runs (`alloy.lanes`); None, the
+    default, shows every lane, each entry naming its own."""
     prefetch = _Prefetch(engine)
     index = _BeadIndex(engine, prefetch)
     pid = read_pid(engine.paths.scheduler_pid)
+    scheduler_lane = lanes.root_lane(engine.paths.root)
     totals = engine.store.run_status_totals(engine.repo)
     limits = _limits(engine)
     session_data = read_session(engine.paths)
@@ -174,9 +189,11 @@ def build_snapshot(engine: Engine) -> dict[str, Any]:
             for record in engine.store.finished_runs_since(session_data["started_at"], engine.repo)
             if record["run_id"] not in active_ids
         ]
-    runs = [_run_entry(engine, record, limits, index) for record in active_records] + [
-        _run_entry(engine, record, limits, index) for record in finished_records
+    runs = [_run_entry(engine, record, limits, index, scheduler_lane) for record in active_records] + [
+        _run_entry(engine, record, limits, index, scheduler_lane) for record in finished_records
     ]
+    if lane is not None:
+        runs = [run for run in runs if run["lane"] == lane]
     auxiliary_calls = [
         _call_entry(None, call, datetime.now(timezone.utc))
         for call in engine.store.active_calls()
@@ -185,14 +202,25 @@ def build_snapshot(engine: Engine) -> dict[str, Any]:
     return {
         "root": str(engine.paths.root),
         "repo": str(engine.repo),
-        "scheduler": {"running": pid is not None, "pid": pid},
-        "ready_count": _ready_count(prefetch),
+        "scheduler": {"running": pid is not None, "pid": pid, "lane": scheduler_lane},
+        # Every scheduler this view covers: one per root (see merge_snapshots).
+        "schedulers": [
+            {
+                "root": str(engine.paths.root),
+                "repo": str(engine.repo),
+                "lane": scheduler_lane,
+                "running": pid is not None,
+                "pid": pid,
+            }
+        ],
+        "lane_filter": lane,
+        "ready_count": _ready_count(prefetch, lane),
         "ready_capped_at": READY_CAP,
         "lifetime": {status: int(totals.get(status, 0)) for status in LIFETIME_STATUSES},
         "limits": limits,
         "session": session,
         "session_totals": _session_totals(finished_records),
-        "queue": _queue(prefetch, index),
+        "queue": _queue(prefetch, index, lane),
         "runs": runs,
         "auxiliary_calls": auxiliary_calls,
         "epics": _epics(index, runs, active_ids),
@@ -230,21 +258,21 @@ def _limits(engine: Engine) -> dict[str, Any]:
     }
 
 
-def _ready_count(prefetch: _Prefetch) -> int:
+def _ready_count(prefetch: _Prefetch, lane: str | None = None) -> int:
     try:
-        return sum(1 for bead in prefetch.get("ready") if bead.recipe)
+        return sum(1 for bead in prefetch.get("ready") if bead.recipe and lanes.in_lane(bead, lane))
     except (bd.BeadsError, OSError):
         return 0  # the queue is unknowable without bd; the runs are still worth showing
 
 
-def _queue(prefetch: _Prefetch, index: _BeadIndex) -> dict[str, Any]:
+def _queue(prefetch: _Prefetch, index: _BeadIndex, lane: str | None = None) -> dict[str, Any]:
     try:
-        return _build_queue(prefetch, index)
+        return _build_queue(prefetch, index, lane)
     except (bd.BeadsError, OSError):
         return {"ready": [], "ready_total": 0, "blocked": []}
 
 
-def _build_queue(prefetch: _Prefetch, index: _BeadIndex) -> dict[str, Any]:
+def _build_queue(prefetch: _Prefetch, index: _BeadIndex, lane: str | None = None) -> dict[str, Any]:
     """Dispatchable ready beads (Scheduler order) plus blocked beads."""
     from alloy import recipes
 
@@ -258,7 +286,7 @@ def _build_queue(prefetch: _Prefetch, index: _BeadIndex) -> dict[str, Any]:
 
     dispatchable: list[bd.Bead] = []
     for bead in prefetch.get("ready"):
-        if (bead.recipe or default_recipe) in known:
+        if (bead.recipe or default_recipe) in known and lanes.in_lane(bead, lane):
             dispatchable.append(bead)
 
     ready = [
@@ -269,6 +297,7 @@ def _build_queue(prefetch: _Prefetch, index: _BeadIndex) -> dict[str, Any]:
             "priority": bead.priority,
             "complexity": bead.complexity_override,
             "epic_id": index.epic_for(bead.id),
+            "lane": bead.lane,
         }
         for bead in dispatchable[:QUEUE_READY_CAP]
     ]
@@ -278,8 +307,10 @@ def _build_queue(prefetch: _Prefetch, index: _BeadIndex) -> dict[str, Any]:
             "title": _bead_summary(bead.title, bead.description),
             "blocked_by": list(bead.blocked_by),
             "epic_id": index.epic_for(bead.id),
+            "lane": bead.lane,
         }
         for bead in prefetch.get("blocked")
+        if lanes.in_lane(bead, lane)
     ]
     return {"ready": ready, "ready_total": len(dispatchable), "blocked": blocked}
 
@@ -316,7 +347,13 @@ def _epics(
         return []
 
 
-def _run_entry(engine: Engine, record: dict[str, Any], limits: dict[str, Any], index: _BeadIndex) -> dict[str, Any]:
+def _run_entry(
+    engine: Engine,
+    record: dict[str, Any],
+    limits: dict[str, Any],
+    index: _BeadIndex,
+    default_lane: str = lanes.DEFAULT_LANE,
+) -> dict[str, Any]:
     run_id = record["run_id"]
     checkpoint = engine.graph_snapshot_for_run(run_id)
     state: dict[str, Any] = (checkpoint or {}).get("values") or {}
@@ -363,6 +400,7 @@ def _run_entry(engine: Engine, record: dict[str, Any], limits: dict[str, Any], i
         "branch": record["branch"],
         "epic_id": index.epic_for(record["bead_id"]),
         "title": index.summary(record["bead_id"]),
+        "lane": index.lane(record["bead_id"], default_lane),
     }
 
 
@@ -442,3 +480,56 @@ def _parse(value: str | None) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def merge_snapshots(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    """One view over several roots (one scheduler each, usually one per lane)
+    sharing one Beads database: the first snapshot's shape, with every
+    scheduler in `schedulers`, the runs of all of them, the queues unioned by
+    bead id and the run totals summed. `scheduler`, `root`, `repo`, `session`
+    and `limits` stay the first root's, so a one-root reader keeps working."""
+    if not snapshots:
+        raise ValueError("merge_snapshots needs at least one snapshot")
+    first = snapshots[0]
+    if len(snapshots) == 1:
+        return first
+    merged = dict(first)
+    merged["schedulers"] = [entry for snap in snapshots for entry in snap.get("schedulers") or []]
+    merged["ready_count"] = max(int(snap.get("ready_count") or 0) for snap in snapshots)
+    for key in ("lifetime", "session_totals"):
+        totals: dict[str, int] = {}
+        for snap in snapshots:
+            for status, count in (snap.get(key) or {}).items():
+                totals[status] = totals.get(status, 0) + int(count or 0)
+        merged[key] = totals
+    merged["runs"] = [run for snap in snapshots for run in snap.get("runs") or []]
+    merged["auxiliary_calls"] = [call for snap in snapshots for call in snap.get("auxiliary_calls") or []]
+    merged["queue"] = _merge_queues([snap.get("queue") or {} for snap in snapshots])
+    merged["epics"] = _merge_epics([snap.get("epics") or [] for snap in snapshots])
+    return merged
+
+
+def _merge_queues(queues: list[dict[str, Any]]) -> dict[str, Any]:
+    ready: dict[str, dict[str, Any]] = {}
+    blocked: dict[str, dict[str, Any]] = {}
+    for queue in queues:
+        for entry in queue.get("ready") or []:
+            ready.setdefault(entry["bead_id"], entry)
+        for entry in queue.get("blocked") or []:
+            blocked.setdefault(entry["bead_id"], entry)
+    ordered = sorted(ready.values(), key=lambda entry: (entry.get("priority", 2), entry["bead_id"]))
+    total = max([int(queue.get("ready_total") or 0) for queue in queues] + [len(ordered)])
+    return {"ready": ordered[:QUEUE_READY_CAP], "ready_total": total, "blocked": list(blocked.values())}
+
+
+def _merge_epics(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    epics: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        for epic in group:
+            seen = epics.get(epic["epic_id"])
+            if seen is None:
+                epics[epic["epic_id"]] = dict(epic)
+                continue
+            seen["running"] = int(seen.get("running", 0)) + int(epic.get("running", 0))
+            seen["judge"] = int(seen.get("judge", 0)) + int(epic.get("judge", 0))
+    return [epics[key] for key in sorted(epics)]

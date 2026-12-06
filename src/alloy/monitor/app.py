@@ -204,7 +204,7 @@ class MonitorApp(App[None]):
         # never shrinks it back down. Rebuild the columns fresh every refresh
         # so a column goes narrow again once its long-lived content does.
         table.clear(columns=True)
-        visible = visible_columns(table_width)
+        visible = visible_columns(table_width, snapshot)
         for column in visible:
             label: str | Text = column
             if column_align(column) == "right":
@@ -303,7 +303,7 @@ class MonitorApp(App[None]):
     def _sync_runs_table_columns(self, width: int | None = None) -> bool:
         """Align DataTable#runs columns with the current terminal width tier."""
         table = self.query_one("#runs", DataTable)
-        wanted = list(visible_columns(width if width is not None else self.size.width))
+        wanted = list(visible_columns(width if width is not None else self.size.width, self._snapshot))
         current = [column.key.value for column in table.ordered_columns]
         if current == wanted:
             return False

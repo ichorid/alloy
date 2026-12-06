@@ -54,6 +54,9 @@ TOP_LEVEL_KEYS = {
     "queue",
     "epics",
     "auxiliary_calls",
+    # lanes (docs/lanes.md): additive fields
+    "schedulers",
+    "lane_filter",
 }
 EPIC_ENTRY_KEYS = {
     "epic_id",
@@ -65,8 +68,8 @@ EPIC_ENTRY_KEYS = {
     "judge",
 }
 QUEUE_KEYS = {"ready", "ready_total", "blocked"}
-READY_ENTRY_KEYS = {"bead_id", "title", "recipe", "priority", "complexity", "epic_id"}
-BLOCKED_ENTRY_KEYS = {"bead_id", "title", "blocked_by", "epic_id"}
+READY_ENTRY_KEYS = {"bead_id", "title", "recipe", "priority", "complexity", "epic_id", "lane"}
+BLOCKED_ENTRY_KEYS = {"bead_id", "title", "blocked_by", "epic_id", "lane"}
 RUN_ENTRY_KEYS = {
     "bead_id",
     "run_id",
@@ -93,6 +96,7 @@ RUN_ENTRY_KEYS = {
     "models_used_by_role",
     "epic_id",
     "title",
+    "lane",
 }
 CURRENT_CALL_KEYS = {
     "role",
@@ -238,7 +242,7 @@ def test_scheduler_running_reflects_a_live_pidfile(project, alloy_home):
 
     snapshot = build_snapshot(engine)
 
-    assert snapshot["scheduler"] == {"running": True, "pid": os.getpid()}
+    assert snapshot["scheduler"] == {"running": True, "pid": os.getpid(), "lane": "main"}
 
 
 def test_lifetime_counts_every_terminal_status_from_run_status_totals(project, alloy_home):
@@ -1125,6 +1129,7 @@ def test_snapshot_queue_ready_matches_scheduler_dispatch_order(project, alloy_ho
         "priority": 0,
         "complexity": None,
         "epic_id": "alloy-epic",
+        "lane": "main",
     }
     assert queue["ready"][1]["recipe"] == "tdd-loop"
     assert queue["ready"][2]["recipe"] == "tdd-loop"
