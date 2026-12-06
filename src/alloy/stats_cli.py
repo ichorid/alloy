@@ -136,6 +136,16 @@ def _render_gate(p: dict) -> None:
     )
     if p["areas"]:
         console.print("by change area (h): " + ", ".join(f"{k} {v}" for k, v in p["areas"].items()))
+    batching = p.get("batching")
+    if batching:
+        console.print(
+            f"gate batching: {batching['groups']} group gate(s), size mean {batching['group_size_mean']} "
+            f"median {batching['group_size_median']} max {batching['group_size_max']}, results {batching['results']}; "
+            f"{batching['grouped_landings']} grouped landing(s) skipped ~{batching['own_gates_skipped_h']} h of own "
+            f"gates ({batching['unestimated_landings']} without an estimate), group gates took "
+            f"{batching['group_gate_h']} h: saved ~{batching['saved_h']} h"
+        )
+        _table("gate decisions by rule", batching["rules"], ["rule", "decisions", "actions"])
 
 
 def _render_stops(p: dict) -> None:

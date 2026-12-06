@@ -81,6 +81,10 @@ class StatsData:
     scheduler_events: list[dict] = field(default_factory=list)
     idle: list[dict] = field(default_factory=list)
     events: list[dict] = field(default_factory=list)
+    gate_decisions: list[dict] = field(default_factory=list)
+    """Gate batching (alloy.gate_batch): one row per landing decision."""
+    gate_landings: list[dict] = field(default_factory=list)
+    gate_runs: list[dict] = field(default_factory=list)
     has_check_runs: bool = False
     has_lifecycle: bool = False
 
@@ -111,6 +115,18 @@ def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str 
         if data.has_check_runs:
             checks = _select(conn, tables, "check_runs", "WHERE started_at >= ? ORDER BY started_at, id", (since_iso,))
             data.checks = [c for c in checks if _bead_match(c.get("bead_id"), bead)]
+        data.gate_decisions = [
+            r
+            for r in _select(conn, tables, "gate_decisions", "WHERE created_at >= ? ORDER BY id", (since_iso,))
+            if _bead_match(r.get("bead_id"), bead)
+        ]
+        data.gate_landings = [
+            r
+            for r in _select(conn, tables, "gate_batch_landings", "WHERE created_at >= ? ORDER BY id", (since_iso,))
+            if _bead_match(r.get("bead_id"), bead)
+        ]
+        if bead is None:
+            data.gate_runs = _select(conn, tables, "gate_batch_runs", "WHERE started_at >= ? ORDER BY id", (since_iso,))
         if bead is None:
             data.scheduler_events = _select(
                 conn, tables, "scheduler_events", "WHERE at >= ? ORDER BY at, id", (since_iso,)
@@ -495,6 +511,47 @@ def report_gate(data: StatsData, *, limit: int = 30) -> dict[str, Any]:
         "areas": {area: _hours(s) for area, s in sorted(per_area.items(), key=lambda kv: -kv[1])},
         "cached": sum(1 for c in gate if c.get("outcome") == OUTCOME_CACHED),
         "backfilled_rows": _backfilled(gate),
+        "batching": report_batching(data),
+    }
+
+
+def report_batching(data: StatsData) -> dict[str, Any] | None:
+    """Gate batching (alloy.gate_batch): decisions by rule, group sizes and
+    results, and the gate time saved -- the own gates the grouped landings
+    skipped (each landing's estimate: its checks' median landing-gate time)
+    minus the group gates actually run (bisects included). None when the
+    window has no batching rows."""
+    if not (data.gate_decisions or data.gate_landings or data.gate_runs):
+        return None
+    by_rule: dict[str, dict[str, Any]] = {}
+    for row in data.gate_decisions:
+        entry = by_rule.setdefault(row["rule"], {"rule": row["rule"], "decisions": 0, "actions": defaultdict(int)})
+        entry["decisions"] += 1
+        entry["actions"][row["action"]] += 1
+    rules = [
+        {"rule": e["rule"], "decisions": e["decisions"], "actions": dict(e["actions"])}
+        for e in sorted(by_rule.values(), key=lambda e: -e["decisions"])
+    ]
+    sizes = [int(r["landings"]) for r in data.gate_runs]
+    results: dict[str, int] = defaultdict(int)
+    for run in data.gate_runs:
+        results[run["result"]] += 1
+    skipped_s = sum(float(r["est_gate_s"]) for r in data.gate_landings if r.get("est_gate_s") is not None)
+    unestimated = sum(1 for r in data.gate_landings if r.get("est_gate_s") is None)
+    gate_s = sum(float(r["duration_s"]) for r in data.gate_runs)
+    return {
+        "decisions": len(data.gate_decisions),
+        "rules": rules,
+        "groups": len(data.gate_runs),
+        "group_size_mean": _round(sum(sizes) / len(sizes)) if sizes else None,
+        "group_size_median": median(sizes),
+        "group_size_max": max(sizes) if sizes else None,
+        "results": dict(results),
+        "grouped_landings": len(data.gate_landings),
+        "own_gates_skipped_h": _hours(skipped_s),
+        "unestimated_landings": unestimated,
+        "group_gate_h": _hours(gate_s),
+        "saved_h": _hours(skipped_s - gate_s),
     }
 
 
