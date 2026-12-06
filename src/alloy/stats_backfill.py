@@ -411,6 +411,19 @@ def lifecycle_from_log(lines: list[LogLine]) -> tuple[list[dict], list[dict]]:
     return replay.events, replay.idle
 
 
+def _before_live(at: str, since: datetime | None, first_live: str | None) -> bool:
+    """In the window and before the first live `start`. Compared as times, at
+    whole seconds: a log line has whole seconds and the live row a fraction,
+    so the log's own line for that first live start (same second) is not
+    history and must not be written a second time."""
+    moment = datetime.fromisoformat(at)
+    if since is not None and moment < since:
+        return False
+    if first_live is None:
+        return True
+    return moment < datetime.fromisoformat(first_live).replace(microsecond=0)
+
+
 def backfill_lifecycle(store: Store, paths: AlloyPaths, since: datetime | None, dry_run: bool) -> dict[str, int]:
     summary = {"scheduler_events_written": 0, "scheduler_idle_written": 0}
     log_path = paths.scheduler_log
@@ -429,10 +442,8 @@ def backfill_lifecycle(store: Store, paths: AlloyPaths, since: datetime | None, 
     fallback_end = datetime.fromtimestamp(log_path.stat().st_mtime, tz=timezone.utc)
     lines = parse_log(log_path.read_text(encoding="utf-8", errors="replace"), run_starts, fallback_end=fallback_end)
     events, idle = lifecycle_from_log(lines)
-    low = since.isoformat() if since else ""
-    high = first_live or "9999"
-    events = [e for e in events if low <= e["at"] < high]
-    idle = [i for i in idle if low <= i["started_at"] < high]
+    events = [e for e in events if _before_live(e["at"], since, first_live)]
+    idle = [i for i in idle if _before_live(i["started_at"], since, first_live)]
     summary["scheduler_events_written"] = len(events)
     summary["scheduler_idle_written"] = len(idle)
     if dry_run:

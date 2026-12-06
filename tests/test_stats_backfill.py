@@ -211,6 +211,34 @@ def test_lifecycle_backfill_stops_at_the_first_live_start(root, tmp_path):
     assert rows == [("start", 21, "backfill", 1), ("stop", 21, "backfill", 1), ("start", 22, "live", 0)]
 
 
+def test_the_log_line_of_the_first_live_start_is_not_backfilled_again(root, tmp_path):
+    """The live row has a fraction of a second and the log line has whole
+    seconds; as strings, '...:05+00:00' sorts before '...:05.84+00:00', which
+    let the live start's own log line through as a second, backfilled start
+    (seen on the Tentura copy, 2026-12-06)."""
+    first = T0.astimezone()
+    live = T0.replace(microsecond=0) + timedelta(minutes=5, microseconds=839884)
+    log = "\n".join(
+        [
+            f"{_local(first)} INFO    alloy.scheduler: scheduler up (pid 21, poll 15s, repo /r)",
+            f"{_local(first + timedelta(minutes=1))} INFO    alloy.scheduler: scheduler down",
+            f"{_local(live)} INFO    alloy.scheduler: scheduler up (pid 22, poll 15s, repo /r)",
+        ]
+    )
+    (root / "scheduler.log").write_text(log + "\n", encoding="utf-8")
+    os.utime(root / "scheduler.log", (T0.timestamp() + 600, T0.timestamp() + 600))
+    store = Store(root / "alloy.db")
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO scheduler_events (at, event, pid, reason) VALUES (?, 'start', 22, 'deploy')",
+            (live.isoformat(),),
+        )
+    backfill(AlloyPaths(root), repo=tmp_path)
+    with store.connect() as conn:
+        rows = [tuple(r) for r in conn.execute("SELECT event, pid, source FROM scheduler_events ORDER BY at, id")]
+    assert rows == [("start", 21, "backfill"), ("stop", 21, "backfill"), ("start", 22, "live")]
+
+
 LIVE_ROOT = Path("/home/vader/MY_SRC/tentura/.alloy")
 
 
