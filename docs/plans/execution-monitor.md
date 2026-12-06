@@ -302,6 +302,16 @@ omitted):
 }
 ```
 
+**Shape note (lanes, 2026-12):** fields were added, none removed or
+renamed. `scheduler` gains `"lane"`; the top level gains `"schedulers"` (one
+`{root, repo, lane, running, pid}` per watched root; one entry for a
+single-root view) and `"lane_filter"` (`null` = every lane, else the
+`--lane` value); every `runs[]`, `queue.ready[]` and `queue.blocked[]` entry
+gains `"lane"`. With several `--root`s (or `--roots A,B`) the snapshots are
+merged: `scheduler`, `root`, `repo`, `session` and `limits` stay the first
+root's, `runs`/`auxiliary_calls` are concatenated, the queue is unioned by
+bead id and lifetime/session totals are summed. See docs/lanes.md.
+
 A run with no in-flight call has `"current_calls": []` (not `null`). A run
 that has not reached the judge stage has `"judge": null`. A run with no
 recorded usage has `"tokens": {"input_tokens": 0, "output_tokens": 0,

@@ -159,6 +159,10 @@ alloy assign-recipe tdd-loop-sonnet [--from tdd-loop] [--apply]   # retarget bea
   `alloy:default:recipe` never override a bead's own `alloy_recipe`. The
   scheduler logs how many ready beads pin another recipe; `alloy
   assign-recipe` retargets them and skips epics and human-operated beads.
+- **Lanes: two schedulers, one Beads database.** A bead labelled
+  `lane:<name>` is dispatched only by a scheduler started with `--lane
+  <name>` (its own checkout and `--root`); unlabelled beads belong to lane
+  `main`, the default. See [docs/lanes.md](docs/lanes.md).
 - **Fresh worktrees can run a setup hook.** An executable
   `<repo>/.alloy/worktree-setup` runs inside every newly created worktree
   (codegen, dependency fetch), with `ALLOY_PRIMARY_CHECKOUT` and
