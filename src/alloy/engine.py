@@ -1132,8 +1132,13 @@ class Engine:
                 sha=sha,
                 paths=list(pending.get("paths") or []),
                 recipe=recipe_name,
-                batch_size=ctx.recipe.gate_batching.batch_size,
+                batch_size=ctx.recipe.gate_batching.group_cap,
                 deferred=bool(pending.get("deferred")),
+                gate_request=bool(pending.get("gate_request")),
+                epic=pending.get("epic"),
+                rule=pending.get("rule"),
+                reason=pending.get("reason"),
+                est_gate_s=pending.get("est_gate_s"),
             )
         except Exception:
             log.exception("%s: could not record the gate-batch landing of %s", bead_id, sha)

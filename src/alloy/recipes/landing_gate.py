@@ -214,7 +214,9 @@ def _make_node_landing_gate(ctx):
         records: list[dict[str, Any]] = []
         memo = dict(state.get("landing_gate_base_failures") or {})
         known_red = dict(state.get("known_red") or {})
-        journal: list[str] = []
+        journal: list[str] = [f"iteration {iteration}: landing gate {member['why']}"] if member else []
+        if member is not None and member.get("own_gate"):
+            member = None  # a group of one: this run's own gate, no landing row
         if len(selected) > 1 and getattr(ctx.recipe, "landing_gate_order", None) is not None:
             selected, order_line = _ordered(ctx, selected, changed, iteration)
             journal.append(f"iteration {iteration}: {order_line}")
@@ -257,9 +259,11 @@ def _make_node_landing_gate(ctx):
 
 
 def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: list[CommandSpec]):
-    """`gate_batching` (off by default): {paths, deferred, checks, why} when
-    this landing belongs to a gate batch -- deferred (its gate runs with the
-    batch) or, while the batch is red, after its own gate -- else None."""
+    """`gate_batching` (off by default): {paths, deferred, checks, why, ...}
+    when this landing belongs to a gate group -- deferred (its gate runs with
+    the group) or, while the batch is red, after its own gate; `own_gate` for
+    a `marked` gate-now decision with nothing pending (a group of one); else
+    None."""
     spec = getattr(ctx.recipe, "gate_batching", None)
     if spec is None or not spec.enabled:
         return None
@@ -269,9 +273,83 @@ def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: 
     defer, why = gate_batch.defer_reason(
         ctx.recipe, changed, selected, store=ctx.store, repo=repo, budget_landed=bool(state.get("budget_landed"))
     )
+    if defer and spec.marked:
+        return _marked_membership(ctx, spec, changed, selected)
     if not defer and not gate_batch.is_red(ctx.store, repo):
         return None
     return {"paths": list(changed), "deferred": defer, "checks": [s.cmd for s in selected], "why": why}
+
+
+def _complexity(bead) -> str | None:
+    meta = getattr(bead, "metadata", None) or {}
+    value = meta.get("alloy_complexity") or meta.get("alloy_complexity_estimated")
+    return str(value) if value else None
+
+
+def _marked_membership(ctx, spec, changed: list[str], selected: list[CommandSpec]) -> dict[str, Any]:
+    """`mode: marked`: the bead's `alloy_gate` mark and, for `auto`, the
+    policy decide (alloy.gate_policy). One journal line and one
+    `gate_decisions` row per decision."""
+    from alloy import gate_batch
+    from alloy import gate_policy as gp
+
+    store, repo, bead = ctx.store, ctx.worktrees.repo, ctx.bead
+    rows = gate_batch.open_rows(store, repo)
+    graph = None
+    if ctx.beads is not None:
+        try:
+            graph = gp.BeadGraph.load(ctx.beads)
+        except Exception:
+            log.warning("%s: bead graph unreadable for the gate decision", bead.id, exc_info=True)
+    place = gp.place_of(graph, bead.id, [r["bead_id"] for r in rows])
+    metadata = (graph.rows.get(bead.id) or {}).get("metadata") if graph is not None else None
+    mark = gp.mark_of(metadata if isinstance(metadata, dict) else bead.metadata)
+    diff = gp.shape(spec, changed)
+    p_fail = gp.p_fail(ctx.recipe, [Path(ctx.worktree.path), Path(repo)], selected, changed)
+    est = gp.estimated_gate_seconds(store, [check.cmd for check in selected])
+    decision = gp.decide(
+        spec,
+        mark=mark,
+        diff=diff,
+        complexity=_complexity(bead),
+        p_fail=p_fail,
+        pending=len(rows),
+        chain_pending=sum(1 for r in rows if place.epic and r.get("epic") == place.epic),
+        place=place,
+    )
+    action = gp.OWN_GATE if decision.gate_now and not rows else decision.action
+    gate_batch.record_decision(
+        store,
+        repo=repo,
+        run_id=getattr(ctx, "run_id", None),
+        bead_id=bead.id,
+        mode=spec.mode,
+        mark=mark,
+        action=action,
+        rule=decision.rule,
+        reason=decision.reason,
+        files=diff.files,
+        packages=len(diff.packages),
+        p_fail=p_fail,
+        est_gate_s=est,
+        group_size=len(rows) + 1,
+    )
+    note = f"; {place.note}" if place.note else ""
+    why = f"gate decision {action} ({decision.rule}): {decision.reason}; group of {len(rows) + 1}{note}"
+    log.info("%s: %s", bead.id, why)
+    if action == gp.OWN_GATE:
+        return {"own_gate": True, "deferred": False, "why": why}
+    return {
+        "paths": list(changed),
+        "deferred": True,
+        "gate_request": decision.gate_now,
+        "checks": [check.cmd for check in selected],
+        "why": why,
+        "epic": place.epic,
+        "rule": decision.rule,
+        "reason": decision.reason,
+        "est_gate_s": est,
+    }
 
 
 def _gate_failed(ctx, state: dict[str, Any], spec: CommandSpec, result: CheckResult) -> dict[str, Any]:

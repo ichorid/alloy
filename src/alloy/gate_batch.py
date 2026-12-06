@@ -1,6 +1,10 @@
-"""Gate batching: one landing gate per batch of landings (docs/plans/gate-batching.md).
+"""Gate batching: one landing gate per group of landings (docs/plans/gate-batching.md).
 
-Off unless a recipe sets `gate_batching: {enabled: true}`. Then:
+Off unless a recipe sets `gate_batching: {enabled: true}` (`mode: count`, a
+group of `batch_size`) or `gate_batching: {mode: marked}` (groups by
+judgement: alloy.gate_policy decides per landing; a gate-now landing with
+pending landings before it is recorded with `gate_request`, and the scheduler
+runs the group's gate right after it). Then:
 
 - `landing_gate` defers a bead's gate (`defer_reason` is None) and the bead
   lands with the `Alloy-Gate: pending` trailer; the engine records a row here
@@ -12,11 +16,16 @@ Off unless a recipe sets `gate_batching: {enabled: true}`. Then:
   (`git checkout --detach`, restored in a `finally`) until one is green; the
   landing after it is the culprit: its bead is reopened with the log, and
   `holder()` holds every other bead until a batch gate is green again.
-- `pending_reachable()` is the push guard (`alloy gate pending --fail-if-pending`).
+- `pending_reachable()` is the push guard (`alloy gate pending --fail-if-pending`);
+  `request()` (`alloy gate request`) asks the scheduler for the group's gate
+  before a push or a lane merge.
 
-State lives in two tables of `alloy.db`, created on first use:
-`gate_batch_landings` (one row per landing) and `gate_batch_status` (one row
-per repository: idle / red / red-unattributed / bisecting).
+State lives in tables of `alloy.db`, created on first use:
+`gate_batch_landings` (one row per landing), `gate_batch_status` (one row
+per repository: idle / red / red-unattributed / bisecting, plus a pending
+request), `gate_decisions` (every landing's gate decision and its reason) and
+`gate_batch_runs` (every group gate: size, result, duration), which `alloy
+stats gate` reports.
 """
 
 from __future__ import annotations
@@ -39,8 +48,9 @@ log = logging.getLogger("alloy.gate_batch")
 
 GATE_TRAILER = "Alloy-Gate: pending"
 GREEN_REF = "refs/alloy/gate-green"
-META_GATE = "alloy_gate"
-"""Bead metadata: pending / green / red."""
+META_GATE_STATE = "alloy_gate_state"
+"""Bead metadata: pending / green / red. (`alloy_gate` is the here/defer/auto
+mark, alloy.gate_policy.)"""
 STAGE_BATCH_GATE = "batch-gate"
 EVENT_GATE_BATCH = "gate-batch"
 
@@ -60,7 +70,12 @@ _SCHEMA = (
         state TEXT NOT NULL,
         created_at TEXT NOT NULL,
         resolved_at TEXT,
-        note TEXT
+        note TEXT,
+        gate_request INTEGER NOT NULL DEFAULT 0,
+        epic TEXT,
+        rule TEXT,
+        reason TEXT,
+        est_gate_s REAL
     )""",
     """CREATE TABLE IF NOT EXISTS gate_batch_status (
         repo TEXT PRIMARY KEY,
@@ -70,7 +85,38 @@ _SCHEMA = (
         branch TEXT,
         head TEXT,
         updated_at TEXT NOT NULL,
-        detail TEXT
+        detail TEXT,
+        request TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS gate_decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        run_id TEXT,
+        bead_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        mark TEXT,
+        action TEXT NOT NULL,
+        rule TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        files INTEGER,
+        packages INTEGER,
+        p_fail REAL,
+        est_gate_s REAL,
+        group_size INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS gate_batch_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        batch TEXT NOT NULL,
+        reason TEXT,
+        landings INTEGER NOT NULL,
+        checks INTEGER NOT NULL,
+        result TEXT NOT NULL,
+        culprit TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT NOT NULL,
+        duration_s REAL NOT NULL
     )""",
 )
 
@@ -109,6 +155,8 @@ def status(store, repo: Path | str) -> dict[str, Any]:
 
 
 def _set_status(store, repo: Path | str, state: str, **fields: Any) -> None:
+    """Replace the repository's status row; a pending `request` is kept
+    unless `request=` is passed (None clears it)."""
     values = {
         "culprit": None,
         "red_after_id": None,
@@ -117,10 +165,12 @@ def _set_status(store, repo: Path | str, state: str, **fields: Any) -> None:
         "detail": None,
         **fields,
     }
+    if "request" not in fields:
+        values["request"] = status(store, repo).get("request")
     with _conn(store) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO gate_batch_status (repo, state, culprit, red_after_id, branch, head, updated_at,"
-            " detail) VALUES (?,?,?,?,?,?,?,?)",
+            " detail, request) VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 str(repo),
                 state,
@@ -130,8 +180,20 @@ def _set_status(store, repo: Path | str, state: str, **fields: Any) -> None:
                 values["head"],
                 utcnow().isoformat(),
                 values["detail"],
+                values["request"],
             ),
         )
+
+
+def request(store, repo: Path | str, why: str) -> int:
+    """`alloy gate request`: run the group's gate at the next pick (before a
+    push or a lane merge). Returns the number of open landings it covers."""
+    current = status(store, repo)
+    _set_status(store, repo, current["state"], **{k: current.get(k) for k in _STATUS_FIELDS}, request=why)
+    return len(open_rows(store, repo))
+
+
+_STATUS_FIELDS = ("culprit", "red_after_id", "branch", "head", "detail")
 
 
 def open_rows(store, repo: Path | str) -> list[dict[str, Any]]:
@@ -198,13 +260,21 @@ def record_landing(
     recipe: str,
     batch_size: int,
     deferred: bool,
+    gate_request: bool = False,
+    epic: str | None = None,
+    rule: str | None = None,
+    reason: str | None = None,
+    est_gate_s: float | None = None,
 ) -> int:
     """One `gate_batch_landings` row for a landed commit; the bead's
-    `alloy_gate` metadata says it waits for a batch gate."""
+    `alloy_gate_state` metadata says it waits for a batch gate.
+    `batch_size` is the group cap (`GateBatchSpec.group_cap`);
+    `gate_request` asks for the group's gate right after this landing."""
+    note = "deferred" if deferred else "own gate ran (batch red)"
     with _conn(store) as conn:
         cursor = conn.execute(
             "INSERT INTO gate_batch_landings (repo, bead_id, run_id, sha, paths_json, recipe, batch_size, state,"
-            " created_at, note) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " created_at, note, gate_request, epic, rule, reason, est_gate_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 str(repo),
                 bead_id,
@@ -215,12 +285,61 @@ def record_landing(
                 batch_size,
                 PENDING,
                 utcnow().isoformat(),
-                "deferred" if deferred else "own gate ran (batch red)",
+                note,
+                int(gate_request),
+                epic,
+                rule,
+                reason,
+                est_gate_s,
             ),
         )
         row_id = int(cursor.lastrowid)
     _bead_metadata(beads, bead_id, PENDING)
     return row_id
+
+
+def record_decision(
+    store,
+    *,
+    repo: Path | str,
+    run_id: str | None,
+    bead_id: str,
+    mode: str,
+    mark: str | None,
+    action: str,
+    rule: str,
+    reason: str,
+    files: int | None,
+    packages: int | None,
+    p_fail: float | None,
+    est_gate_s: float | None,
+    group_size: int,
+) -> None:
+    """A `gate_decisions` row (`alloy stats gate`). Never fatal."""
+    try:
+        with _conn(store) as conn:
+            conn.execute(
+                "INSERT INTO gate_decisions (repo, run_id, bead_id, mode, mark, action, rule, reason, files, packages,"
+                " p_fail, est_gate_s, group_size, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(repo),
+                    run_id,
+                    bead_id,
+                    mode,
+                    mark,
+                    action,
+                    rule,
+                    reason,
+                    files,
+                    packages,
+                    p_fail,
+                    est_gate_s,
+                    group_size,
+                    utcnow().isoformat(),
+                ),
+            )
+    except Exception:
+        log.warning("%s: could not record the gate decision", bead_id, exc_info=True)
 
 
 def commit_message(bead, pending: dict[str, Any] | None) -> str:
@@ -236,9 +355,9 @@ def _bead_metadata(beads, bead_id: str, value: str) -> None:
     if beads is None:
         return
     try:
-        beads.set_metadata(bead_id, {META_GATE: value})
+        beads.set_metadata(bead_id, {META_GATE_STATE: value})
     except Exception:
-        log.warning("%s: could not set %s=%s", bead_id, META_GATE, value, exc_info=True)
+        log.warning("%s: could not set %s=%s", bead_id, META_GATE_STATE, value, exc_info=True)
 
 
 # -- scheduling -------------------------------------------------------------------
@@ -247,17 +366,25 @@ def _bead_metadata(beads, bead_id: str, value: str) -> None:
 def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     """Why the batch gate should run now, or None."""
     rows = open_rows(store, repo)
-    if not rows:
-        return None
     state = status(store, repo)
+    if not rows:
+        if state.get("request"):
+            _set_status(store, repo, state["state"], **{k: state.get(k) for k in _STATUS_FIELDS}, request=None)
+        return None
     if state["state"] == RED_UNATTRIBUTED:
         return None  # a human decides (`alloy gate clear` or a fix by hand)
     if state["state"] == RED:
         after = state.get("red_after_id") or 0
         return "the red batch's culprit landed again" if any(row["id"] > after for row in rows) else None
+    asked = [row for row in rows if row.get("gate_request")]
+    if asked:
+        last = asked[-1]
+        return f"gate requested by {last['bead_id']} ({last.get('rule') or 'here'}) over {len(rows)} landing(s)"
+    if state.get("request"):
+        return f"requested ({state['request']}) over {len(rows)} landing(s)"
     size = min(int(row["batch_size"]) for row in rows)
     if len(rows) >= size:
-        return f"{len(rows)} pending landing(s) >= batch_size {size}"
+        return f"{len(rows)} pending landing(s) >= group cap {size}"
     if queue_empty:
         return f"queue empty with {len(rows)} pending landing(s)"
     return None
@@ -398,11 +525,41 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
     newest = rows[-1]["bead_id"]
     counter = [0]
     log.info("%s: batch gate over %d landing(s), %d check(s) (%s)", batch, len(rows), len(checks), reason)
+    started = utcnow()
     _, red = await _run_all(engine, checks, base=base, log_dir=log_dir, batch=batch, bead=newest, counter=counter)
     if not red:
         _green(engine, rows, batch)
-        return {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
-    return await _bisect(engine, rows, red, base=base, batch=batch, log_dir=log_dir, counter=counter)
+        summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
+    else:
+        summary = await _bisect(engine, rows, red, base=base, batch=batch, log_dir=log_dir, counter=counter)
+    _record_run(
+        store, repo, batch=batch, reason=reason, rows=rows, checks=len(checks), summary=summary, started=started
+    )
+    return summary
+
+
+def _record_run(store, repo, *, batch: str, reason: str, rows, checks: int, summary, started: datetime) -> None:
+    ended = utcnow()
+    try:
+        with _conn(store) as conn:
+            conn.execute(
+                "INSERT INTO gate_batch_runs (repo, batch, reason, landings, checks, result, culprit, started_at,"
+                " ended_at, duration_s) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(repo),
+                    batch,
+                    reason,
+                    len(rows),
+                    checks,
+                    summary["result"],
+                    summary.get("culprit"),
+                    started.isoformat(),
+                    ended.isoformat(),
+                    (ended - started).total_seconds(),
+                ),
+            )
+    except Exception:
+        log.warning("%s: could not record the batch gate run", batch, exc_info=True)
 
 
 def _green(engine, rows: list[dict[str, Any]], batch: str) -> None:
@@ -414,7 +571,7 @@ def _green(engine, rows: list[dict[str, Any]], batch: str) -> None:
             "UPDATE gate_batch_landings SET state = ?, resolved_at = ?, note = ? WHERE id = ?",
             [(GREEN, now, f"green in {batch}", row["id"]) for row in rows],
         )
-    _set_status(store, repo, IDLE, detail=f"green in {batch} at {head[:12]}")
+    _set_status(store, repo, IDLE, detail=f"green in {batch} at {head[:12]}", request=None)
     _git(repo, "update-ref", GREEN_REF, head, check=False)
     for row in rows:
         _bead_metadata(engine.beads, row["bead_id"], GREEN)
@@ -492,7 +649,7 @@ def _reopen(engine, culprit: dict[str, Any], result: CheckResult, detail: str) -
     beads = engine.beads
     try:
         beads.set_status(culprit["bead_id"], "open")
-        beads.set_metadata(culprit["bead_id"], {META_GATE: RED})
+        beads.set_metadata(culprit["bead_id"], {META_GATE_STATE: RED})
         beads.note(
             culprit["bead_id"],
             f"alloy: the batch landing gate is red and bisects to this bead's commit {culprit['sha'][:12]}: "
@@ -516,7 +673,7 @@ def clear(store, beads, repo: Path, why: str) -> list[str]:
             "UPDATE gate_batch_landings SET state = ?, resolved_at = ?, note = ? WHERE id = ?",
             [(GREEN, now, f"cleared by hand: {why}", row["id"]) for row in rows],
         )
-    _set_status(store, repo, IDLE, detail=f"cleared by hand: {why}")
+    _set_status(store, repo, IDLE, detail=f"cleared by hand: {why}", request=None)
     for row in rows:
         _bead_metadata(beads, row["bead_id"], GREEN)
     return [row["bead_id"] for row in rows]
