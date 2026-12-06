@@ -40,10 +40,12 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Iterable
 
 from alloy.config import CommandSpec, LandingGateEntry
 from alloy.models import CheckRequest, CheckResult, JudgeDecision, clip
+from alloy.recipes.gate_order import load_ranking, order_checks
 from alloy.recipes.known_red import (  # noqa: F401  (failing_tests, LOAD_FAILURE: re-exported)
     FLAKY,
     LOAD_FAILURE,
@@ -167,6 +169,29 @@ async def _rerun_on_base(ctx, spec: CommandSpec, files: list[str]) -> dict[str, 
     )
 
 
+def _ordered(ctx, selected: list[CommandSpec], changed: list[str], iteration: int) -> tuple[list[CommandSpec], str]:
+    """`selected` in the order `landing_gate_order` asks for (recipe order as
+    the fallback); the order and its reasons go to the log and the run's log
+    dir (`landing-gate-order-<iteration>.log`) for the manager to audit."""
+    spec = getattr(ctx.recipe, "landing_gate_order", None)
+    roots = [Path(ctx.worktree.path), Path(ctx.worktrees.repo)]
+    data, why_not = load_ranking(spec, roots)
+    order = order_checks(selected, changed, data, why_not)
+    report = order.report()
+    log.info("%s: %s", ctx.bead.id, report)
+    log_dir = getattr(ctx, "log_dir", None)
+    if log_dir is not None:
+        try:
+            Path(log_dir).mkdir(parents=True, exist_ok=True)
+            (Path(log_dir) / f"landing-gate-order-{iteration}.log").write_text(report + "\n", encoding="utf-8")
+        except OSError:
+            log.warning("could not write the landing gate order log", exc_info=True)
+    summary = ", ".join(f"`{check.cmd}`" for check in order.checks)
+    return order.checks, (
+        f"landing gate order ({'recipe order: ' + order.fallback if order.fallback else 'ranked p_fail/cost, ' + order.bucket}): {summary}"
+    )
+
+
 def _label(spec: CommandSpec) -> str:
     return f"`{spec.cmd}` ({spec.purpose})" if spec.purpose else f"`{spec.cmd}`"
 
@@ -175,11 +200,15 @@ def _make_node_landing_gate(ctx):
     async def landing_gate(state: dict[str, Any]) -> dict[str, Any]:
         iteration = state.get("iteration", 0)
         ctx.set_stage("landing-gate", iteration=iteration)
-        selected = gate_checks(ctx.recipe.landing_gate, ctx.worktrees.changed_files(ctx.worktree, keep_lockfiles=True))
+        changed = ctx.worktrees.changed_files(ctx.worktree, keep_lockfiles=True)
+        selected = gate_checks(ctx.recipe.landing_gate, changed)
         records: list[dict[str, Any]] = []
         memo = dict(state.get("landing_gate_base_failures") or {})
         known_red = dict(state.get("known_red") or {})
         journal: list[str] = []
+        if len(selected) > 1 and getattr(ctx.recipe, "landing_gate_order", None) is not None:
+            selected, order_line = _ordered(ctx, selected, changed, iteration)
+            journal.append(f"iteration {iteration}: {order_line}")
         for spec in selected:
             request = CheckRequest(command=spec.cmd, purpose=spec.purpose or LANDING_GATE_PURPOSE, kind="regression")
             timeout_s = spec.timeout_minutes * 60 if spec.timeout_minutes is not None else None

@@ -360,3 +360,57 @@ async def test_moving_a_file_out_of_a_gated_package_still_runs_its_gate(project,
 
     assert final["outcome"] == "done"
     assert any(c["purpose"] == "package suite" for c in final["checks"]), "the mypkg gate must have run"
+
+
+# -- order (landing_gate_order) -----------------------------------------------
+
+
+async def test_the_gate_runs_in_ranking_order_and_logs_why(project, alloy_home, fake_harnesses, tmp_path):
+    import json
+    from datetime import datetime, timezone
+
+    from alloy.config import GateOrderSpec
+
+    first, second = "test -f mypkg/__init__.py", "test -d mypkg"
+    ranking = tmp_path / "ranking.json"
+    ranking.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "areas": {"pkg": ["mypkg/**"]},
+                "commands": {
+                    first: {"by_area": {"*": {"p_fail": 0.01, "cost_s": 600}}},
+                    second: {"by_area": {"pkg": {"p_fail": 0.2, "cost_s": 10, "n": 9}}},
+                },
+            }
+        )
+    )
+    fake_harnesses.configure(verification_script())
+    landing = RecipeConfig.parse(
+        {"name": "x", "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": first}, {"cmd": second}]}]}
+    ).landing_gate
+    config = load_config(landing_gate=landing, landing_gate_order=GateOrderSpec(ranking=str(ranking)))
+    harness = harness_for(project, alloy_home, config, "tdd-loop")
+    final = await harness.start()
+
+    assert final["outcome"] == "done"
+    assert [c["command"] for c in final["checks"] if c["origin"] == "gate"] == [second, first]
+    assert any("landing gate order (ranked p_fail/cost, pkg)" in line for line in final["journal"])
+    logs = [*alloy_home.rglob("landing-gate-order-*.log"), *project.rglob("landing-gate-order-*.log")]
+    assert logs and "ratio=" in logs[0].read_text(), "the order and its reasons are in the run's log dir"
+
+
+async def test_without_a_ranking_file_the_gate_keeps_recipe_order(project, alloy_home, fake_harnesses):
+    from alloy.config import GateOrderSpec
+
+    first, second = "test -f mypkg/__init__.py", "test -d mypkg"
+    fake_harnesses.configure(verification_script())
+    landing = RecipeConfig.parse(
+        {"name": "x", "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": first}, {"cmd": second}]}]}
+    ).landing_gate
+    config = load_config(landing_gate=landing, landing_gate_order=GateOrderSpec(ranking="no/such.json"))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert [c["command"] for c in final["checks"] if c["origin"] == "gate"] == [first, second]
+    assert any("(recipe order: ranking file no/such.json not found)" in line for line in final["journal"]), final["journal"]
