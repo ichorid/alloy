@@ -58,7 +58,9 @@ async def test_a_stop_request_with_why_is_the_stop_reason(scheduler, monkeypatch
     store = scheduler.engine.store
 
     async def tick():
-        record_event(store, EV_STOP_REQUESTED, reason="deploy", pid=os.getpid(), who="manager@me", detail={"now": False})
+        record_event(
+            store, EV_STOP_REQUESTED, reason="deploy", pid=os.getpid(), who="manager@me", detail={"now": False}
+        )
         scheduler._on_stop_signal(15)
         return False
 
@@ -199,7 +201,9 @@ def test_a_start_after_a_session_without_stop_records_a_crash(tmp_path):
     [hold] = _idle(store)
     assert hold["ended_at"] == "2026-12-01T10:07:00+00:00" and hold["estimated"] == 1
     with store.connect() as conn:
-        beat = json.loads(conn.execute("SELECT value FROM scheduler_meta WHERE key = ?", (HEARTBEAT_KEY,)).fetchone()[0])
+        beat = json.loads(
+            conn.execute("SELECT value FROM scheduler_meta WHERE key = ?", (HEARTBEAT_KEY,)).fetchone()[0]
+        )
     assert beat["pid"] == 999_999_992
 
 

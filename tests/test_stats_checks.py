@@ -52,9 +52,11 @@ def ctx(project: Path, tmp_path: Path, store: Store) -> RunContext:
         branch="",
         log_dir=tmp_path / "logs",
     )
-    head = __import__("subprocess").run(
-        ["git", "rev-parse", "HEAD"], cwd=project, capture_output=True, text=True, check=True
-    ).stdout.strip()
+    head = (
+        __import__("subprocess")
+        .run(["git", "rev-parse", "HEAD"], cwd=project, capture_output=True, text=True, check=True)
+        .stdout.strip()
+    )
     return RunContext(
         bead=make_bead(),
         recipe=load_config(),
@@ -89,7 +91,10 @@ def ctx(project: Path, tmp_path: Path, store: Store) -> RunContext:
         ("python -m pytest tests/test_store.py -q", "targeted-test"),
         ("python -m pytest -q", "all-suite"),
         ("bash scripts/check-analyze-baseline.sh packages/client", "analyze"),
-        ("./scripts/run_with_test_cleanup.sh --timeout 10m -- ./scripts/check-custom-lints.sh packages/client", "analyze"),
+        (
+            "./scripts/run_with_test_cleanup.sh --timeout 10m -- ./scripts/check-custom-lints.sh packages/client",
+            "analyze",
+        ),
         ("ruff check src", "analyze"),
         ("python3 scripts/check_repo_files_tags.py", "other"),
         ("", "other"),
@@ -107,7 +112,10 @@ def test_commands_are_classified_by_kind(command, kind):
         (["packages/server/lib/a.dart", "docs/x.md"], AREA_SERVER),
         (["packages/client/lib/a.dart", "packages/server/lib/b.dart"], AREA_BOTH),
         (["packages/server/lib/data/database/migration/m0365.dart"], AREA_MIGRATIONS),
-        (["packages/client/lib/a.dart", "packages/server/lib/data/database/migration/_migrations.dart"], AREA_MIGRATIONS),
+        (
+            ["packages/client/lib/a.dart", "packages/server/lib/data/database/migration/_migrations.dart"],
+            AREA_MIGRATIONS,
+        ),
         (["README.md"], AREA_OTHER),
     ],
 )
