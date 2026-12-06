@@ -660,17 +660,66 @@ def _parse_hold_policy(raw: Any) -> float | None:
     return minutes
 
 
+GATE_MODE_COUNT = "count"
+GATE_MODE_MARKED = "marked"
+DEFAULT_FOUNDATION_PATHS: tuple[str, ...] = (
+    "**/migrations/**",
+    "**/pubspec.yaml",
+    "**/pubspec.lock",
+    "**/*.arb",
+    "**/di.dart",
+    "**/pyproject.toml",
+    "**/uv.lock",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/go.mod",
+    "**/go.sum",
+    ".github/workflows/**",
+)
+DEFAULT_WIRE_PATHS: tuple[str, ...] = (
+    "**/*.graphql",
+    "**/*.gql",
+    "**/*.proto",
+    "**/openapi*.yaml",
+    "**/openapi*.yml",
+    "**/openapi*.json",
+    "**/schema.json",
+)
+DEFAULT_PACKAGE_ROOTS: tuple[str, ...] = ("packages", "apps", "libs", "services", "crates", "modules")
+DEFAULT_NEUTRAL_PATHS: tuple[str, ...] = ("docs/**", "**/*.md", ".beads/**", "**/.beads.gate.lock*")
+
+
 @dataclass(frozen=True)
 class GateBatchSpec:
-    """`gate_batching:` -- run the landing gate once per batch of landings
+    """`gate_batching:` -- run the landing gate once per group of landings
     instead of once per bead (docs/plans/gate-batching.md). Off by default.
 
-    enabled: a bead whose own checks are green lands (commits, closes) with
+    enabled: a bead whose own checks are green may land (commit, close) with
         a `gate-pending` marker instead of running its landing gate; the
-        scheduler runs the gate over the batch between beads.
-    batch_size: pending landings that trigger the batch gate (also run when
-        nothing is dispatchable).
+        scheduler runs the gate over the group between beads. `mode:` alone
+        turns it on too.
+    mode: `count` (a group closes after `batch_size` landings) or `marked`
+        (landing groups by judgement: the bead's `alloy_gate` metadata
+        `here` / `defer` / `auto`, and for `auto` the policy below).
+    batch_size: `count` mode: pending landings that trigger the batch gate.
+    max_group: `marked` mode: hard cap on a group's size.
+    chain_cap: `marked` mode: longest dependency chain inside an epic that
+        is deferred before its gate runs.
     gate_always: path globs; a bead touching one runs its full gate itself.
+    foundation_paths: `auto`: shared foundations; a diff touching one gates now.
+    wire_paths: `auto`: the public wire / schema; a diff touching one gates now.
+    max_packages / max_files: `auto`: a diff wider than this gates now.
+    small_files: `auto`: a diff of at most this many files in one package,
+        no foundation path, by a bead of a `defer_complexity` level, defers.
+    p_fail_high: `auto`: gate now when the landing-gate ranking
+        (`landing_gate_order`) gives this diff at least this chance of a red.
+    defer_complexity: the complexity levels the small-diff rule defers.
+    package_roots: a path under one of these top-level directories counts as
+        the package `<root>/<name>`; any other path as its top-level directory.
+    neutral_paths: paths the size rules ignore (files and packages): docs a
+        bead edits or cites next to its code, and bd's own database.
     base_env: the environment variable the batch gate sets to the last
         gate-green commit (also substituted for `{base}` in its commands):
         a project script that diffs against HEAD must honour it, or an
@@ -678,9 +727,30 @@ class GateBatchSpec:
     """
 
     enabled: bool = False
+    mode: str = GATE_MODE_COUNT
     batch_size: int = 3
+    max_group: int = 7
+    chain_cap: int = 5
     gate_always: tuple[str, ...] = ()
+    foundation_paths: tuple[str, ...] = DEFAULT_FOUNDATION_PATHS
+    wire_paths: tuple[str, ...] = DEFAULT_WIRE_PATHS
+    max_packages: int = 3
+    max_files: int = 15
+    small_files: int = 4
+    p_fail_high: float = 0.3
+    defer_complexity: tuple[str, ...] = ("simple", "medium")
+    package_roots: tuple[str, ...] = DEFAULT_PACKAGE_ROOTS
+    neutral_paths: tuple[str, ...] = DEFAULT_NEUTRAL_PATHS
     base_env: str = "ALLOY_GATE_BASE"
+
+    @property
+    def marked(self) -> bool:
+        return self.enabled and self.mode == GATE_MODE_MARKED
+
+    @property
+    def group_cap(self) -> int:
+        """The size at which a group's gate runs whatever the marks say."""
+        return self.max_group if self.mode == GATE_MODE_MARKED else self.batch_size
 
     @classmethod
     def parse(cls, raw: Any) -> "GateBatchSpec":
@@ -688,24 +758,59 @@ class GateBatchSpec:
             return cls()
         if not isinstance(raw, dict):
             raise ConfigError(f"recipe 'gate_batching' must be a mapping, got {raw!r}")
-        unknown = raw.keys() - {"enabled", "batch_size", "gate_always", "base_env"}
+        known = {f for f in cls.__dataclass_fields__}
+        unknown = raw.keys() - known
         if unknown:
             raise ConfigError(f"unknown gate_batching keys: {', '.join(sorted(map(repr, unknown)))}")
-        enabled = raw.get("enabled", False)
+        mode = raw.get("mode")
+        if mode is not None and mode not in (GATE_MODE_COUNT, GATE_MODE_MARKED):
+            raise ConfigError(f"gate_batching.mode must be 'count' or 'marked', got {mode!r}")
+        enabled = raw.get("enabled", mode is not None)
         if not isinstance(enabled, bool):
             raise ConfigError(f"gate_batching.enabled must be true or false, got {enabled!r}")
-        size = raw.get("batch_size", 3)
-        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
-            raise ConfigError(f"gate_batching.batch_size must be a positive integer, got {size!r}")
-        always = raw.get("gate_always") or []
-        if isinstance(always, str):
-            always = [always]
-        if not isinstance(always, list) or not all(isinstance(g, str) and g.strip() for g in always):
-            raise ConfigError(f"gate_batching.gate_always must be a list of globs, got {always!r}")
+        if mode is not None and not enabled:
+            raise ConfigError("gate_batching: 'mode' turns batching on; drop it or 'enabled: false'")
+        ints = {
+            key: _positive_int(raw, key, getattr(cls, key))
+            for key in ("batch_size", "max_group", "chain_cap", "max_packages", "max_files", "small_files")
+        }
+        p_fail = raw.get("p_fail_high", cls.p_fail_high)
+        if isinstance(p_fail, bool) or not isinstance(p_fail, (int, float)) or not 0 < p_fail <= 1:
+            raise ConfigError(f"gate_batching.p_fail_high must be a number in (0, 1], got {p_fail!r}")
         env = raw.get("base_env", "ALLOY_GATE_BASE")
         if not isinstance(env, str) or not env.strip().isidentifier():
             raise ConfigError(f"gate_batching.base_env must be an environment variable name, got {env!r}")
-        return cls(enabled=enabled, batch_size=size, gate_always=tuple(g.strip() for g in always), base_env=env)
+        return cls(
+            enabled=enabled,
+            mode=mode or GATE_MODE_COUNT,
+            gate_always=_globs(raw, "gate_always", ()),
+            foundation_paths=_globs(raw, "foundation_paths", DEFAULT_FOUNDATION_PATHS),
+            wire_paths=_globs(raw, "wire_paths", DEFAULT_WIRE_PATHS),
+            p_fail_high=float(p_fail),
+            defer_complexity=_globs(raw, "defer_complexity", ("simple", "medium")),
+            package_roots=_globs(raw, "package_roots", DEFAULT_PACKAGE_ROOTS),
+            neutral_paths=_globs(raw, "neutral_paths", DEFAULT_NEUTRAL_PATHS),
+            base_env=env,
+            **ints,
+        )
+
+
+def _positive_int(raw: dict, key: str, default: int) -> int:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"gate_batching.{key} must be a positive integer, got {value!r}")
+    return value
+
+
+def _globs(raw: dict, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    if key not in raw:
+        return default
+    value = raw.get(key) or []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(g, str) and g.strip() for g in value):
+        raise ConfigError(f"gate_batching.{key} must be a list of strings, got {value!r}")
+    return tuple(g.strip() for g in value)
 
 
 SCRIPT_GRAPH = "script"
