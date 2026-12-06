@@ -1,7 +1,14 @@
 # Gate batching (opt-in)
 
-Status: implemented behind `gate_batching: {enabled: true}`. Off by default,
-and no shipped or Tentura recipe turns it on.
+Status: implemented behind `gate_batching:`, in two modes. Both are off by
+default, and no shipped or Tentura recipe turns either on.
+
+- `mode: marked` (**the recommended mode**): landing groups by judgement.
+  The bead's `alloy_gate` metadata (`here` / `defer` / `auto`) and, for
+  `auto`, a deterministic policy over the actual diff decide when a group's
+  gate runs. `alloy gate plan` proposes the marks.
+- `mode: count` (`enabled: true` alone; kept for compatibility): a group
+  closes after `batch_size` landings.
 
 ## Why
 
@@ -31,13 +38,132 @@ on a trial recipe (the batch gate writes `check_runs` rows with stage
 
 ```yaml
 gate_batching:
-  enabled: true            # default false; without it nothing below applies
-  batch_size: 3            # landings per batch gate (default 3)
+  mode: marked             # or `enabled: true` for the count mode; default: off
+  max_group: 7             # marked: hard cap on a group (the gate runs at 7)
+  chain_cap: 5             # marked: longest epic chain deferred before its gate
   gate_always:             # a bead touching any of these runs its full gate itself
     - "packages/server/migrations/**"
-    - "scripts/run_tests.sh"
+  # the `auto` policy (defaults shown where they are generic)
+  foundation_paths: ["**/migrations/**", "**/pubspec.yaml", "**/pubspec.lock", "**/*.arb",
+                     "**/di.dart", "**/pyproject.toml", "**/package.json", "...lockfiles...",
+                     ".github/workflows/**"]
+  wire_paths: ["**/*.graphql", "**/*.gql", "**/*.proto", "**/openapi*.yaml", "**/openapi*.json",
+               "**/schema.json"]
+  max_packages: 3          # a diff touching more packages gates now
+  max_files: 15            # a diff of more files gates now
+  small_files: 4           # a diff of at most this many files in one package may defer
+  p_fail_high: 0.3         # gate now when the landing-gate ranking says P(red) >= 0.3
+  defer_complexity: [simple, medium]
+  package_roots: [packages, apps, libs, services, crates, modules]
+  neutral_paths: ["docs/**", "**/*.md", ".beads/**", "**/.beads.gate.lock*"]
+  batch_size: 3            # count mode only: landings per group
   base_env: ALLOY_GATE_BASE  # env var the batch gate exports (default)
 ```
+
+For Tentura the foundation list would add `packages/client/lib/design_system/**`,
+`scripts/run_tests.sh`, `packages/server/lib/di/**` and the ARB files (already
+covered by `**/*.arb`).
+
+A package is `<root>/<name>` for a path under a `package_roots` directory
+(`packages/client/lib/x.dart` -> `packages/client`), else the path's top-level
+directory (`scripts/a.sh` -> `scripts`), and `.` for a top-level file.
+`neutral_paths` count for neither files nor packages: docs a bead edits or
+cites, and bd's own files, which show up in a run's diff.
+
+## Marked mode: landing groups by judgement
+
+A bead's `alloy_gate` metadata (set by the manager, by hand or with
+`alloy gate plan --apply`):
+
+| mark | meaning |
+| --- | --- |
+| `here` | after this bead lands (targeted checks green), the full gate runs and covers every gate-pending landing since the last green gate |
+| `defer` | it lands gate-pending; the gate waits |
+| `auto` (default; also a missing or unknown value) | the scheduler decides at landing time from the actual diff and the hints below |
+
+The gate state moved to `alloy_gate_state` (`pending` / `green` / `red`),
+so the mark is never overwritten.
+
+### The decision (alloy.gate_policy.decide)
+
+Deterministic, no model call, evaluated in the landing-gate node once the
+bead's own checks are green. The first rule that applies wins:
+
+| # | rule | applies to | condition (defaults) | result |
+| ---: | --- | --- | --- | --- |
+| 0 | `gate_always` / red / budget | every mark | a `gate_always` path, a red batch, a budget-landed stop | own full gate (unchanged) |
+| 1 | `cap` | every mark | pending + this landing >= `max_group` (7) | gate now |
+| 2 | `epic-complete` | every mark | no other open bead in the bead's epic | gate now |
+| 3 | `marked-here` | `here` | - | gate now |
+| 4 | `marked-defer` | `defer` | - | defer |
+| 5 | `foundation` | `auto` | a changed path matches `foundation_paths` | gate now |
+| 6 | `wire` | `auto` | a changed path matches `wire_paths` | gate now |
+| 7 | `wide` | `auto` | packages > `max_packages` (3) or files > `max_files` (15) | gate now |
+| 8 | `p-fail` | `auto` | ranking P(red) = 1 - prod(1 - p_fail) over the selected checks for the diff's area >= `p_fail_high` (0.3); skipped without a usable `landing_gate_order` ranking | gate now |
+| 9 | `chain` / `chain-cap` | `auto` | an open bead of the same epic and lane depends on this one: defer, unless pending landings of the epic + 1 >= `chain_cap` (5) | defer / gate now |
+| 10 | `chain-end` | `auto` | it depends on a gate-pending landing of its epic and nothing after it does | gate now |
+| 11 | `small` | `auto` | files <= `small_files` (4), one package, complexity in `defer_complexity` (simple, medium) | defer |
+| 12 | `default` | `auto` | anything else (including an unknown complexity) | gate now |
+
+"Gate now" means two things, depending on what is pending:
+
+- **nothing pending:** the bead's own landing gate runs in its run, exactly as
+  without batching (recorded as `own-gate`). A red stays in the bead's loop,
+  which is cheaper than land-and-reopen;
+- **pending landings:** the bead lands gate-pending with `gate_request` set,
+  and the scheduler runs the group's gate at its next tick, before it picks
+  another bead. A red bisects as below, so the culprit is found even when it
+  is not this bead.
+
+Each decision writes one journal line on the run (`landing gate gate
+decision defer (small): small: 1 file(s) in the diff, ...; group of 2`), one
+log line, and a `gate_decisions` row (mode, mark, action, rule, reason, files,
+packages, p_fail, estimated own-gate seconds, group size).
+
+### The group lifecycle
+
+1. **Open.** The first deferred landing opens a group: a
+   `gate_batch_landings` row, the `Alloy-Gate: pending` trailer,
+   `alloy_gate_state=pending`.
+2. **Grow.** Deferred landings join it. Each row records its decision and
+   `est_gate_s`, the median landing-gate time of its selected checks.
+3. **Close.** The scheduler runs the group gate (`due()`) when any of these holds:
+   - a landing asked for it (`gate_request`: a gate-now decision, a `here`
+     mark, the cap, the end of an epic or a chain);
+   - an explicit request (`alloy gate request --why "push: ..."`, before a
+     push or a lane merge);
+   - the group reached its cap (`max_group`; `batch_size` in count mode),
+     a safety net for landings recorded without a decision;
+   - nothing is dispatchable (the queue is empty);
+   - a red group's culprit landed again.
+4. **Green.** Every row goes green, `refs/alloy/gate-green` moves, a pending
+   request is cleared, and a `gate_batch_runs` row records size, result and
+   duration.
+5. **Red.** Bisect, reopen the culprit and hold dispatch, as in the flow
+   below. The `gate_batch_runs` row records the culprit.
+
+### `alloy gate plan` (manager side, read-only)
+
+`alloy gate plan [--lane L] [--recipe R] [--json] [--apply]` walks the open
+Alloy beads (not epics, not manual) and proposes marks:
+
+- **singletons `here`**: the bead text names a foundation or wire path, or a
+  wide change (rules 5-7 on the estimate);
+- **chains**: linear `blocks` runs between open beads of one epic and one
+  lane, split at `chain_cap`; every bead `defer`, the last `here`;
+- **small-fix runs**: ready beads whose estimate is small (rule 11), per lane
+  and package, at most `max_group`; the last one in queue order (priority,
+  id) `here`, the rest `defer`;
+- everything else stays `auto`, with the reason.
+
+No diff exists yet, so sizes are estimated from the paths the bead's title,
+description, design and acceptance text name: a token with a `/` whose first
+directory exists at the repository root. Package-relative paths such as
+`lib/x.dart` and URLs are left out, so the estimate errs small; the plan
+says it is an estimate, and the landing-time decision reads the real diff.
+`--apply` writes only `alloy_gate` on the `here`/`defer` beads whose mark
+differs. The plan is advisory: dispatch order still follows the queue, and
+the safety nets close a group whose `here` bead lands late.
 
 ## Flow
 
@@ -54,14 +180,13 @@ gate_batching:
    `gate_pending = {checks, paths}`.
 2. **Commit.** The engine commits as always, with the trailer
    `Alloy-Gate: pending` in the message. It records one row in
-   `gate_batch_landings` (bead, run, sha, changed paths, recipe,
-   `state=pending`), closes the bead and sets the metadata
-   `alloy_gate=pending`.
+   `gate_batch_landings` (bead, run, sha, changed paths, recipe, group cap,
+   `state=pending`, and in marked mode the decision and `gate_request`),
+   closes the bead and sets the metadata `alloy_gate_state=pending`.
 3. **Batch gate.** The scheduler runs the batch gate in `tick()`, between
-   beads, when any of these holds:
-   - pending landings >= `batch_size`;
-   - nothing is dispatchable (queue empty, no hold);
-   - a red batch's culprit has landed again.
+   beads, when `due()` says so (the group lifecycle above; in count mode:
+   pending landings >= `batch_size`, an empty queue, a request, or a red
+   batch's culprit landing again).
 
    It needs a clean primary checkout; a dirty one leaves it for the dirty
    hold. It selects the gate checks for the **union** of the pending
@@ -71,13 +196,13 @@ gate_batching:
    landing, which is the last gate-green tree) and `ALLOY_GATE_HEAD`. A
    `{base}` placeholder in a command is replaced by the same sha.
 4. **Green.** Every pending row goes to `green`, the bead metadata goes to
-   `alloy_gate=green`, the ref `refs/alloy/gate-green` moves to `HEAD`, and a
+   `alloy_gate_state=green`, the ref `refs/alloy/gate-green` moves to `HEAD`, and a
    `gate-batch` event (`result: green`) is written.
 5. **Red.** The red checks are rerun newest first, on the tree of each
    older landing (step 6). The first landing whose predecessor tree is
    green is the culprit.
    - The culprit's row goes to `red`. The bead is reopened (`open`) with a
-     note naming the red check and its log, and `alloy_gate=red`. A
+     note naming the red check and its log, and `alloy_gate_state=red`. A
      `stalled` event with `stage: gate-batch` and `result: red` is written.
    - Every other pending row stays `pending`: the tree it was tested on
      contained the culprit, so its result says nothing.
@@ -120,21 +245,32 @@ gate_batching:
   can go red for the culprit's reason. The known-red path (rerun on the
   run's base commit, which contains the culprit) classifies those failures
   as pre-existing and files an `alloy-bug`. That costs time, but it does
-  not block. `batch_size` bounds how many beads are exposed (default 3).
+  not block. The group cap bounds how many beads are exposed (`max_group`
+  7 in marked mode, `batch_size` 3 in count mode); the auto policy keeps
+  risky diffs (foundation, wire, wide, likely red) out of groups.
 - **Push window while gate-pending commits exist.** A push must not
   publish unverified commits. `alloy gate pending --ref <ref>
   --fail-if-pending` exits 3 when any pending or red landing is reachable
   from `<ref>`. A push recipe (a `graph: script` ship recipe) lists it as
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
-  hook template that runs it. The safe push target is
-  `refs/alloy/gate-green`, the last tree a batch gate passed:
+  hook template that runs it. To push everything, the manager runs
+  `alloy gate request --why "push: ..."`; the scheduler runs the group gate
+  at its next tick, the request clears on green, and the guard then passes.
+  Without waiting, the safe push target is `refs/alloy/gate-green`, the last
+  tree a batch gate passed:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.
-- **A lane's rebase.** A second lane (`--lane`, own checkout and root)
-  that rebases onto `main` picks up gate-pending commits from the first
-  lane. Lanes rebase onto `refs/alloy/gate-green` instead. The ref lives
-  in the shared git object store, so both checkouts see it. Pending rows
-  live in the landing lane's own `alloy.db`, so `alloy gate pending` reads
-  that root.
+- **Lanes.** Each lane has its own checkout, `--root` and `alloy.db`, so its
+  groups, status row and holds are its own: a red group in a lane whose
+  branch is not `main` holds only that lane's dispatch and stays on that
+  lane's branch; `main` and the other lanes go on. Chains form only between
+  beads of one lane (rule 9 and the planner). Before the lane merges into
+  `main`: `alloy gate request --why "lane merge: <lane>"` on the lane's root,
+  wait for green, then `alloy gate pending --fail-if-pending --root <lane
+  root>` passes; the merge refuses otherwise (the same pre-push hook on the
+  merge push). A lane that rebases onto `main` rebases onto
+  `refs/alloy/gate-green` of the main lane instead, so it never picks up
+  main's gate-pending commits. The ref lives in the shared git object store,
+  so both checkouts see it.
 - **Hand landings and manual commits** while a batch is pending are not
   rows. They are tested by the next batch gate, because it runs on `HEAD`,
   and a red caused by one of them bisects to the next landing after it.
@@ -155,33 +291,51 @@ gate_batching:
   green there does not clear them, because its check selection covers its
   own paths only.
 
+- **Stats.** `alloy stats gate` adds a gate-batching section when the
+  window has batching rows: decisions by rule and action, group gates (size
+  mean / median / max, results), and the time saved = the own gates the
+  grouped landings skipped (sum of `est_gate_s`) minus the group gates run
+  (bisects included). Landings without check history have no estimate and
+  are counted apart, so the saving is a lower bound.
+
 ## Implementation map
 
-- `src/alloy/config.py`: `GateBatchSpec`, parsed from `gate_batching:`.
+- `src/alloy/config.py`: `GateBatchSpec` (`mode`, thresholds), parsed from
+  `gate_batching:`.
+- `src/alloy/gate_policy.py`: marks, `DiffShape`, `p_fail()` from the
+  ranking, `estimated_gate_seconds()`, `BeadGraph` / `place_of()` (epic,
+  lane, chain, epic completion), `decide()`.
+- `src/alloy/gate_plan.py`: `named_paths()`, `plan()`, `apply()`, `render()`.
 - `src/alloy/gate_batch.py`:
-  - the table `gate_batch_landings` in `alloy.db`, created on first use;
-  - `defer_reason()`, `record_landing()`, `pending()`, `due()`,
-    `run_batch_gate()` (with the bisect), `restore_checkout()`,
+  - the tables `gate_batch_landings`, `gate_batch_status`,
+    `gate_decisions`, `gate_batch_runs` in `alloy.db`, created on first use;
+  - `defer_reason()`, `record_landing()`, `record_decision()`, `due()`,
+    `request()`, `run_batch_gate()` (with the bisect), `restore_checkout()`,
     `pending_reachable()` (push guard), `clear()`.
-- `src/alloy/recipes/landing_gate.py`: deferral at the top of the node.
+- `src/alloy/recipes/landing_gate.py`: deferral and the marked decision at
+  the top of the node.
 - `src/alloy/engine.py`: the commit trailer and `record_landing` on a done
   run with `gate_pending`.
 - `src/alloy/scheduler.py`:
   - `tick()` runs a due batch gate before picking;
   - `next_task()` holds every bead but the culprit while a batch is red;
   - `recover()` restores a bisect's branch.
-- `src/alloy/cli.py`: `alloy gate pending|run|clear`.
+- `src/alloy/cli.py`: `alloy gate pending|run|request|plan|clear`.
+- `src/alloy/stats_command.py`: `report_batching()` under `alloy stats gate`.
 - `scripts/pre-push-gate-pending`: the hook template.
 
 ## Rollout
 
 1. A Tentura change honouring `ALLOY_GATE_BASE` in `run_tests.sh` (owner
    decision; not part of this branch).
-2. One trial recipe with `gate_batching: {enabled: true, batch_size: 2}`,
-   the push hook installed, for a day of server-only beads.
-3. Compare `alloy stats gate` per landed bead before and after, and count
-   red batches and bisect cost. Keep it if gate hours per landed bead drop
+2. One trial recipe with `gate_batching: {mode: marked, max_group: 3}` and
+   the Tentura foundation list, the push hook installed, for a day of
+   server-only beads. The manager runs `alloy gate plan` and applies only the
+   chains first.
+3. Read `alloy stats gate`: decisions by rule, group sizes, red groups,
+   bisect cost and saved hours. Keep it if gate hours per landed bead drop
    by at least 30 % with no red push.
-4. `batch_size: 3`, then all recipes. Kill switch: set `enabled: false`, or
-   remove the key. Pending rows then clear on the next batch gate, which
-   still runs while rows exist.
+4. `max_group: 7`, then all recipes. Kill switch: remove the key (or set
+   `enabled: false`). Every landing then runs its own gate again; rows
+   already pending clear on the next group gate, which still runs while rows
+   exist. Marks stay on the beads and do nothing.
