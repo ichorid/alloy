@@ -282,6 +282,8 @@ def format_line(record: dict[str, Any]) -> str:
     ]
     if record.get("run"):
         parts.append(f"run={record['run']}")
+    if record.get("lane"):
+        parts.append(f"lane={record['lane']}")
     if record.get("reason"):
         parts.append(" ".join(str(record["reason"]).split()))
     return " ".join(parts)

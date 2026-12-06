@@ -8,6 +8,7 @@ from typing import Any, Iterable
 from rich.table import Table
 
 from alloy.cli_common import _emit, _fail, console
+from alloy.lanes import DEFAULT_LANE, root_lane
 from alloy.paths import AlloyPaths
 from alloy.stats_command import REPORTS, build, load, resolve_since
 
@@ -32,6 +33,9 @@ def stats_impl(
     paths = AlloyPaths.resolve(root, project=repo)
     data = load(paths.alloy_db, paths.root / "events.jsonl", since=start, bead=bead)
     payload = build(name, data, **options)
+    lane = root_lane(paths.root)
+    if lane != DEFAULT_LANE:
+        payload = {**payload, "lane": lane}
     if as_json:
         _emit(payload, True)
         return
@@ -61,6 +65,7 @@ def _cell(value: Any) -> str:
 
 def _header(payload: dict, extra: str = "") -> None:
     scope = f" bead {payload['bead']}" if payload.get("bead") else ""
+    scope += f" lane {payload['lane']}" if payload.get("lane") else ""
     console.print(f"[bold]alloy stats {payload['report']}[/bold] since {payload['since'][:16]}{scope} {extra}")
 
 

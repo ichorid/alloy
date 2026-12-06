@@ -36,6 +36,9 @@ from alloy.config import (
 )
 from alloy.engine import Engine, EngineError
 from alloy.events import ATTENTION_EVENTS, EVENT_PROMISE_DUE, EventLog, format_line, parse_since
+from alloy.lanes import DEFAULT_LANE, ENV_LANE, LaneError, recorded_repo, root_lane
+from alloy.lanes import normalize as normalize_lane
+from alloy.lanes import resolve as resolve_lane
 from alloy.limits import probe_all
 from alloy.manager_brief import render_manager_brief
 from alloy.manager_memory import (
@@ -66,15 +69,14 @@ from alloy.models import (
     utcnow,
     with_provenance,
 )
-from alloy.monitor import build_snapshot
+from alloy.monitor import build_snapshot, merge_snapshots
 from alloy.monitor.app import MonitorApp
 from alloy.monitor.icons import resolve_mode
 from alloy.monitor.render import (
-    COLUMNS,
     activity_line,
     header_line,
     limits_lines,
-    run_rows,
+    once_table,
 )
 from alloy.paths import AlloyPaths
 from alloy.recipe_commands import _probe_tiers as _probe_tiers
@@ -497,9 +499,21 @@ def start(
     ),
     foreground: bool = typer.Option(False, "--foreground", help="Do not detach"),
     why: Optional[str] = typer.Option(None, "--why", help="Why the scheduler is started (lifecycle statistics)"),
+    lane: Optional[str] = typer.Option(
+        None,
+        "--lane",
+        envvar=ENV_LANE,
+        help="Serve only beads labelled lane:<name>; 'main' (the default) serves beads without a lane label. "
+        "Default: $ALLOY_LANE, else the lane this --root last ran with, else main",
+    ),
 ) -> None:
     """Start the scheduler: poll for ready beads and run them one at a time."""
     engine = _engine(repo, root)
+    try:
+        lane = resolve_lane(lane, engine.paths.root)
+    except LaneError as exc:
+        _fail(str(exc))
+        return
     if recipe is not None:
         try:
             engine.validate_recipe(recipe)
@@ -518,8 +532,9 @@ def start(
             recipe=recipe,
             log_file=engine.paths.scheduler_log,
             why=why,
+            lane=lane,
         )
-        console.print(f"scheduler started (pid {pid}); log: {engine.paths.scheduler_log}")
+        console.print(f"scheduler started (pid {pid}, lane {lane}); log: {engine.paths.scheduler_log}")
         return
     _setup_logging()
     scheduler = Scheduler(
@@ -528,6 +543,7 @@ def start(
         recipe_filter=recipe,
         stall_minutes=stall_minutes,
         start_reason=why,
+        lane=lane,
     )
     try:
         asyncio.run(scheduler.serve())
@@ -573,7 +589,13 @@ def events(
         _fail(str(exc))
         return
 
+    lane = root_lane(paths.root)
+
     def show(record: dict[str, Any]) -> None:
+        if lane != DEFAULT_LANE and "lane" not in record:
+            # A non-default lane's feed says so on every line, so two lanes'
+            # feeds read side by side (or merged) stay told apart.
+            record = {**record, "lane": lane}
         past = recall_for_event(record, journal, log_) if journal is not None else None
         if json:
             payload = {**record, "recall": past} if past is not None else record
@@ -661,7 +683,18 @@ def metrics(
 @app.command()
 def monitor(
     repo: Optional[Path] = RepoOption,
-    root: Optional[Path] = RootOption,
+    root: Optional[list[Path]] = typer.Option(
+        None,
+        "--root",
+        help="Project state directory (default: $ALLOY_ROOT or <repo>/.alloy); repeat it to watch "
+        "several schedulers (one per lane) on one Beads database in one view",
+    ),
+    roots: Optional[str] = typer.Option(
+        None, "--roots", help="Comma-separated state directories; same as repeating --root"
+    ),
+    lane: Optional[str] = typer.Option(
+        None, "--lane", help="Show only this lane's queue and runs (default: every lane)"
+    ),
     once: bool = typer.Option(False, "--once", help="Take one snapshot and exit"),
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
     interval: float = typer.Option(1.0, "--interval", help="Refresh interval in seconds"),
@@ -684,31 +717,22 @@ def monitor(
     plain table; the interactive Textual view is the default without flags."""
     if limits_style not in ("remaining", "spent"):
         raise typer.BadParameter("must be 'remaining' or 'spent'", param_hint="--limits-style")
-    engine = _engine(repo, root)
+    try:
+        lane_filter = normalize_lane(lane) if lane else None
+    except LaneError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--lane") from None
+    all_roots = [*(root or []), *(Path(part.strip()) for part in (roots or "").split(",") if part.strip())]
+    engines = _monitor_engines(repo, all_roots)
+    engine = engines[0]
+
+    def snapshot_source() -> dict[str, Any]:
+        return merge_snapshots([build_snapshot(each, lane=lane_filter) for each in engines])
+
     if once and json:
-        _emit(build_snapshot(engine), True)
+        _emit(snapshot_source(), True)
         return
     if once:
-        snapshot = build_snapshot(engine)
-        mode = resolve_mode(interactive=False)
-        console.print(header_line(snapshot, mode))
-        rendered_limits = limits_lines(
-            snapshot,
-            mode=mode,
-            width=console.width,
-            usage_style=limits_style,
-        )
-        if rendered_limits:
-            console.print(f"limits ({limits_style})")
-        for line in rendered_limits:
-            console.print(line)
-        console.print(activity_line(snapshot))
-        table = Table(show_header=True, header_style="bold")
-        for column in COLUMNS:
-            table.add_column(column)
-        for row in run_rows(snapshot):
-            table.add_row(*row)
-        console.print(table)
+        _print_monitor_once(snapshot_source(), limits_style)
         return
     limits_source = None
     if not no_limits:
@@ -717,7 +741,7 @@ def monitor(
             return probe_all(engine.paths, RunnerRegistry(), home=Path.home())
 
     app = MonitorApp(
-        snapshot_source=lambda: build_snapshot(engine),
+        snapshot_source=snapshot_source,
         interval=interval,
         limits_source=limits_source,
         limits_interval=limits_interval,
@@ -730,6 +754,44 @@ def monitor(
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)
+
+
+def _print_monitor_once(snapshot: dict[str, Any], limits_style: str) -> None:
+    """`alloy monitor --once`: the header, limits, activity and one table."""
+    mode = resolve_mode(interactive=False)
+    console.print(header_line(snapshot, mode))
+    rendered_limits = limits_lines(
+        snapshot,
+        mode=mode,
+        width=console.width,
+        usage_style=limits_style,
+    )
+    if rendered_limits:
+        console.print(f"limits ({limits_style})")
+    for line in rendered_limits:
+        console.print(line)
+    console.print(activity_line(snapshot))
+    table = Table(show_header=True, header_style="bold")
+    columns, rows = once_table(snapshot)
+    for column in columns:
+        table.add_column(column)
+    for row in rows:
+        table.add_row(*row)
+    console.print(table)
+
+
+def _monitor_engines(repo: Optional[Path], roots: list[Path]) -> list[Engine]:
+    """One engine per watched root. The first uses `--repo`; another root
+    serves the checkout its scheduler recorded (scheduler.json `repo`), else
+    the directory holding a `.alloy` root, else `--repo` too."""
+    if len(roots) <= 1:
+        return [_engine(repo, roots[0] if roots else None)]
+    engines = [_engine(repo, roots[0])]
+    for extra in roots[1:]:
+        resolved = extra.expanduser().resolve()
+        other_repo = recorded_repo(resolved) or (resolved.parent if resolved.name == ".alloy" else None)
+        engines.append(_engine(other_repo or repo, resolved))
+    return engines
 
 
 @app.command()
