@@ -27,6 +27,7 @@ from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, di
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError
 from alloy.events import EVENT_STALLED
 from alloy.lifecycle import (
+    HOLD_LIVE_RUN,
     IDLE_BD_UNAVAILABLE,
     IDLE_HOLD,
     IDLE_IDLE,
@@ -74,6 +75,9 @@ UPSTREAM_REREAD_SECONDS = 60.0
 
 DEFAULT_POLL_SECONDS = 15.0
 DEFAULT_STALL_MINUTES = 30.0
+DEFAULT_HELD_IDLE_MINUTES = 15.0
+"""`held-idle`: announce once when a hold that is not a live run has kept at
+least one ready bead idle this long (docs/downtime-analysis-2026-12.md)."""
 HUMAN_RESUME_MEMORY_PREFIX = "alloy:human:"
 FALLBACK_DEFAULT_RECIPE = "fast-track"
 """Session default when neither `--recipe` nor `alloy:default:recipe` names
@@ -114,6 +118,10 @@ class Scheduler:
     once: bool = False
     clock: Callable[[], datetime] = utcnow
     stall_minutes: float = DEFAULT_STALL_MINUTES
+    held_idle_minutes: float = DEFAULT_HELD_IDLE_MINUTES
+    """Announce `held-idle` (a `stalled` event, stage `held-idle`, and
+    `held_idle` in scheduler.json) once a non-live hold has kept ready beads
+    idle this long; 0 turns it off. Changes no scheduling decision."""
     _stopping: bool = field(default=False, init=False)
     _cancel_requested: bool = field(default=False, init=False)
     _current: "asyncio.Task | None" = field(default=None, init=False)
@@ -128,6 +136,12 @@ class Scheduler:
     """(holder bead, why) while top-level dispatch is held; see _note_hold."""
     _hold_since: datetime | None = field(default=None, init=False)
     _hold_announced: datetime | None = field(default=None, init=False)
+    _held_ready: int = field(default=0, init=False)
+    """Ready beads the current hold keeps idle (see next_task)."""
+    _held_idle_announced: str | None = field(default=None, init=False)
+    """The holder whose held-idle was announced (once per hold)."""
+    _last_ready: int = field(default=0, init=False)
+    """Dispatchable-looking ready beads at the last pick (manual and epics left out)."""
     _pinned_reported: bool = field(default=False, init=False)
     _unknown_recipe_noted: set[tuple[str, str]] = field(default_factory=set, init=False)
     _recipe_cache: dict[str, tuple[float, RecipeConfig | None]] = field(default_factory=dict, init=False)
@@ -138,6 +152,8 @@ class Scheduler:
     """(upstream, when read, subjects of upstream commits not in HEAD); reread
     at most every UPSTREAM_REREAD_SECONDS, not once per ready bead."""
     _park_failed: set[str] = field(default_factory=set, init=False)
+    _skip_refused: set[str] = field(default_factory=set, init=False)
+    """Holders `hold_policy` refused to skip as repair blockers (logged once)."""
     memory_skip_reason: str | None = field(default=None, init=False)
     start_reason: str | None = None
     """`alloy start --why`: recorded on the `start` lifecycle event."""
@@ -400,7 +416,9 @@ class Scheduler:
         dirty = self.engine.primary_checkout_dirty()
         if dirty is None:
             return False
-        self._note_hold((PRIMARY_CHECKOUT_HOLDER, f"{dirty}; commit, stash or remove them"))
+        self._note_hold(
+            (PRIMARY_CHECKOUT_HOLDER, f"{dirty}; commit, stash or remove them"), ready_idle=max(1, self._last_ready)
+        )
         return True
 
     async def _run_picked(self, bead: bd.Bead) -> bool:
@@ -622,6 +640,8 @@ class Scheduler:
         ready = self.engine.beads.ready(include_unassigned=self._default_recipe is not None, lane=self.lane)
         self._report_pinned_recipes(ready)
         held_by: tuple[str, str] | None = None
+        held_ready = 0
+        self._last_ready = sum(1 for bead in ready if not bead.manual and bead.issue_type != "epic")
         leftover = self._escalation_leftover()
         for bead in ready:
             if leftover is not None and bead.id != leftover:
@@ -629,6 +649,7 @@ class Scheduler:
                     leftover,
                     "escalated to a heavier recipe; its edits are in the checkout until that run takes them",
                 )
+                held_ready += 1
                 continue
             if bead.manual:
                 continue  # human-operated: never Alloy's, whatever its recipe says
@@ -642,14 +663,15 @@ class Scheduler:
             holder = self._dispatch_holder(bead.id)
             if holder is not None:
                 held_by = held_by or holder
+                held_ready += 1
                 continue
             if self._epic_dispatch_blocked(bead.id):
                 continue
             self._note_hold(None)
             return bead
-        if held_by is not None and self._maybe_park(held_by[0]):
+        if held_by is not None and (self._maybe_park(held_by[0]) or self._maybe_skip_hold(held_by[0], held_ready)):
             return None  # the next tick dispatches on the cleaned checkout
-        self._note_hold(held_by)
+        self._note_hold(held_by, ready_idle=held_ready)
         return None
 
     # -- dispatch policy (recipe `dispatch:`) -------------------------------
@@ -791,6 +813,74 @@ class Scheduler:
         )
         return True
 
+    def _maybe_skip_hold(self, holder: str, ready_idle: int) -> bool:
+        """`dispatch.hold_policy: {skip_after_minutes: N}` (off by default):
+        move past a run at the human gate that has held at least one ready
+        bead for N minutes -- parked like `_maybe_park` (patch, stash,
+        deferred, cancelled) -- unless it is a repair blocker of the ready
+        beads (`_repair_blocker`), its diff was already called complete, or
+        it waits for a harness reset (`retry_at`). True when it was moved
+        aside."""
+        if ready_idle <= 0 or holder in self._park_failed:
+            return False
+        run = self.engine.store.latest_run_for_bead(holder)
+        if run is None or run["status"] != RUN_WAITING_HUMAN or run.get("retry_at"):
+            return False
+        config = self._recipe(run.get("recipe"))
+        minutes = config.dispatch.hold_skip_after_minutes if config is not None else None
+        paused_at = _parse_iso(run.get("paused_at") or run.get("updated_at") or "")
+        if minutes is None or paused_at is None:
+            return False
+        waited = (self.clock() - paused_at).total_seconds() / 60
+        if waited < minutes:
+            return False
+        blocker = self._repair_blocker(holder)
+        if blocker is not None:
+            if holder not in self._skip_refused:
+                self._skip_refused.add(holder)
+                log.info("%s: hold_policy does not skip it: %s", holder, blocker)
+            return False
+        reason = run.get("outcome_reason") or ""
+        if _diff_called_complete(reason, self.engine.store.agent_calls(run["run_id"])):
+            return False
+        try:
+            parked = self.engine.park(
+                holder, f"hold_policy: held {ready_idle} ready bead(s) for {int(waited)} min; {reason[:200]}"
+            )
+        except Exception:
+            log.exception("%s: skipping the hold failed; leaving it for a human", holder)
+            self._park_failed.add(holder)
+            return False
+        log.warning("%s: skipped after %d min at the human gate (hold_policy): %s", holder, int(waited), parked)
+        self.engine.store.events.emit(
+            EVENT_STALLED,
+            bead=holder,
+            run=run["run_id"],
+            reason=f"hold_policy: moved past after {int(waited)} min waiting for a human with {ready_idle} ready "
+            f"bead(s) idle; work saved to {parked['patch']}"
+            + (f", stash {parked['stash']}" if parked.get("stash") else "")
+            + "; bead deferred",
+            stage="hold-skipped",
+            ready_idle=ready_idle,
+        )
+        return True
+
+    def _repair_blocker(self, holder: str) -> str | None:
+        """Why the held bead must not be skipped, or None: a review-ready bead
+        waits on it to land (`alloy_land_repair`), or it is a known-red bug
+        (`alloy_known_red`), whose failing tests the next beads' checks would
+        hit too. An unreadable bead counts as a blocker (never skip blind)."""
+        for held in self.engine.beads.list_by_status(bd.STATUS_REVIEW_READY):
+            if held.metadata.get(bd.META_LAND_REPAIR) == holder:
+                return f"review-ready {held.id} waits on it to land"
+        try:
+            bead = self.engine.beads.show(holder)
+        except bd.BeadsError as exc:
+            return f"bead unreadable: {exc}"
+        if bead.metadata.get(bd.META_KNOWN_RED):
+            return "known-red bug: the ready beads' checks fail for its reason until it lands"
+        return None
+
     def _resolve_default_recipe(self, known: set[str]) -> None:
         if self.recipe_filter is not None:
             # Validated in __post_init__; it stands in for the memory
@@ -888,20 +978,29 @@ class Scheduler:
             return f"review-ready, waiting on land-repair bug {repair} ({status})"
         return f"review-ready; a human must close or reopen {held.id} (`alloy land` no longer exists)"
 
-    def _note_hold(self, hold: tuple[str, str] | None) -> None:
+    def _note_hold(self, hold: tuple[str, str] | None, *, ready_idle: int = 0) -> None:
         """Log a dispatch hold when it starts or changes, and re-announce it
         (warning + `stalled` event) every `stall_minutes` while a holder with
         no live run of its own keeps everything else waiting -- a hold that
-        was only logged once looked exactly like a hung scheduler."""
+        was only logged once looked exactly like a hung scheduler. Also the
+        one-time `held-idle` announcement (`_note_held_idle`)."""
         if hold is None:
+            if self._held_idle_announced is not None:
+                self._write_held_idle(None)
             self._hold = self._hold_since = self._hold_announced = None
+            self._held_ready, self._held_idle_announced = 0, None
             return
         now = self.clock()
+        self._held_ready = ready_idle
         if self._hold is None or self._hold[0] != hold[0]:
+            if self._held_idle_announced is not None:
+                self._write_held_idle(None)
             self._hold, self._hold_since, self._hold_announced = hold, now, now
+            self._held_idle_announced = None
             log.info("dispatch held by %s: %s (lane %s)", hold[0], hold[1], self.lane)
             return
         self._hold = hold
+        self._note_held_idle(now)
         if self.stall_minutes <= 0 or hold[1].startswith(_LIVE_RUN_PREFIX):
             return  # a live run is working; check_stalls watches it
         period = timedelta(minutes=self.stall_minutes)
@@ -909,12 +1008,78 @@ class Scheduler:
             return
         self._hold_announced = now
         minutes = int((now - (self._hold_since or now)).total_seconds() // 60)
+        idle = f" ({self._held_ready} ready bead(s) idle)" if self._held_ready else ""
         why = (
-            f"dispatch held by {hold[0]} for {minutes} min: {hold[1]}; "
+            f"dispatch held by {hold[0]} for {minutes} min{idle}: {hold[1]}; "
             f"`alloy reconcile {hold[0]}` shows what is out of step"
         )
         log.warning("%s", why)
-        self.engine.store.events.emit(EVENT_STALLED, bead=hold[0], reason=why, stage="dispatch-hold")
+        self.engine.store.events.emit(
+            EVENT_STALLED, bead=hold[0], reason=why, stage="dispatch-hold", ready_idle=self._held_ready
+        )
+
+    def _note_held_idle(self, now: datetime) -> None:
+        """Once per hold: a hold that is not a live run has kept ready beads
+        idle for `held_idle_minutes` -- a `stalled` event (stage `held-idle`)
+        on the attention feed and `held_idle` in scheduler.json, which
+        `alloy status` shows. Signal only; nothing is dispatched or parked."""
+        if self.held_idle_minutes <= 0 or self._hold is None or self._held_ready <= 0:
+            return
+        holder, why = self._hold
+        kind = hold_kind(holder, why)
+        if kind == HOLD_LIVE_RUN:
+            return
+        since = self._hold_since or now
+        minutes = (now - since).total_seconds() / 60
+        if minutes < self.held_idle_minutes:
+            return
+        if self._held_idle_announced == holder:
+            self._write_held_idle(holder, kind, since, refresh_only=True)
+            return
+        self._held_idle_announced = holder
+        reason = (
+            f"held-idle: {self._held_ready} ready bead(s) idle for {int(minutes)} min behind {holder} ({kind}): {why}"
+        )
+        log.warning("%s", reason)
+        self.engine.store.events.emit(
+            EVENT_STALLED,
+            bead=holder,
+            reason=reason,
+            stage="held-idle",
+            ready_idle=self._held_ready,
+            idle_minutes=int(minutes),
+            hold_kind=kind,
+        )
+        self._write_held_idle(holder, kind, since)
+
+    def _write_held_idle(
+        self, holder: str | None, kind: str | None = None, since: datetime | None = None, *, refresh_only: bool = False
+    ) -> None:
+        """`held_idle` in scheduler.json (None clears it). Best effort."""
+        path = self.engine.paths.scheduler_session
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+        if not isinstance(data, dict) or data.get("pid") != os.getpid():
+            return
+        value = (
+            None
+            if holder is None
+            else {
+                "holder": holder,
+                "hold_kind": kind,
+                "since": since.isoformat() if since else None,
+                "ready_idle": self._held_ready,
+            }
+        )
+        if refresh_only and data.get("held_idle") == value:
+            return
+        data["held_idle"] = value
+        try:
+            path.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            log.warning("could not write held_idle to %s", path, exc_info=True)
 
     def _epic_dispatch_blocked(self, bead_id: str) -> bool:
         """True when an epic child must wait for a sibling or its own prior run."""
@@ -1223,6 +1388,20 @@ def read_session(paths: AlloyPaths) -> dict | None:
     return {key: data[key] for key in SESSION_KEYS}
 
 
+def read_held_idle(paths: AlloyPaths) -> dict | None:
+    """The live scheduler's `held_idle` from scheduler.json (holder,
+    hold_kind, since, ready_idle), or None. Written once a non-live hold has
+    kept ready beads idle for `--held-idle-minutes`, cleared when it ends."""
+    try:
+        data = json.loads(paths.scheduler_session.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(data, dict) or data.get("ended_at") is not None:
+        return None
+    held = data.get("held_idle")
+    return held if isinstance(held, dict) else None
+
+
 def alloy_commit(source: Path | None = None) -> str:
     """The Alloy commit this process loaded, for the startup log line.
 
@@ -1365,6 +1544,7 @@ def spawn_detached(
     *,
     log_file: Path | None = None,
     stall_minutes: float = DEFAULT_STALL_MINUTES,
+    held_idle_minutes: float = DEFAULT_HELD_IDLE_MINUTES,
     recipe: str | None = None,
     why: str | None = None,
     lane: str | None = None,
@@ -1387,6 +1567,8 @@ def spawn_detached(
         "--stall-minutes",
         str(stall_minutes),
     ]
+    if held_idle_minutes != DEFAULT_HELD_IDLE_MINUTES:
+        argv += ["--held-idle-minutes", str(held_idle_minutes)]
     if recipe:
         argv += ["--recipe", recipe]
     if why:

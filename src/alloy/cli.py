@@ -84,6 +84,7 @@ from alloy.recipe_commands import recipes_command_impl as recipes_command_impl
 from alloy.runners import BUILTIN, RunnerRegistry
 from alloy.runners.base import AGENT_ENV, MANAGER_AGENT
 from alloy.scheduler import (
+    DEFAULT_HELD_IDLE_MINUTES,
     DEFAULT_STALL_MINUTES,
     EXIT_SCHEDULER_BUSY,
     Scheduler,
@@ -498,6 +499,11 @@ def start(
         "Without this or a known alloy:default:recipe memory, unassigned "
         "beads fall back to fast-track",
     ),
+    held_idle_minutes: float = typer.Option(
+        DEFAULT_HELD_IDLE_MINUTES,
+        "--held-idle-minutes",
+        help="Announce held-idle once a hold (not a live run) has kept ready beads idle this long (0 disables)",
+    ),
     foreground: bool = typer.Option(False, "--foreground", help="Do not detach"),
     why: Optional[str] = typer.Option(None, "--why", help="Why the scheduler is started (lifecycle statistics)"),
     lane: Optional[str] = typer.Option(
@@ -530,6 +536,7 @@ def start(
             engine.paths.root,
             poll,
             stall_minutes=stall_minutes,
+            held_idle_minutes=held_idle_minutes,
             recipe=recipe,
             log_file=engine.paths.scheduler_log,
             why=why,
@@ -543,6 +550,7 @@ def start(
         poll_seconds=poll,
         recipe_filter=recipe,
         stall_minutes=stall_minutes,
+        held_idle_minutes=held_idle_minutes,
         start_reason=why,
         lane=lane,
     )

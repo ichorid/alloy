@@ -8,6 +8,7 @@ from alloy import beads as bd
 from alloy import lanes
 from alloy.cli_common import _emit, _engine, _fail, console
 from alloy.scheduler import (
+    read_held_idle,
     read_pid,
 )
 from alloy.status_display import (
@@ -46,6 +47,25 @@ def _lane_queue_positions(beads_list: list[bd.Bead], ready_ids: set[str]) -> dic
     return positions
 
 
+def _print_scheduler_notes(payload: dict) -> None:
+    """The held-idle line and one line per unavailable runner."""
+    held = payload["scheduler"]["held_idle"]
+    if held:
+        console.print(
+            f"[yellow]held-idle[/]: {held.get('ready_idle')} ready bead(s) idle since {held.get('since')} "
+            f"behind {held.get('holder')} ({held.get('hold_kind')})"
+        )
+    for entry in payload["runners_unavailable"]:
+        label = f"{entry['harness']}:{entry['model']}" if entry["model"] else entry["harness"]
+        source = {"window": "from rate-limit state", "message": "from the limit message"}.get(
+            entry.get("source"), "default wait, no reset time known"
+        )
+        console.print(
+            f"runner [yellow]{label}[/] unavailable until {entry['until']} "
+            f"({entry.get('window') or 'unknown'} window, {source}) -- {entry['reason']}"
+        )
+
+
 def status_impl(bead_id, repo, root, json, limit):
     """Show every bead Alloy tracks -- queued, running, or finished -- with its
     place in the schedule. Designed to be read by humans and by agents."""
@@ -77,7 +97,14 @@ def status_impl(bead_id, repo, root, json, limit):
     payload = {
         "root": str(engine.paths.root),
         "repo": str(engine.repo),
-        "scheduler": {"running": scheduler_pid is not None, "pid": scheduler_pid, "lane": scheduler_lane},
+        "scheduler": {
+            "running": scheduler_pid is not None,
+            "pid": scheduler_pid,
+            "lane": scheduler_lane,
+            # A hold (not a live run) that has kept ready beads idle for
+            # `--held-idle-minutes`: {holder, hold_kind, since, ready_idle}.
+            "held_idle": read_held_idle(engine.paths) if scheduler_pid is not None else None,
+        },
         # Runner circuit breaker: harnesses (or single models) skipped until
         # `until`; `window` (5h/weekly/month/unknown) blocks them and `source`
         # (window/message/default) says where `until` came from.
@@ -94,15 +121,7 @@ def status_impl(bead_id, repo, root, json, limit):
         f"{'running (pid ' + str(scheduler_pid) + ')' if scheduler_pid else 'stopped'}[/]"
         f"  lane {scheduler_lane}"
     )
-    for entry in payload["runners_unavailable"]:
-        label = f"{entry['harness']}:{entry['model']}" if entry["model"] else entry["harness"]
-        source = {"window": "from rate-limit state", "message": "from the limit message"}.get(
-            entry.get("source"), "default wait, no reset time known"
-        )
-        console.print(
-            f"runner [yellow]{label}[/] unavailable until {entry['until']} "
-            f"({entry.get('window') or 'unknown'} window, {source}) -- {entry['reason']}"
-        )
+    _print_scheduler_notes(payload)
     if not rows:
         console.print("alloy is not tracking any beads yet")
         return

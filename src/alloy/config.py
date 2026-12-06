@@ -592,12 +592,20 @@ class DispatchSpec:
         bead set to `deferred`, then the run cancelled -- so the next bead can
         run. A stop whose diff the judge already called complete (a red landing
         gate, or a limit after a `done` verdict) is never parked.
+    hold_skip_after_minutes: `hold_policy: {skip_after_minutes: N}` -- the
+        scheduler moves past a run at the human gate that has held at least
+        one ready bead for N minutes, the same way as a park, unless the held
+        bead is a repair blocker of the ready ones (a review-ready bead's
+        `alloy_land_repair`, or a known-red bug) or its diff was already
+        called complete. Off by default; exclusive with
+        park_after_human_minutes (docs/downtime-analysis-2026-12.md).
     """
 
     require_test_cmd: bool = False
     stale_base_upstream: str | None = None
     fetch_minutes: float = 15.0
     park_after_human_minutes: float | None = None
+    hold_skip_after_minutes: float | None = None
 
     @classmethod
     def parse(cls, raw: Any) -> "DispatchSpec":
@@ -605,7 +613,7 @@ class DispatchSpec:
             return cls()
         if not isinstance(raw, dict):
             raise ConfigError(f"recipe 'dispatch' must be a mapping, got {raw!r}")
-        known = {"require_test_cmd", "stale_base_upstream", "fetch_minutes", "park_after_human_minutes"}
+        known = {"require_test_cmd", "stale_base_upstream", "fetch_minutes", "park_after_human_minutes", "hold_policy"}
         unknown = raw.keys() - known
         if unknown:
             raise ConfigError(f"unknown dispatch keys: {', '.join(sorted(map(repr, unknown)))}")
@@ -623,12 +631,33 @@ class DispatchSpec:
             raise ConfigError(f"dispatch minutes must be numbers: {raw!r}") from exc
         if park is not None and park <= 0:
             raise ConfigError(f"dispatch.park_after_human_minutes must be positive, got {park!r}")
+        skip = _parse_hold_policy(raw.get("hold_policy"))
+        if skip is not None and park is not None:
+            raise ConfigError(
+                "dispatch: set either hold_policy.skip_after_minutes or park_after_human_minutes, not both"
+            )
         return cls(
             require_test_cmd=require,
             stale_base_upstream=upstream.strip() if upstream else None,
             fetch_minutes=fetch,
             park_after_human_minutes=park,
+            hold_skip_after_minutes=skip,
         )
+
+
+def _parse_hold_policy(raw: Any) -> float | None:
+    """`hold_policy: {skip_after_minutes: N}` -> N (None when absent)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"skip_after_minutes"}:
+        raise ConfigError(f"dispatch.hold_policy must be {{skip_after_minutes: <minutes>}}, got {raw!r}")
+    try:
+        minutes = float(raw["skip_after_minutes"])
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"dispatch.hold_policy.skip_after_minutes must be a number: {raw!r}") from exc
+    if minutes <= 0:
+        raise ConfigError(f"dispatch.hold_policy.skip_after_minutes must be positive, got {minutes!r}")
+    return minutes
 
 
 SCRIPT_GRAPH = "script"
