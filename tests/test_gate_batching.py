@@ -995,6 +995,24 @@ async def test_main_push_guard_checks_pending_commits_from_a_linked_lane(engine,
     assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
 
 
+async def test_batch_cannot_pass_after_recipe_removes_all_checks(engine, monkeypatch):
+    _recipe(engine.repo)
+    _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    config = replace(engine.load_config("batchy"), landing_gate=())
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
+    assert len(gate_batch.open_rows(engine.store, engine.repo)) == 1
+
+
+@pytest.mark.parametrize("empty_message", ["no affected client tests", "no server test files", "no tests ran"])
+async def test_batch_rejects_a_wrapper_that_reports_no_tests(engine, empty_message):
+    # The wrapper compares with HEAD, as Tentura's affected wrapper does.
+    _recipe(engine.repo, check=f"git diff --quiet HEAD -- mypkg && printf '%s\\n' '{empty_message}'")
+    _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
+    assert len(gate_batch.open_rows(engine.store, engine.repo)) == 1
+
+
 @pytest.mark.parametrize("verdict", ["red", "skipped"])
 def test_gate_run_exits_nonzero_unless_green(engine, verdict):
     _recipe(engine.repo)

@@ -35,6 +35,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -155,7 +156,10 @@ _SCHEMA = (
         ended_at TEXT NOT NULL,
         duration_s REAL NOT NULL
     )""",
-
+    """CREATE TABLE IF NOT EXISTS gate_batch_checks (
+        landing_id INTEGER PRIMARY KEY,
+        commands_json TEXT NOT NULL
+    )""",
 )
 
 
@@ -244,7 +248,22 @@ def open_rows(store, repo: Path | str) -> list[dict[str, Any]]:
             "SELECT * FROM gate_batch_landings WHERE repo = ? AND state IN (?, ?) ORDER BY id",
             (str(repo), PENDING, RED),
         ).fetchall()
-    return [dict(row) | {"paths": json.loads(row["paths_json"])} for row in rows]
+        has_checks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gate_batch_checks'"
+        ).fetchone()
+        commands = (
+            {
+                row["landing_id"]: json.loads(row["commands_json"])
+                for row in conn.execute(
+                    "SELECT landing_id, commands_json FROM gate_batch_checks JOIN gate_batch_landings"
+                    " ON id = landing_id WHERE repo = ? AND state IN (?, ?)",
+                    (str(repo), PENDING, RED),
+                )
+            }
+            if has_checks
+            else {}
+        )
+    return [dict(row) | {"paths": json.loads(row["paths_json"]), "commands": commands.get(row["id"])} for row in rows]
 
 
 def is_red(store, repo: Path | str) -> bool:
@@ -304,6 +323,7 @@ def record_landing(
     rule: str | None = None,
     reason: str | None = None,
     est_gate_s: float | None = None,
+    commands: list[str] | None = None,
 ) -> int:
     """One `gate_batch_landings` row for a landed commit; the bead's
     `alloy_gate_state` metadata says it waits for a batch gate.
@@ -340,6 +360,8 @@ def record_landing(
             ),
         )
         row_id = int(cursor.lastrowid)
+        if commands is not None:
+            conn.execute("INSERT INTO gate_batch_checks VALUES (?, ?)", (row_id, json.dumps(commands)))
     _bead_metadata(beads, bead_id, PENDING)
     return row_id
 
@@ -563,20 +585,48 @@ def pending_reachable(store, repo: Path, ref: str = "HEAD") -> list[dict[str, An
 # -- the batch gate ---------------------------------------------------------------
 
 
+class MissingChecks(RuntimeError):
+    """The recipe no longer supplies the checks a landing deferred."""
+
+
 def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, RecipeConfig]]:
     from alloy.recipes.landing_gate import gate_checks
 
-    selected: dict[str, tuple[CommandSpec, RecipeConfig]] = {}
-    by_recipe: dict[str, list[str]] = {}
+    selected: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
+    configs: dict[str, RecipeConfig] = {}
     for row in rows:
-        by_recipe.setdefault(row.get("recipe") or "", []).extend(row["paths"])
-    for name, paths in by_recipe.items():
-        config = engine.load_config(name) if name else None
-        if config is None:
-            continue
-        for spec in gate_checks(config.landing_gate, paths):
-            selected.setdefault(spec.cmd, (spec, config))
+        name = row["recipe"]
+        if not name:
+            raise MissingChecks(f"{row['bead_id']}: the landing has no gate recipe")
+        if name not in configs:
+            configs[name] = engine.load_config(name)
+        config = configs[name]
+        specs = gate_checks(config.landing_gate, row["paths"])
+        expected = row["commands"]
+        if expected is not None and set(expected) - {spec.cmd for spec in specs}:
+            raise MissingChecks(f"{row['bead_id']}: the recipe is missing deferred gate checks")
+        if not specs and expected != [] and row["note"] != "own gate ran (batch red)":
+            raise MissingChecks(f"{row['bead_id']}: the recipe selects no gate checks")
+        for spec in specs:
+            selected.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
+    if not selected:
+        raise MissingChecks("the batch selects no gate checks")
     return list(selected.values())
+
+
+_NO_TESTS = re.compile(
+    r"\b(?:no tests (?:ran|collected|to run)|no affected (?:client |server )?tests|no server test files)\b",
+    re.IGNORECASE,
+)
+
+
+def _empty_check(result: CheckResult) -> bool:
+    if result.passed == 0 and result.failed in (None, 0):
+        return True
+    if result.log_path:
+        with Path(result.log_path).open(encoding="utf-8") as output:
+            return any(_NO_TESTS.search(line) for line in output if not line.startswith("$ "))
+    return bool(_NO_TESTS.search(result.output_tail))
 
 
 async def _run(
@@ -599,6 +649,8 @@ async def _run(
     env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head}
     started = utcnow()
     result = await run_check(request, engine.repo, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env)
+    if result.ok and _empty_check(result):
+        result.refused = "the command reported an empty test selection"
     result.origin = "gate"
     check_stats.record_check(
         engine.store,
@@ -638,7 +690,7 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
     try:
         with checkout_lock(engine.repo, gate=True):
             return await _run_batch_gate(engine, reason)
-    except (CheckoutBusy, CheckoutChanged) as exc:
+    except (CheckoutBusy, CheckoutChanged, MissingChecks) as exc:
         return {"result": "skipped", "why": str(exc)}
 
 

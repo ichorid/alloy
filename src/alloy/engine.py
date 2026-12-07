@@ -1160,6 +1160,7 @@ class Engine:
             rule=pending.get("rule"),
             reason=pending.get("reason"),
             est_gate_s=pending.get("est_gate_s"),
+            commands=pending.get("checks"),
         )
 
     def _settle_reroute(
