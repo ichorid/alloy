@@ -123,6 +123,8 @@ class Engine:
         existing = self._resumable_run(bead_id)
         if existing is not None:
             log.info("%s: adopting orphaned run %s", bead_id, existing["run_id"])
+            if landed := self._settle_recorded_landing(bead, existing):
+                return landed
             # Nothing ran between the owner's last write and now; that dead
             # time must not eat the wall-time budget (see Store.mark_resumed).
             if not existing.get("paused_at"):
@@ -718,6 +720,27 @@ class Engine:
 
     # -- internals --------------------------------------------------------
 
+    def _settle_recorded_landing(self, bead: Bead, record: dict[str, Any]) -> RunResult | None:
+        """Finish the ledger and outbox after a crash following a batch commit."""
+        run_id = record["run_id"]
+        try:
+            sha = gate_batch.recorded_landing(self.store, self.repo, run_id)
+        except gate_batch.CheckoutChanged as exc:
+            raise EngineError(str(exc)) from exc
+        if sha is None:
+            return None
+        expect = {"status": record["status"], "pid": record["pid"]}
+        self._refuse_if_superseded(bead, run_id, expect)
+        snapshot = read_checkpoint(self.paths.workflows_db, record["thread_id"])
+        final = snapshot["values"] if snapshot else {}
+        if final.get("outcome") != Outcome.DONE.value:
+            raise EngineError(f"{bead.id}: the recorded landing has no completed workflow checkpoint")
+        reason = final.get("outcome_reason", "")
+        if not self._finish_landed(bead.id, run_id, record["recipe"], record["branch"], sha, final, expect):
+            raise self._lost_settle(bead.id, run_id, Outcome.DONE.value)
+        deliver_pending(self.store, self.beads, bead_id=bead.id)
+        return RunResult(bead.id, run_id, Outcome.DONE.value, reason=reason, worktree=record["worktree"])
+
     async def _execute(
         self,
         bead: Bead,
@@ -793,7 +816,7 @@ class Engine:
             try:
                 result = self._settle(ctx, bead, recipe_name, run_id, final)
             except Exception:
-                if final.get("gate_pending"):
+                if final.get("gate_pending") or gate_batch.is_culprit(self.store, self.repo, bead.id):
                     # The gate checkpoint and commit trailer let the next
                     # owner finish recording the landing, even in a daemon.
                     self.store.update_run(run_id, expect=self._owned(), pid=None)
@@ -1032,6 +1055,14 @@ class Engine:
             # slot. So a raised commit_wip is caught here specifically, just
             # to settle the run as failed, then re-raised unchanged.
             gate_pending = final.get("gate_pending") or None
+            if gate_pending is None and gate_batch.is_culprit(self.store, self.repo, bead.id):
+                # The repair may have switched recipes since deferral. It
+                # joins the open batch without changing its workflow state.
+                gate_pending = {
+                    "paths": ctx.worktrees.changed_files(ctx.worktree, keep_lockfiles=True),
+                    "deferred": False,
+                    "checks": [],
+                }
             try:
                 commit_sha = (
                     gate_batch.committed_landing(self.repo, ctx.worktree.base_commit, run_id) if gate_pending else None
@@ -1065,48 +1096,9 @@ class Engine:
                     self._log_lost_settle(bead.id, run_id, "failed")
                 raise
             self._record_gate_landing(ctx, bead.id, run_id, commit_sha, recipe_name, gate_pending)
-            # `committed_sha` (even the "none" sentinel, for a verification-
-            # only task with nothing to commit) is what lets reconcile tell
-            # "done and verified" from "done locally, commit unconfirmed" --
-            # see `reconcile._status_after`.
-            landed = final.get("budget_landed") or None
-            settled = self.store.finish_run(
-                run_id,
-                expect=self._owned(),
-                status=RUN_DONE,
-                outcome=outcome,
-                reason=reason,
-                bead_id=bead.id,
-                committed_sha=commit_sha or "none",
-                outbox=[
-                    ("status", {"status": bd.STATUS_DONE, "if_status": bd.STATUS_IMPLEMENTING}),
-                    ("metadata", {"values": {bd.META_STAGE: "finished"}}),
-                    (
-                        "note",
-                        {
-                            "text": f"alloy: {recipe_name} succeeded in {final.get('iteration', 0)} iteration(s) "
-                            f"on branch {ctx.worktree.branch}. {reason}"
-                        },
-                    ),
-                    *(_budget_landed_outbox(landed) if landed else []),
-                ],
+            settled = self._finish_landed(
+                bead.id, run_id, recipe_name, ctx.worktree.branch, commit_sha, final, self._owned()
             )
-            if settled and landed:
-                log.warning(
-                    "%s: run %s budget-landed (%s); marked %s for audit",
-                    bead.id,
-                    run_id,
-                    landed.get("limit"),
-                    bd.LABEL_BUDGET_LANDED,
-                )
-                self.store.events.emit(
-                    EVENT_BUDGET_LANDED,
-                    bead=bead.id,
-                    run=run_id,
-                    reason=str(landed.get("limit", "")),
-                    regression=landed.get("regression"),
-                    green_checks=landed.get("green_checks"),
-                )
         else:
             settled = self.store.finish_run(
                 run_id,
@@ -1131,6 +1123,56 @@ class Engine:
             raise self._lost_settle(bead.id, run_id, outcome)
         deliver_pending(self.store, self.beads, bead_id=bead.id)
         return RunResult(bead.id, run_id, outcome, reason=reason, worktree=str(ctx.worktree.path))
+
+    def _finish_landed(
+        self,
+        bead_id: str,
+        run_id: str,
+        recipe_name: str,
+        branch: str,
+        sha: str | None,
+        final: dict[str, Any],
+        expect: dict[str, Any],
+    ) -> bool:
+        # `committed_sha` includes the "none" sentinel for verification-only
+        # runs, so reconcile can distinguish them from unconfirmed commits.
+        landed = final.get("budget_landed") or None
+        reason = final.get("outcome_reason", "")
+        settled = self.store.finish_run(
+            run_id,
+            expect=expect,
+            status=RUN_DONE,
+            outcome=Outcome.DONE.value,
+            reason=reason,
+            bead_id=bead_id,
+            committed_sha=sha or "none",
+            outbox=[
+                ("status", {"status": bd.STATUS_DONE, "if_status": bd.STATUS_IMPLEMENTING}),
+                ("metadata", {"values": {bd.META_STAGE: "finished"}}),
+                (
+                    "note",
+                    {
+                        "text": f"alloy: {recipe_name} succeeded in {final.get('iteration', 0)} iteration(s) "
+                        f"on branch {branch}. {reason}"
+                    },
+                ),
+                *(_budget_landed_outbox(landed) if landed else []),
+            ],
+        )
+        if settled and landed:
+            log.warning(
+                "%s: run %s budget-landed (%s); marked %s for audit", bead_id, run_id, landed.get("limit"),
+                bd.LABEL_BUDGET_LANDED,
+            )
+            self.store.events.emit(
+                EVENT_BUDGET_LANDED,
+                bead=bead_id,
+                run=run_id,
+                reason=str(landed.get("limit", "")),
+                regression=landed.get("regression"),
+                green_checks=landed.get("green_checks"),
+            )
+        return settled
 
     def _record_gate_landing(
         self,

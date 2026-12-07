@@ -1199,6 +1199,96 @@ async def test_retry_timer_cannot_resume_an_unrelated_bead_during_a_red_hold(eng
     assert resumed == []
 
 
+def test_red_culprit_dispatches_past_its_clean_parked_sibling(engine):
+    from test_dispatch_policy import _seed_waiting_run
+    from test_scheduler import _create_epic, _create_epic_child
+
+    from alloy.models import utcnow
+    from alloy.store import RUN_DONE
+
+    repo, store = engine.repo, engine.store
+    epic = _create_epic(repo, "epic")
+    child = _create_epic_child(repo, "culprit", epic, alloy_recipe="fast-track")
+    sibling = _create_epic_child(repo, "parked", epic, alloy_recipe="fast-track")
+    store.create_run(
+        run_id="landed", bead_id=child, thread_id="landed", recipe="fast-track",
+        repo=repo, worktree=str(repo), branch="", log_dir=None,
+    )
+    store.update_run("landed", status=RUN_DONE, stage="finished")
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+    run_id = _seed_waiting_run(scheduler, repo, sibling, "fast-track", minutes_ago=20)
+    store.update_run(run_id, retry_at=utcnow().isoformat())
+    gate_batch._set_status(store, repo, gate_batch.RED, culprit=child)
+
+    assert scheduler.due_resume() is None
+    assert not scheduler._epic_dispatch_blocked(child)
+    (repo / "mypkg/__init__.py").write_text("uncommitted sibling changes\n")
+    assert scheduler._epic_dispatch_blocked(child)
+
+
+@pytest.mark.parametrize("startup", [False, True])
+async def test_due_gate_does_not_prevent_settlement_of_its_orphaned_landing(
+    engine, monkeypatch, fake_harnesses, startup
+):
+    from alloy.store import RUN_DONE, RUN_RUNNING
+
+    _recipe(engine.repo, batch_size=1)
+    bead, broken = _land(engine, "breaks the gate", {"mypkg/__init__.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    store = engine.store
+    config = replace(
+        _batched_fast_track(["mypkg/**"]), graph="fast-track", landing_gate=gate(["mypkg/**"], cmd=BROKEN_CHECK)
+    )
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    finish = store.finish_run
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "load_config", lambda name: config)
+
+        def finish_interrupted(*args, **kwargs):
+            if kwargs["status"] == RUN_DONE:
+                raise OSError("crash after recording the repair")
+            return finish(*args, **kwargs)
+
+        patch.setattr(store, "finish_run", finish_interrupted)
+        with pytest.raises(OSError, match="after recording"):
+            await engine.run(bead)
+
+    run = store.latest_run_for_bead(bead)
+    repair = _git(engine.repo, "rev-parse", "HEAD")
+    assert repair != broken and (run["status"], run["pid"]) == (RUN_RUNNING, None)
+    assert "landed again" in gate_batch.due(store, engine.repo, queue_empty=False)
+    (engine.repo / ".alloy/recipes/batchy.yaml").unlink()
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+    if startup:
+        assert await scheduler.recover() == [bead]
+    else:
+        assert await scheduler.tick() is True
+    settled = store.get_run(run["run_id"])
+    assert (settled["status"], settled["committed_sha"]) == (RUN_DONE, repair)
+    assert engine.beads.show(bead).status == "closed"
+    assert _git(engine.repo, "rev-parse", "HEAD") == repair
+    assert await scheduler.tick() is False, "the failed due gate still blocks further dispatch"
+
+
+async def test_red_hold_rechecks_a_culprit_repaired_with_an_unbatched_recipe(engine, fake_harnesses, monkeypatch):
+    _recipe(engine.repo)
+    culprit, broken = _land(engine, "broken", {"mypkg/__init__.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    _bd(engine.repo, "update", culprit, "--set-metadata", "alloy_recipe=fast-track")
+    config = replace(load_recipe("fast-track"), landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    load = engine.load_config
+    monkeypatch.setattr(engine, "load_config", lambda name: config if name == "fast-track" else load(name))
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+
+    assert (await engine.run(culprit)).outcome == "done"
+    assert _git(engine.repo, "rev-parse", "HEAD") != broken
+    assert "landed again" in (gate_batch.due(engine.store, engine.repo, queue_empty=False) or "")
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert not gate_batch.open_rows(engine.store, engine.repo)
+
+
 async def test_red_hold_only_rechecks_after_its_own_culprit_lands(engine):
     _recipe(engine.repo)
     _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})

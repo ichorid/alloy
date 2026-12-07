@@ -193,7 +193,9 @@ the safety nets close a group whose `here` bead lands late.
    It requires a clean checkout, pins `HEAD`, and verifies that every
    landing is reachable from it. The commands run in a private checkout of
    that SHA, with a separate Git index, HEAD and working files. Reachable
-   pending commits from other batches need their own verification first. Logs go to
+   pending commits from other batches need their own verification first. A
+   recorded landing that was interrupted before settlement is recovered
+   before the gate runs. Logs go to
    `<root>/logs/gate-batch-<id>/`. In the first pass, `ALLOY_GATE_BASE`
    and `{base}` identify the parent of the oldest pending landing.
    `ALLOY_GATE_HEAD` identifies the pinned checkout.
@@ -215,8 +217,9 @@ the safety nets close a group whose `here` bead lands late.
      contained the culprit, so its result says nothing.
    - **Dispatch is held** for every bead except the culprit until a batch
      gate is green again. While a batch is red no gate is deferred, so the
-     culprit's rerun runs its own full gate. When it lands, the next tick
-     reruns the batch gate.
+     culprit's rerun runs its own gate. A clean parked epic sibling can
+     wait while the culprit runs. When the culprit lands, the next tick
+     reruns the batch gate even if its repair used an unbatched recipe.
    - Unnamed or different failures, a parent lacking a matching passing
      test, and gaps in the landing history go to `red-unattributed`,
      dispatch is held, and a `stalled` event asks a human. `alloy gate

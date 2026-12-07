@@ -326,10 +326,15 @@ class Scheduler:
         self._finish_hand_landings()
         self._resolve_stuck_claims()
         recovered: list[str] = []
-        if gate_batch.due(self.engine.store, self.engine.repo, queue_empty=False):
-            return recovered
+        store, repo = self.engine.store, self.engine.repo
+        gate_due = gate_batch.due(store, repo, queue_empty=False)
+        landings = gate_batch.unsettled_landing_runs(store, repo) if gate_due else set()
         for record in self.engine.store.orphaned_runs():
-            if self._gate_holds(record["bead_id"]):
+            if (
+                record.get("repo") not in (None, str(repo))
+                or (gate_due and record["run_id"] not in landings)
+                or self._gate_holds(record["bead_id"])
+            ):
                 continue
             adopted = await self._adopt(record)
             if adopted is None:
@@ -425,6 +430,13 @@ class Scheduler:
         why = gate_batch.due(store, repo, queue_empty=queue_empty)
         if why is None:
             return None
+        # A committed landing can itself make the gate due. Finish its
+        # interrupted settlement before selecting checks for the batch.
+        landings = gate_batch.unsettled_landing_runs(store, repo)
+        if landings:
+            for record in store.orphaned_runs():
+                if record["run_id"] in landings and not self._gate_holds(record["bead_id"]):
+                    return bool(await self._adopt(record))
         try:
             summary = await gate_batch.run_batch_gate(self.engine, reason=why)
         except Exception:
@@ -1155,7 +1167,8 @@ class Scheduler:
             # epic-level run -- and a tracking epic whose children had all
             # closed was "implemented" from scratch.
             return bool(self.engine.beads.children(bead_id))
-        blocker = self._epic_blocking_sibling(epic_id)
+        culprit = gate_batch.is_culprit(self.engine.store, self.engine.repo, bead_id)
+        blocker = self._epic_blocking_sibling(epic_id, allow_clean_parked=culprit)
         if blocker is not None:
             if blocker not in self._epic_block_logged:
                 log.info(
@@ -1168,9 +1181,9 @@ class Scheduler:
         if latest is None or latest["status"] != RUN_DONE:
             return False
         # A landed child runs again only as a red gate batch's culprit (alloy.gate_batch).
-        return gate_batch.status(self.engine.store, self.engine.repo).get("culprit") != bead_id
+        return not culprit
 
-    def _epic_blocking_sibling(self, epic_id: str) -> str | None:
+    def _epic_blocking_sibling(self, epic_id: str, *, allow_clean_parked: bool = False) -> str | None:
         """Return a descendant id whose run holds the shared epic worktree."""
         for sibling in self.engine.beads.open_descendants(epic_id):
             if not lanes.in_lane(sibling, self.lane):
@@ -1178,8 +1191,19 @@ class Scheduler:
             run = self.engine.store.latest_run_for_bead(sibling.id)
             if run is None:
                 continue
-            if run["status"] in (RUN_RUNNING, RUN_WAITING_HUMAN):
+            if run["status"] == RUN_RUNNING:
                 return sibling.id
+            if run["status"] == RUN_WAITING_HUMAN:
+                if not allow_clean_parked:
+                    return sibling.id
+                worktree = run.get("worktree")
+                dirty = (
+                    self.engine.primary_checkout_dirty() is not None
+                    if worktree == str(self.engine.repo)
+                    else _worktree_dirty(worktree)
+                )
+                if dirty:
+                    return sibling.id
             if run["status"] == RUN_FAILED and _worktree_dirty(run.get("worktree")):
                 return sibling.id
         return None

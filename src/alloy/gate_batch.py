@@ -272,6 +272,35 @@ def is_red(store, repo: Path | str) -> bool:
     return status(store, repo)["state"] in (RED, RED_UNATTRIBUTED, BISECTING)
 
 
+def is_culprit(store, repo: Path | str, bead_id: str) -> bool:
+    state = status(store, repo)
+    return state["state"] == RED and state.get("culprit") == bead_id
+
+
+def unsettled_landing_runs(store, repo: Path, rows=None) -> set[str]:
+    """Runs that committed and recorded a landing but have yet to settle."""
+    landings = {row["run_id"] for row in (open_rows(store, repo) if rows is None else rows)}
+    if not landings:
+        return set()
+    return {run["run_id"] for run in store.active_runs(repo) if run["run_id"] in landings}
+
+
+def recorded_landing(store, repo: Path, run_id: str) -> str | None:
+    if not _has_tables(store):
+        return None
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT sha FROM gate_batch_landings WHERE repo = ? AND run_id = ? ORDER BY id DESC LIMIT 1",
+            (str(repo), run_id),
+        ).fetchone()
+    if row is None:
+        return None
+    sha = row["sha"]
+    if not _is_ancestor(repo, sha, _head(repo)):
+        raise CheckoutChanged(f"the recorded landing {sha[:12]} is missing from HEAD")
+    return sha
+
+
 # -- landing ----------------------------------------------------------------------
 
 
@@ -638,6 +667,9 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
     selected: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
     configs: dict[str, RecipeConfig] = {}
     for row in rows:
+        expected = row["commands"]
+        if expected == []:
+            continue  # This landing deferred no checks of its own.
         name = row["recipe"]
         if not name:
             raise MissingChecks(f"{row['bead_id']}: the landing has no gate recipe")
@@ -645,10 +677,9 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
             configs[name] = engine.load_config(name)
         config = configs[name]
         specs = gate_checks(config.landing_gate, row["paths"])
-        expected = row["commands"]
         if expected is not None and set(expected) - {spec.cmd for spec in specs}:
             raise MissingChecks(f"{row['bead_id']}: the recipe is missing deferred gate checks")
-        if not specs and expected != [] and row["note"] != "own gate ran (batch red)":
+        if not specs and row["note"] != "own gate ran (batch red)":
             raise MissingChecks(f"{row['bead_id']}: the recipe selects no gate checks")
         for spec in specs:
             selected.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
@@ -778,6 +809,8 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     rows = open_rows(store, repo)
     if not rows:
         return {"result": "skipped", "why": "no pending landings"}
+    if unsettled_landing_runs(store, repo, rows):
+        return {"result": "skipped", "why": "a recorded batch landing has yet to settle"}
     head = _head(repo)
     missing = [row["sha"][:12] for row in rows if not _is_ancestor(repo, row["sha"], head)]
     if missing:
