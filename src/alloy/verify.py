@@ -274,6 +274,7 @@ async def run_check(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     log_dir: Path | None = None,
     index: int = 0,
+    env: Mapping[str, str] | None = None,
 ) -> CheckResult:
     """Run one shell command, capture what happened, persist the evidence."""
     command, refused = unwrap_job(request.command)
@@ -290,17 +291,20 @@ async def run_check(
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)  # before the spawn: a failure here leaves no orphan process
     started = time.monotonic()
+    check_env = command_env(worktree)
+    if env:
+        check_env.update(env)
     sandbox = current_sandbox()
     if sandbox is not None and sandbox.kind != "off":
         # The run's sandbox: same shell, joined to the run's namespace.
-        argv, env = sandbox.wrap([_CHECK_SHELL or "/bin/sh", "-c", command], worktree, command_env(worktree))
+        argv, check_env = sandbox.wrap([_CHECK_SHELL or "/bin/sh", "-c", command], worktree, check_env)
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(worktree),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=env,
+            env=check_env,
             start_new_session=True,
         )
     else:
@@ -311,7 +315,7 @@ async def run_check(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=command_env(worktree),
+            env=check_env,
             start_new_session=True,
         )
     timed_out = False

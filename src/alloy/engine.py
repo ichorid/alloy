@@ -101,6 +101,13 @@ class Engine:
 
     async def run(self, bead_id: str, *, recipe_name: str | None = None) -> RunResult:
         """Start a fresh run, or continue one that was interrupted by a crash."""
+        try:
+            with gate_batch.checkout_lock(self.repo):
+                return await self._run(bead_id, recipe_name=recipe_name)
+        except gate_batch.CheckoutBusy as exc:
+            raise EngineError(str(exc)) from exc
+
+    async def _run(self, bead_id: str, *, recipe_name: str | None) -> RunResult:
         # Land whatever this store already committed for the bead before
         # deciding anything from bd's state: a run that failed locally while
         # bd was unreachable must read as `failed` here, not as an
@@ -303,6 +310,13 @@ class Engine:
 
     async def resume(self, bead_id: str, instructions: str = "") -> RunResult:
         """Continue a paused or crashed run, optionally answering the human gate."""
+        try:
+            with gate_batch.checkout_lock(self.repo):
+                return await self._resume(bead_id, instructions)
+        except gate_batch.CheckoutBusy as exc:
+            raise EngineError(str(exc)) from exc
+
+    async def _resume(self, bead_id: str, instructions: str) -> RunResult:
         record = self.store.latest_run_for_bead(bead_id)
         if record is None:
             raise EngineError(f"no run recorded for {bead_id}")
@@ -776,7 +790,14 @@ class Engine:
             finally:
                 self._stop_sandbox(sandbox)
 
-            result = self._settle(ctx, bead, recipe_name, run_id, final)
+            try:
+                result = self._settle(ctx, bead, recipe_name, run_id, final)
+            except Exception:
+                if final.get("gate_pending"):
+                    # The gate checkpoint and commit trailer let the next
+                    # owner finish recording the landing, even in a daemon.
+                    self.store.update_run(run_id, expect=self._owned(), pid=None)
+                raise
             log.info("%s: run %s -> %s %s", bead.id, run_id, result.outcome, result.reason)
             return result
 
@@ -1012,7 +1033,12 @@ class Engine:
             # to settle the run as failed, then re-raised unchanged.
             gate_pending = final.get("gate_pending") or None
             try:
-                commit_sha = ctx.worktrees.commit_wip(ctx.worktree, gate_batch.commit_message(bead, gate_pending))
+                commit_sha = (
+                    gate_batch.committed_landing(self.repo, ctx.worktree.base_commit, run_id) if gate_pending else None
+                )
+                if not commit_sha:
+                    message = gate_batch.commit_message(bead, gate_pending, run_id=run_id)
+                    commit_sha = ctx.worktrees.commit_wip(ctx.worktree, message)
             except Exception as exc:
                 log.exception("%s: run %s verified done but commit_wip failed", bead.id, run_id)
                 settled = self.store.finish_run(
@@ -1038,6 +1064,7 @@ class Engine:
                 else:
                     self._log_lost_settle(bead.id, run_id, "failed")
                 raise
+            self._record_gate_landing(ctx, bead.id, run_id, commit_sha, recipe_name, gate_pending)
             # `committed_sha` (even the "none" sentinel, for a verification-
             # only task with nothing to commit) is what lets reconcile tell
             # "done and verified" from "done locally, commit unconfirmed" --
@@ -1064,8 +1091,6 @@ class Engine:
                     *(_budget_landed_outbox(landed) if landed else []),
                 ],
             )
-            if settled:
-                self._record_gate_landing(ctx, bead.id, run_id, commit_sha, recipe_name, gate_pending)
             if settled and landed:
                 log.warning(
                     "%s: run %s budget-landed (%s); marked %s for audit",
@@ -1116,32 +1141,26 @@ class Engine:
         recipe_name: str,
         pending: dict[str, Any] | None,
     ) -> None:
-        """A landing that belongs to a gate batch (alloy.gate_batch): never
-        fatal -- the commit is made and the run settled; a lost row only
-        means the next batch gate does not count this landing. Nothing for a
-        run outside a batch or with nothing committed."""
+        """Record a batch landing before settling the run as done."""
         if not pending or not sha:
             return
-        try:
-            gate_batch.record_landing(
-                self.store,
-                self.beads,
-                repo=self.repo,
-                bead_id=bead_id,
-                run_id=run_id,
-                sha=sha,
-                paths=list(pending.get("paths") or []),
-                recipe=recipe_name,
-                batch_size=ctx.recipe.gate_batching.group_cap,
-                deferred=bool(pending.get("deferred")),
-                gate_request=bool(pending.get("gate_request")),
-                epic=pending.get("epic"),
-                rule=pending.get("rule"),
-                reason=pending.get("reason"),
-                est_gate_s=pending.get("est_gate_s"),
-            )
-        except Exception:
-            log.exception("%s: could not record the gate-batch landing of %s", bead_id, sha)
+        gate_batch.record_landing(
+            self.store,
+            self.beads,
+            repo=self.repo,
+            bead_id=bead_id,
+            run_id=run_id,
+            sha=sha,
+            paths=list(pending.get("paths") or []),
+            recipe=recipe_name,
+            batch_size=ctx.recipe.gate_batching.group_cap,
+            deferred=bool(pending.get("deferred")),
+            gate_request=bool(pending.get("gate_request")),
+            epic=pending.get("epic"),
+            rule=pending.get("rule"),
+            reason=pending.get("reason"),
+            est_gate_s=pending.get("est_gate_s"),
+        )
 
     def _settle_reroute(
         self, ctx: RunContext, bead: Bead, recipe_name: str, run_id: str, reroute: dict[str, Any]

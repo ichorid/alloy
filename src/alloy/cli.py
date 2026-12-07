@@ -1009,6 +1009,7 @@ def gate_pending(
     state = gate_batch.status(engine.store, engine.repo)
     payload = {
         "ref": ref,
+        "green_ref": gate_batch.green_ref(engine.repo, engine.paths.root),
         "state": state.get("state"),
         "culprit": state.get("culprit"),
         "detail": state.get("detail"),
@@ -1020,6 +1021,7 @@ def gate_pending(
         console.print(f"gate batch {payload['state']}: {len(rows)} unverified landing(s) reachable from {ref}")
         for r in rows:
             console.print(f"  {r['sha'][:12]} {r['bead_id']} ({r['state']})")
+        console.print(f"last verified lane ref: {payload['green_ref']}")
     else:
         console.print(f"no unverified landing reachable from {ref} (gate batch {payload['state']})")
     if fail_if_pending and rows:

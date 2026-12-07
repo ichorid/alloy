@@ -30,24 +30,33 @@ stats gate` reports.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import logging
 import os
 import subprocess
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from alloy import check_stats
 from alloy.config import CommandSpec, RecipeConfig
+from alloy.lanes import DEFAULT_LANE, root_lane
 from alloy.models import CheckRequest, CheckResult, clip, utcnow
+from alloy.procs import pid_alive
+from alloy.store import RUN_CLAIMING, RUN_RUNNING
 
 log = logging.getLogger("alloy.gate_batch")
 
 GATE_TRAILER = "Alloy-Gate: pending"
 GREEN_REF = "refs/alloy/gate-green"
+LANE_GREEN_REFS = "refs/alloy/gate-green-lanes"
+VERIFIED_REFS = "refs/alloy/gate-verified"
+WAIVED_REFS = "refs/alloy/gate-waived"
+RUN_TRAILER = "Alloy-Run"
 META_GATE_STATE = "alloy_gate_state"
 """Bead metadata: pending / green / red. (`alloy_gate` is the here/defer/auto
 mark, alloy.gate_policy.)"""
@@ -56,6 +65,34 @@ EVENT_GATE_BATCH = "gate-batch"
 
 PENDING, GREEN, RED = "pending", "green", "red"
 IDLE, BISECTING, RED_UNATTRIBUTED = "idle", "bisecting", "red-unattributed"
+
+
+class CheckoutBusy(RuntimeError):
+    """Another Alloy operation owns the checkout."""
+
+
+class CheckoutChanged(RuntimeError):
+    """The checkout no longer matches the tree this gate set out to test."""
+
+
+@contextmanager
+def checkout_lock(repo: Path, *, gate: bool = False) -> Iterator[None]:
+    """Serialize gates against each other and against every run in the checkout.
+
+    Lock the directory itself, so all Alloy roots for this checkout contend on
+    the same inode and runs in repositories without batching create no file.
+    """
+    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if gate else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            owner = "an Alloy run or batch gate" if gate else "a batch gate"
+            raise CheckoutBusy(f"{repo}: the checkout is in use by {owner}") from exc
+        yield
+    finally:
+        os.close(fd)
+
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS gate_batch_landings (
@@ -118,6 +155,7 @@ _SCHEMA = (
         ended_at TEXT NOT NULL,
         duration_s REAL NOT NULL
     )""",
+
 )
 
 
@@ -132,14 +170,11 @@ def _conn(store) -> Iterator[Any]:
 def _has_tables(store) -> bool:
     """Read paths never create the tables: a repository whose recipes never
     batch keeps its alloy.db exactly as it was."""
-    try:
-        with store.connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN"
-                " ('gate_batch_landings', 'gate_batch_status')"
-            ).fetchone()
-    except Exception:
-        return False
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN"
+            " ('gate_batch_landings', 'gate_batch_status')"
+        ).fetchone()
     return bool(row and row[0] == 2)
 
 
@@ -154,46 +189,50 @@ def status(store, repo: Path | str) -> dict[str, Any]:
     return dict(row) if row else {"repo": str(repo), "state": IDLE}
 
 
-def _set_status(store, repo: Path | str, state: str, **fields: Any) -> None:
+def _set_status(store, repo: Path | str, state: str, *, red_landing_id: int | None = None, **fields: Any) -> None:
     """Replace the repository's status row; a pending `request` is kept
     unless `request=` is passed (None clears it)."""
-    values = {
-        "culprit": None,
-        "red_after_id": None,
-        "branch": None,
-        "head": None,
-        "detail": None,
-        **fields,
-    }
-    if "request" not in fields:
-        values["request"] = status(store, repo).get("request")
     with _conn(store) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO gate_batch_status (repo, state, culprit, red_after_id, branch, head, updated_at,"
-            " detail, request) VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                str(repo),
-                state,
-                values["culprit"],
-                values["red_after_id"],
-                values["branch"],
-                values["head"],
-                utcnow().isoformat(),
-                values["detail"],
-                values["request"],
-            ),
-        )
+        if red_landing_id is not None:
+            conn.execute(
+                "UPDATE gate_batch_landings SET state = ?, note = ? WHERE id = ?",
+                (RED, fields["detail"], red_landing_id),
+            )
+        _write_status(conn, repo, state, **fields)
+
+
+def _write_status(conn, repo: Path | str, state: str, **fields: Any) -> None:
+    conn.execute(
+        "INSERT INTO gate_batch_status (repo, state, culprit, red_after_id, branch, head, updated_at, detail, request)"
+        " VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET state = excluded.state,"
+        " culprit = excluded.culprit, red_after_id = excluded.red_after_id, branch = excluded.branch,"
+        " head = excluded.head, updated_at = excluded.updated_at, detail = excluded.detail,"
+        " request = CASE WHEN ? THEN excluded.request ELSE gate_batch_status.request END",
+        (
+            str(repo),
+            state,
+            fields.get("culprit"),
+            fields.get("red_after_id"),
+            fields.get("branch"),
+            fields.get("head"),
+            utcnow().isoformat(),
+            fields.get("detail"),
+            fields.get("request"),
+            "request" in fields,
+        ),
+    )
 
 
 def request(store, repo: Path | str, why: str) -> int:
     """`alloy gate request`: run the group's gate at the next pick (before a
     push or a lane merge). Returns the number of open landings it covers."""
-    current = status(store, repo)
-    _set_status(store, repo, current["state"], **{k: current.get(k) for k in _STATUS_FIELDS}, request=why)
+    with _conn(store) as conn:
+        conn.execute(
+            "INSERT INTO gate_batch_status (repo, state, updated_at, request) VALUES (?,?,?,?)"
+            " ON CONFLICT(repo) DO UPDATE SET request = excluded.request",
+            (str(repo), IDLE, utcnow().isoformat(), why),
+        )
     return len(open_rows(store, repo))
-
-
-_STATUS_FIELDS = ("culprit", "red_after_id", "branch", "head", "detail")
 
 
 def open_rows(store, repo: Path | str) -> list[dict[str, Any]]:
@@ -272,6 +311,13 @@ def record_landing(
     `gate_request` asks for the group's gate right after this landing."""
     note = "deferred" if deferred else "own gate ran (batch red)"
     with _conn(store) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT id FROM gate_batch_landings WHERE repo = ? AND run_id = ? AND sha = ?",
+            (str(repo), run_id, sha),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
         cursor = conn.execute(
             "INSERT INTO gate_batch_landings (repo, bead_id, run_id, sha, paths_json, recipe, batch_size, state,"
             " created_at, note, gate_request, epic, rule, reason, est_gate_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -342,13 +388,25 @@ def record_decision(
         log.warning("%s: could not record the gate decision", bead_id, exc_info=True)
 
 
-def commit_message(bead, pending: dict[str, Any] | None) -> str:
-    """`<bead-id>: <title>`, plus the `Alloy-Gate: pending` trailer for a
-    landing whose gate was deferred to the batch."""
+def commit_message(bead, pending: dict[str, Any] | None, *, run_id: str | None = None) -> str:
+    """Mark a batch member in Git before the ledger records it."""
     message = f"{bead.id}: {bead.title}"
-    if pending and pending.get("deferred"):
+    if pending and (pending.get("deferred") or run_id):
         message += f"\n\n{GATE_TRAILER}"
+        if run_id:
+            message += f"\n{RUN_TRAILER}: {run_id}"
     return message
+
+
+def committed_landing(repo: Path, base: str, run_id: str) -> str | None:
+    """Find a commit left by this run before it recorded or settled its landing."""
+    fmt = f"--format=%H%x00%(trailers:key={RUN_TRAILER},valueonly,separator=%x2C)"
+    commits = _git(repo, "log", fmt, "--fixed-strings", f"--grep={RUN_TRAILER}: {run_id}", f"{base}..HEAD")
+    for line in commits.stdout.splitlines():
+        sha, _, trailer = line.partition("\0")
+        if trailer == run_id:
+            return sha
+    return None
 
 
 def _bead_metadata(beads, bead_id: str, value: str) -> None:
@@ -369,7 +427,11 @@ def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     state = status(store, repo)
     if not rows:
         if state.get("request"):
-            _set_status(store, repo, state["state"], **{k: state.get(k) for k in _STATUS_FIELDS}, request=None)
+            with _conn(store) as conn:
+                conn.execute(
+                    "UPDATE gate_batch_status SET request = NULL WHERE repo = ? AND request = ?",
+                    (str(repo), state["request"]),
+                )
         return None
     if state["state"] == RED_UNATTRIBUTED:
         return None  # a human decides (`alloy gate clear` or a fix by hand)
@@ -403,8 +465,10 @@ def holder(store, repo: Path | str, bead_id: str) -> tuple[str, str] | None:
 # -- git ------------------------------------------------------------------------
 
 
-def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=check, timeout=120)
+def _git(repo: Path, *args: str, check: bool = True, data: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args], cwd=str(repo), capture_output=True, text=True, check=check, timeout=120, input=data
+    )
 
 
 def _head(repo: Path) -> str:
@@ -414,6 +478,64 @@ def _head(repo: Path) -> str:
 def _branch(repo: Path) -> str | None:
     proc = _git(repo, "symbolic-ref", "-q", "--short", "HEAD", check=False)
     return proc.stdout.strip() or None
+
+
+def _is_ancestor(repo: Path, sha: str, tip: str) -> bool:
+    proc = _git(repo, "merge-base", "--is-ancestor", sha, tip, check=False)
+    if proc.returncode not in (0, 1):
+        proc.check_returncode()
+    return proc.returncode == 0
+
+
+def _require_checkout(engine, head: str) -> None:
+    if _head(engine.repo) != head:
+        raise CheckoutChanged(f"HEAD changed during the batch gate (expected {head[:12]})")
+    if dirty := engine.primary_checkout_dirty():
+        raise CheckoutChanged(dirty)
+
+
+def green_ref(repo: Path, root: Path) -> str:
+    """The main checkout keeps the original ref. Other lane roots get their own."""
+    git_dir = _git(repo, "rev-parse", "--absolute-git-dir").stdout.strip()
+    common_dir = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    if Path(git_dir).resolve() == Path(common_dir).resolve() and root_lane(root) == DEFAULT_LANE:
+        return GREEN_REF
+    lane_key = hashlib.sha256(f"{repo.resolve()}\0{root.resolve()}".encode()).hexdigest()[:24]
+    return f"{LANE_GREEN_REFS}/{lane_key}"
+
+
+def _publish_refs(repo: Path, updates: dict[str, str]) -> None:
+    _git(repo, "update-ref", "--stdin", data="".join(f"update {ref} {sha}\n" for ref, sha in updates.items()))
+
+
+def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
+    # Inspect the pushed history itself, including commits made in other
+    # worktrees and commits that never made it into a ledger.
+    fmt = "--format=%H%x00%s%x00%ct%x00%(trailers:key=Alloy-Gate,valueonly,separator=%x2C)"
+    history = _git(repo, "log", fmt, "--fixed-strings", f"--grep={GATE_TRAILER}", tip)
+    if not history.stdout:
+        return
+    pending = {}
+    for line in reversed(history.stdout.splitlines()):
+        sha, subject, timestamp, trailer = line.split("\0", 3)
+        if "pending" in trailer.split(","):
+            pending[sha] = (subject, timestamp)
+    proofs = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)", VERIFIED_REFS, WAIVED_REFS)
+    covered = set()
+    for line in proofs.stdout.splitlines():
+        name, sha = line.split()
+        landing = name.rsplit("/", 1)[-1]
+        if landing in pending and _is_ancestor(repo, landing, sha):
+            covered.add(landing)
+    for sha, (subject, timestamp) in pending.items():
+        if sha in covered:
+            continue
+        yield {
+            "sha": sha,
+            "bead_id": subject.partition(":")[0],
+            "state": PENDING,
+            "created_at": datetime.fromtimestamp(int(timestamp), tz=timezone.utc).isoformat(),
+        }
 
 
 def restore_checkout(store, repo: Path) -> str | None:
@@ -431,12 +553,11 @@ def restore_checkout(store, repo: Path) -> str | None:
 def pending_reachable(store, repo: Path, ref: str = "HEAD") -> list[dict[str, Any]]:
     """Open (pending or red) landings whose commit is reachable from `ref`:
     the commits a push of `ref` would publish unverified."""
-    out = []
-    for row in open_rows(store, repo):
-        proc = _git(repo, "merge-base", "--is-ancestor", row["sha"], ref, check=False)
-        if proc.returncode == 0:
-            out.append(row)
-    return out
+    tip = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
+    rows = {row["sha"]: row for row in open_rows(store, repo) if _is_ancestor(repo, row["sha"], tip)}
+    for row in _unverified_trailers(repo, tip):
+        rows.setdefault(row["sha"], row)
+    return list(rows.values())
 
 
 # -- the batch gate ---------------------------------------------------------------
@@ -459,26 +580,25 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
 
 
 async def _run(
-    engine, spec: CommandSpec, config: RecipeConfig, *, base: str, log_dir: Path, index: int, batch: str, bead: str
+    engine,
+    spec: CommandSpec,
+    config: RecipeConfig,
+    *,
+    base: str,
+    head: str,
+    log_dir: Path,
+    index: int,
+    batch: str,
+    bead: str,
 ) -> CheckResult:
     from alloy.verify import run_check
 
-    env_name = config.gate_batching.base_env
     command = spec.cmd.replace("{base}", base)
     request = CheckRequest(command=command, purpose=spec.purpose or "batch gate", kind="regression")
     timeout_s = (spec.timeout_minutes or config.verification.max_command_timeout_minutes) * 60
-    saved = {key: os.environ.get(key) for key in (env_name, "ALLOY_GATE_HEAD")}
-    os.environ[env_name] = base
-    os.environ["ALLOY_GATE_HEAD"] = _head(engine.repo)
+    env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head}
     started = utcnow()
-    try:
-        result = await run_check(request, engine.repo, timeout_s=timeout_s, log_dir=log_dir, index=index)
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    result = await run_check(request, engine.repo, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env)
     result.origin = "gate"
     check_stats.record_check(
         engine.store,
@@ -496,11 +616,15 @@ async def _run(
     return result
 
 
-async def _run_all(engine, checks, *, base: str, log_dir: Path, batch: str, bead: str, counter: list[int]):
+async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch: str, bead: str, counter: list[int]):
     """Run each check; (all results, the red ones)."""
     results, red = [], []
+    _require_checkout(engine, head)
     for spec, config in checks:
-        result = await _run(engine, spec, config, base=base, log_dir=log_dir, index=counter[0], batch=batch, bead=bead)
+        result = await _run(
+            engine, spec, config, base=base, head=head, log_dir=log_dir, index=counter[0], batch=batch, bead=bead
+        )
+        _require_checkout(engine, head)
         counter[0] += 1
         results.append(result)
         if not result.ok:
@@ -511,13 +635,29 @@ async def _run_all(engine, checks, *, base: str, log_dir: Path, batch: str, bead
 async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
     """Run the batch gate for the open landings of `engine.repo` on HEAD.
     Returns a summary: {result: green|red|red-unattributed|skipped, ...}."""
+    try:
+        with checkout_lock(engine.repo, gate=True):
+            return await _run_batch_gate(engine, reason)
+    except (CheckoutBusy, CheckoutChanged) as exc:
+        return {"result": "skipped", "why": str(exc)}
+
+
+async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     store, repo = engine.store, engine.repo
+    if any(run["status"] in (RUN_RUNNING, RUN_CLAIMING) and pid_alive(run["pid"]) for run in store.active_runs(repo)):
+        return {"result": "skipped", "why": "an Alloy run has an active claim on the checkout"}
     rows = open_rows(store, repo)
     if not rows:
         return {"result": "skipped", "why": "no pending landings"}
-    dirty = engine.primary_checkout_dirty()
-    if dirty is not None:
-        return {"result": "skipped", "why": dirty}
+    head = _head(repo)
+    missing = [row["sha"][:12] for row in rows if not _is_ancestor(repo, row["sha"], head)]
+    if missing:
+        return {"result": "skipped", "why": f"pending landings are missing from HEAD: {', '.join(missing)}"}
+    known = {row["sha"] for row in rows}
+    uncovered = [row["sha"][:12] for row in _unverified_trailers(repo, head) if row["sha"] not in known]
+    if uncovered:
+        return {"result": "skipped", "why": f"HEAD has unverified landings outside this batch: {', '.join(uncovered)}"}
+    _require_checkout(engine, head)
     checks = _selected(engine, rows)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
@@ -526,12 +666,14 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
     counter = [0]
     log.info("%s: batch gate over %d landing(s), %d check(s) (%s)", batch, len(rows), len(checks), reason)
     started = utcnow()
-    _, red = await _run_all(engine, checks, base=base, log_dir=log_dir, batch=batch, bead=newest, counter=counter)
+    _, red = await _run_all(
+        engine, checks, base=base, head=head, log_dir=log_dir, batch=batch, bead=newest, counter=counter
+    )
     if not red:
-        _green(engine, rows, batch)
+        _green(engine, rows, batch, head)
         summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
     else:
-        summary = await _bisect(engine, rows, red, base=base, batch=batch, log_dir=log_dir, counter=counter)
+        summary = await _bisect(engine, rows, red, base=base, head=head, batch=batch, log_dir=log_dir, counter=counter)
     _record_run(
         store, repo, batch=batch, reason=reason, rows=rows, checks=len(checks), summary=summary, started=started
     )
@@ -562,17 +704,20 @@ def _record_run(store, repo, *, batch: str, reason: str, rows, checks: int, summ
         log.warning("%s: could not record the batch gate run", batch, exc_info=True)
 
 
-def _green(engine, rows: list[dict[str, Any]], batch: str) -> None:
+def _green(engine, rows: list[dict[str, Any]], batch: str, head: str) -> None:
     store, repo = engine.store, engine.repo
-    head = _head(repo)
+    ref = green_ref(repo, engine.paths.root)
+    lane = ref.rsplit("/", 1)[-1]
+    # Prove exactly the landings selected for this lane's gate. An unrelated
+    # pending trailer merged into this tree needs proof from its own gate.
+    _publish_refs(repo, {ref: head, **{f"{VERIFIED_REFS}/{lane}/{row['sha']}": head for row in rows}})
     now = utcnow().isoformat()
     with _conn(store) as conn:
         conn.executemany(
             "UPDATE gate_batch_landings SET state = ?, resolved_at = ?, note = ? WHERE id = ?",
             [(GREEN, now, f"green in {batch}", row["id"]) for row in rows],
         )
-    _set_status(store, repo, IDLE, detail=f"green in {batch} at {head[:12]}", request=None)
-    _git(repo, "update-ref", GREEN_REF, head, check=False)
+        _write_status(conn, repo, IDLE, detail=f"green in {batch} at {head[:12]}", request=None)
     for row in rows:
         _bead_metadata(engine.beads, row["bead_id"], GREEN)
     store.events.emit(
@@ -583,14 +728,14 @@ def _green(engine, rows: list[dict[str, Any]], batch: str) -> None:
         batch=batch,
         landings=[row["bead_id"] for row in rows],
     )
-    log.info("%s: batch gate green; %s -> %s", batch, GREEN_REF, head[:12])
+    log.info("%s: batch gate green; %s -> %s", batch, ref, head[:12])
 
 
-async def _bisect(engine, rows, red, *, base: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
+async def _bisect(engine, rows, red, *, base: str, head: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
     """Newest first: rerun the red checks on each older landing's tree (then
     the base) until one is green; the landing after it is the culprit."""
     store, repo = engine.store, engine.repo
-    branch, head = _branch(repo), _head(repo)
+    branch = _branch(repo)
     red_checks = [(spec, config) for spec, config, _ in red]
     first_red = red[0][2]
     _set_status(store, repo, BISECTING, branch=branch, head=head, detail=f"{batch}: {_label(red[0][0])} red")
@@ -600,7 +745,8 @@ async def _bisect(engine, rows, red, *, base: str, batch: str, log_dir: Path, co
         for step, sha in enumerate(trees):
             _git(repo, "checkout", "-q", "--detach", sha)
             _, still_red = await _run_all(
-                engine, red_checks, base=base, log_dir=log_dir, batch=batch, bead=rows[-1]["bead_id"], counter=counter
+                engine, red_checks, base=base, head=sha, log_dir=log_dir, batch=batch,
+                bead=rows[-1]["bead_id"], counter=counter,
             )
             if not still_red:
                 culprit_index = len(rows) - 1 - step
@@ -666,14 +812,21 @@ def _label(spec: CommandSpec) -> str:
 def clear(store, beads, repo: Path, why: str) -> list[str]:
     """`alloy gate clear`: a human marks every open landing green (after a
     flaky or environmental red). Returns the bead ids."""
+    with checkout_lock(repo, gate=True):
+        return _clear(store, beads, repo, why)
+
+
+def _clear(store, beads, repo: Path, why: str) -> list[str]:
     rows = open_rows(store, repo)
+    if rows:
+        _publish_refs(repo, {f"{WAIVED_REFS}/{row['sha']}": row["sha"] for row in rows})
     now = utcnow().isoformat()
     with _conn(store) as conn:
         conn.executemany(
             "UPDATE gate_batch_landings SET state = ?, resolved_at = ?, note = ? WHERE id = ?",
             [(GREEN, now, f"cleared by hand: {why}", row["id"]) for row in rows],
         )
-    _set_status(store, repo, IDLE, detail=f"cleared by hand: {why}", request=None)
+        _write_status(conn, repo, IDLE, detail=f"cleared by hand: {why}", request=None)
     for row in rows:
         _bead_metadata(beads, row["bead_id"], GREEN)
     return [row["bead_id"] for row in rows]

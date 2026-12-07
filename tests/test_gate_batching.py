@@ -863,6 +863,138 @@ def _gate_cli(engine, *args):
     return CliRunner().invoke(cli_app, ["gate", *args, "--repo", str(engine.repo), "--root", str(engine.paths.root)])
 
 
+def test_push_rejects_a_deferred_commit_without_a_landing_row(engine):
+    _git(engine.repo, "commit", "--allow-empty", "-qm", "t-crash: interrupted landing\n\nAlloy-Gate: pending")
+    result = _gate_cli(engine, "pending", "--fail-if-pending")
+    assert result.exit_code == EXIT_GATE_PENDING and "t-crash" in result.stdout
+
+
+async def test_batch_does_not_verify_a_branch_missing_its_pending_landing(engine):
+    _recipe(engine.repo, check="test -d mypkg")
+    _, sha = _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    _git(engine.repo, "checkout", "-qb", "unrelated", "HEAD^")
+    summary = await gate_batch.run_batch_gate(engine)
+    assert summary["result"] == "skipped"
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, engine.repo)] == [sha]
+
+
+async def test_batch_cannot_certify_a_commit_created_during_verification(engine):
+    _recipe(
+        engine.repo, check='test "$ALLOY_GATE_HEAD" = "$(git rev-parse HEAD)" && git commit --allow-empty -qm moved'
+    )
+    _, pinned = _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    summary = await gate_batch.run_batch_gate(engine)
+    assert _git(engine.repo, "rev-parse", "HEAD") != pinned
+    assert summary["result"] == "skipped"
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, engine.repo)] == [pinned]
+    assert _git(engine.repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+
+
+@pytest.mark.parametrize("contender", ["gate", "run"])
+async def test_batch_excludes_other_batches_and_bead_runs_in_the_same_checkout(
+    engine, monkeypatch, tmp_path, contender
+):
+    import asyncio
+
+    from alloy.engine import EngineError
+
+    _recipe(engine.repo, check="test -d mypkg")
+    other = bd_create(engine.repo, "next", alloy_recipe="batchy")
+    _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    check_started = asyncio.Event()
+    release = asyncio.Event()
+    original = gate_batch._run
+
+    async def hold_check(*args, **kwargs):
+        if not check_started.is_set():
+            check_started.set()
+            await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(gate_batch, "_run", hold_check)
+    first = asyncio.create_task(gate_batch.run_batch_gate(engine))
+    await asyncio.wait_for(check_started.wait(), timeout=5)
+    try:
+        if contender == "gate":
+            assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+            return
+        # A second root on the same checkout must also respect the lock.
+        second_root = Engine.open(engine.repo, tmp_path / "second-root")
+
+        async def would_run(*args, **kwargs):
+            pytest.fail("the bead started while the batch gate owned the checkout")
+
+        monkeypatch.setattr(second_root, "_execute", would_run)
+        with pytest.raises(EngineError, match="batch gate"):
+            await second_root.run(other)
+    finally:
+        release.set()
+        await first
+
+
+async def test_gate_skips_while_an_alloy_run_owns_the_checkout(engine, monkeypatch):
+    import asyncio
+
+    _recipe(engine.repo, check="test -d mypkg")
+    other = bd_create(engine.repo, "next", alloy_recipe="batchy")
+    _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_run(*args, **kwargs):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(engine, "_execute", hold_run)
+    run = asyncio.create_task(engine.run(other))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+    finally:
+        release.set()
+        await run
+
+
+def _trial_lane(engine, tmp_path):
+    import shutil
+
+    repo = tmp_path / "trial"
+    _git(engine.repo, "worktree", "add", "-qb", "trial", str(repo))
+    shutil.copytree(engine.repo / ".beads", repo / ".beads")
+    return Engine.open(repo, tmp_path / "trial-root")
+
+
+async def test_green_reference_is_isolated_between_linked_lanes(engine, tmp_path):
+    _recipe(engine.repo)
+    _, main_sha = _land(engine, "main", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(trial.repo)
+    _, trial_sha = _land(trial, "trial", {"mypkg/b.py": "B = 1\n"})
+    assert (await gate_batch.run_batch_gate(trial))["result"] == "green"
+    assert _git(engine.repo, "rev-parse", gate_batch.GREEN_REF) == main_sha
+    trial_pending = json.loads(_gate_cli(trial, "pending", "--json").stdout)
+    assert _git(trial.repo, "rev-parse", trial_pending["green_ref"]) == trial_sha
+
+
+async def test_main_push_guard_checks_pending_commits_from_a_linked_lane(engine, tmp_path):
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(engine.repo)
+    _land(engine, "main", {"mypkg/local.py": "LOCAL = 1\n"})
+    _recipe(trial.repo)
+    _, sha = _land(trial, "trial", {"mypkg/a.py": "A = 1\n"})
+    _git(engine.repo, "merge", "-q", "--no-ff", "trial")
+
+    refused = _gate_cli(engine, "pending", "--fail-if-pending", "--json")
+    assert refused.exit_code == EXIT_GATE_PENDING
+    assert sha in {row["sha"] for row in json.loads(refused.stdout)["pending"]}
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+    assert (await gate_batch.run_batch_gate(trial))["result"] == "green"
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
 @pytest.mark.parametrize("verdict", ["red", "skipped"])
 def test_gate_run_exits_nonzero_unless_green(engine, verdict):
     _recipe(engine.repo)
@@ -882,3 +1014,29 @@ async def test_default_landing_gate_checkpoint_has_no_batch_keys(project, alloy_
     final = await harness_for(project, alloy_home, config, "fast-track").start()
     assert final["outcome"] == "done"
     assert "gate_pending" not in final
+
+
+async def test_failed_landing_insert_leaves_the_run_adoptable(engine, fake_harnesses, monkeypatch):
+    from alloy.store import RUN_RUNNING
+
+    config = _batched_fast_track(["mypkg/**"])
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    bead = bd_create(engine.repo, "add slugify", alloy_recipe="fast-track")
+
+    with monkeypatch.context() as patch:
+
+        def disk_error(*args, **kwargs):
+            raise OSError("landing insert failed")
+
+        patch.setattr(gate_batch, "record_landing", disk_error)
+        with pytest.raises(OSError, match="landing insert failed"):
+            await engine.run(bead)
+    run = engine.store.latest_run_for_bead(bead)
+    assert (run["status"], run["pid"]) == (RUN_RUNNING, None)
+    sha = _git(engine.repo, "rev-parse", "HEAD")
+    assert [row["sha"] for row in gate_batch.pending_reachable(engine.store, engine.repo)] == [sha]
+
+    assert (await engine.run(bead)).outcome == "done"
+    [landing] = gate_batch.open_rows(engine.store, engine.repo)
+    assert landing["sha"] == _git(engine.repo, "rev-parse", "HEAD") == sha

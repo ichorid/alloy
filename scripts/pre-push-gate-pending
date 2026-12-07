@@ -3,7 +3,7 @@
 # Refuses a push that would publish commits whose batch landing gate has not
 # been green yet. Install in the project that Alloy lands into:
 #   cp scripts/pre-push-gate-pending <project>/.git/hooks/pre-push && chmod +x <project>/.git/hooks/pre-push
-# Push the last verified tree instead: git push origin refs/alloy/gate-green:refs/heads/<branch>
+# `alloy gate pending` reports the last verified ref for the current lane.
 # Set ALLOY=/path/to/alloy if `alloy` is not on PATH; ALLOY_ROOT for a non-default state directory.
 ALLOY="${ALLOY:-alloy}"
 status=0
@@ -13,7 +13,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     *) continue ;;  # a branch deletion
   esac
   if ! "$ALLOY" gate pending --ref "$local_sha" --fail-if-pending; then
-    echo "pre-push: $local_ref has commits waiting for the batch landing gate; push refs/alloy/gate-green instead" >&2
+    echo "pre-push: could not verify $local_ref for push; check the gate status for this lane" >&2
     status=1
   fi
 done
