@@ -191,18 +191,22 @@ the safety nets close a group whose `here` bead lands late.
 
    The gate locks the primary checkout against other Alloy runs and gates.
    It requires a clean checkout, pins `HEAD`, and verifies that every
-   landing is reachable from it. Reachable pending commits from other
-   batches need their own verification first. Logs go to
+   landing is reachable from it. The commands run in a private checkout of
+   that SHA, with a separate Git index, HEAD and working files. Reachable
+   pending commits from other batches need their own verification first. Logs go to
    `<root>/logs/gate-batch-<id>/`. In the first pass, `ALLOY_GATE_BASE`
    and `{base}` identify the parent of the oldest pending landing.
    `ALLOY_GATE_HEAD` identifies the pinned checkout.
 4. **Green.** Every pending row goes to `green`, the bead metadata goes to
    `alloy_gate_state=green`, the lane's green ref moves to the tested SHA, and a
    `gate-batch` event (`result: green`) is written.
-5. **Red.** The red checks rerun newest first. Alloy attributes the failure
-   to a landing when its commit reproduces the failure and its immediate
-   parent passes. During these comparisons `ALLOY_GATE_BASE` and `{base}`
-   identify the failing tip, so affected checks have a comparison tree.
+5. **Red.** Alloy follows contiguous recorded landings backwards from the
+   tested tip. It attributes the failure to a landing when the same named
+   tests fail there and those tests pass on its immediate parent. During
+   these comparisons `ALLOY_GATE_BASE` and `{base}` identify the failing
+   tip, so affected checks have a comparison tree. Use `pytest -v` to
+   report individual passing tests. Wrappers can report a passing test
+   with `ALLOY_GATE_PASSED=<path>::<test>` on its own line.
    - The culprit's row goes to `red`. The bead is reopened (`open`) with a
      note naming the red check and its log, and `alloy_gate_state=red`.
      The scheduler retries the reopen after an interruption or Beads error. A
@@ -213,22 +217,14 @@ the safety nets close a group whose `here` bead lands late.
      gate is green again. While a batch is red no gate is deferred, so the
      culprit's rerun runs its own full gate. When it lands, the next tick
      reruns the batch gate.
-   - Failures without a reproducible failing landing and a passing parent
-     go to `red-unattributed`,
+   - Unnamed or different failures, a parent lacking a matching passing
+     test, and gaps in the landing history go to `red-unattributed`,
      dispatch is held, and a `stalled` event asks a human. `alloy gate
      clear --why "<reason>"` records a manual waiver for the batch.
-6. **Bisect mechanics.** It runs in place, in the primary checkout. The
-   scheduler is idle and the checkout is clean, because Alloy commits
-   everything. The scheduler records the branch and `HEAD` in the batch
-   row (`state=bisecting`), runs `git checkout --detach <sha>` per step,
-   and in a `finally` returns with `git checkout <branch>` and verifies
-   `HEAD`. Failed restoration keeps the branch and SHA in the ledger.
-   Recovery verifies the saved branch and SHA before dispatch resumes.
-   A scratch worktree per step was rejected. A Tentura tree needs `pub
-   get` and `build_runner` before its suites run (minutes per step), and
-   a detached checkout of a clean tree costs nothing. Only the red checks
-   are rerun at each step, newest first, so the common case of one bad
-   landing costs one or two extra runs of one suite.
+6. **Bisect mechanics.** Each predecessor gets its own private checkout
+   and only the red commands rerun there. Recipes must be able to set up
+   dependencies from a fresh checkout. The recovery path still handles
+   saved branch and SHA records from older in-place bisects.
 
 ## Failure modes
 
@@ -236,14 +232,17 @@ the safety nets close a group whose `here` bead lands late.
   `scripts/run_tests.sh server-affected` / `client-affected` diff the
   working tree against `HEAD` (`changed_in`, `affected_tests.py
   --base HEAD`). After the commit that diff is empty, so a batch gate
-  running the same command can select zero tests. Alloy blocks a batch
-  with no selected commands or a command reporting an empty selection.
+  running the same command can select zero tests. Every batch command
+  must supply positive execution evidence. Known empty selections veto a
+  pass even if the command exits zero or also prints a positive count.
   Before batching is
   turned on, the project must honour `ALLOY_GATE_BASE` (for Tentura:
   `--base "${ALLOY_GATE_BASE:-HEAD}"` in `affected_tests` and the same base
   in `changed_in`), or the recipe must use `{base}` in its gate commands.
-  Gate commands that select tests must report an empty selection or return
-  a nonzero exit code.
+  Use the runner's positive test summary, verbose Go test output, or print
+  `ALLOY_GATE_CHECKS=<positive count>` after the wrapper confirms what ran.
+  A non-test check can print `ALLOY_GATE_CHECKS=1` after it completes its
+  verification. A silent exit zero leaves the gate red.
 - **Red main during a batch.** Between a red landing and the batch gate,
   later beads run on a tree with an unverified commit. Their own checks
   can go red for the culprit's reason. The known-red path (rerun on the
@@ -284,9 +283,8 @@ the safety nets close a group whose `here` bead lands late.
   run `alloy gate run` (the batch gate now) first.
 - **Scheduler stop during a batch gate.** A stop waits for the batch gate,
   as it waits for a run. `--now` cancels only a run, not the batch gate.
-  A killed scheduler leaves the rows `pending` (or `bisecting`), and the
-  next start finishes the job: `recover()` restores the branch, and the
-  next tick reruns the batch gate.
+  A killed scheduler leaves the landings open. The next tick reruns the
+  gate with a fresh private checkout.
 - **Cost accounting and stats.** A batch gate belongs to no run, so its
   `check_runs` rows carry `run_id = gate-batch-<id>`, `stage=batch-gate`
   and the `bead_id` of the newest landing. Per-run budgets

@@ -16,7 +16,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from alloy.models import CheckRequest, CheckResult, VerifierAction, clip
 from alloy.procs import terminate_process_tree
@@ -275,6 +275,7 @@ async def run_check(
     log_dir: Path | None = None,
     index: int = 0,
     env: Mapping[str, str] | None = None,
+    unset_env: Iterable[str] = (),
 ) -> CheckResult:
     """Run one shell command, capture what happened, persist the evidence."""
     command, refused = unwrap_job(request.command)
@@ -292,6 +293,8 @@ async def run_check(
         log_dir.mkdir(parents=True, exist_ok=True)  # before the spawn: a failure here leaves no orphan process
     started = time.monotonic()
     check_env = command_env(worktree)
+    for key in unset_env:
+        check_env.pop(key, None)
     if env:
         check_env.update(env)
     sandbox = current_sandbox()

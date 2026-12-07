@@ -1,9 +1,8 @@
 """Gate batching (docs/plans/gate-batching.md): opt-in, off by default.
 
 A landing whose own checks are green defers its landing gate and commits with
-`Alloy-Gate: pending`; the scheduler runs the gate once per batch, on HEAD of
-the primary checkout. A red batch gate is bisected newest first on each
-older landing's tree (detached checkout, branch restored), the culprit bead
+`Alloy-Gate: pending`; the scheduler runs the gate once per batch, on a private
+checkout of the primary HEAD. A red batch gate checks older landings for the same failure. The culprit bead
 is reopened, and every other bead is held until a batch gate is green.
 `alloy gate pending --fail-if-pending` is the push guard.
 """
@@ -31,7 +30,10 @@ from alloy.scheduler import Scheduler
 from alloy.store import Store
 
 BUILTIN_TDD_LOOP = BUILTIN_RECIPE_DIR / "tdd-loop.yaml"
-BROKEN_CHECK = "! grep -rq BROKEN mypkg"
+BROKEN_CHECK = (
+    "if grep -rq BROKEN mypkg; then echo 'FAILED test_pkg.py::test_clean'; echo '1 failed'; exit 1; fi; "
+    "echo 'test_pkg.py::test_clean PASSED'; echo '1 passed'"
+)
 
 
 def _git(repo, *args):
@@ -211,7 +213,7 @@ async def test_a_red_batch_bisects_to_the_culprit_reopens_it_and_holds_the_rest(
 
     assert summary["result"] == "red" and summary["culprit"] == culprit
     assert _git(engine.repo, "rev-parse", "HEAD") == head
-    assert _git(engine.repo, "symbolic-ref", "--short", "HEAD") == "main", "the bisect checked the branch out again"
+    assert _git(engine.repo, "symbolic-ref", "--short", "HEAD") == "main"
     reopened = engine.beads.show(culprit)
     assert reopened.status == "open" and reopened.metadata[gate_batch.META_GATE_STATE] == "red"
     assert [r["bead_id"] for r in gate_batch.open_rows(engine.store, engine.repo)] == [first, culprit, third]
@@ -679,7 +681,7 @@ def _land_marked(engine, title, files, **fields):
 
 
 async def test_a_gate_request_runs_the_group_gate_at_once_and_covers_every_pending_landing(engine):
-    _marked_recipe(engine.repo, check="test -f mypkg/a.py")
+    _marked_recipe(engine.repo, check="test -f mypkg/a.py && echo ALLOY_GATE_CHECKS=1")
     first = _land_marked(engine, "small one", {"mypkg/a.py": "A = 1\n"}, rule="small", est_gate_s=120.0)
     assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None, "deferred: the group stays open"
     here = _land_marked(
@@ -823,7 +825,7 @@ def test_gate_plan_cli_is_read_only_and_filters_by_lane(beads_project):
 async def test_stats_gate_reports_group_sizes_decision_reasons_and_time_saved(engine):
     from alloy.stats_command import build, load, resolve_since
 
-    _marked_recipe(engine.repo, check="test -f mypkg/a.py")
+    _marked_recipe(engine.repo, check="test -f mypkg/a.py && echo ALLOY_GATE_CHECKS=1")
     _land_marked(engine, "a", {"mypkg/a.py": "A = 1\n"}, rule="small", est_gate_s=1800.0)
     _land_marked(engine, "b", {"mypkg/b.py": "B = 1\n"}, gate_request=True, rule="marked-here", est_gate_s=1800.0)
     for rule, action in (("small", "defer"), ("marked-here", "gate-now"), ("default", "own-gate")):
@@ -878,13 +880,45 @@ async def test_batch_does_not_verify_a_branch_missing_its_pending_landing(engine
     assert [row["sha"] for row in gate_batch.open_rows(engine.store, engine.repo)] == [sha]
 
 
+@pytest.mark.parametrize("want", [1, 2])
+async def test_batch_reads_pinned_tree_even_if_primary_head_changes_and_returns(engine, monkeypatch, want):
+    from alloy import verify
+
+    _recipe(engine.repo, check=f"grep -qx 'A = {want}' mypkg/a.py && echo '1 passed'")
+    _, pinned = _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    _git(engine.repo, "checkout", "-qb", "other")
+    (engine.repo / "mypkg/a.py").write_text("A = 2\n")
+    _git(engine.repo, "commit", "-qam", "wrong tree")
+    _git(engine.repo, "checkout", "-q", "main")
+    original = verify.run_check
+
+    async def concurrent_checkout(request, worktree, **kwargs):
+        _git(engine.repo, "checkout", "-q", "other")
+        try:
+            return await original(request, worktree, **kwargs)
+        finally:
+            _git(engine.repo, "checkout", "-q", "main")
+
+    monkeypatch.setattr(verify, "run_check", concurrent_checkout)
+    result = await gate_batch.run_batch_gate(engine)
+    if want == 1:
+        assert result["result"] == "green"
+        assert _git(engine.repo, "rev-parse", gate_batch.GREEN_REF) == pinned
+    else:
+        assert result["result"] == "red-unattributed"
+        assert _git(engine.repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+
+
 async def test_batch_cannot_certify_a_commit_created_during_verification(engine):
     _recipe(
-        engine.repo, check='test "$ALLOY_GATE_HEAD" = "$(git rev-parse HEAD)" && git commit --allow-empty -qm moved'
+        engine.repo,
+        check='test "$ALLOY_GATE_HEAD" = "$(git rev-parse HEAD)" && '
+        "git -c user.name=Tester -c user.email=test@example.test commit --allow-empty -qm moved && "
+        "echo ALLOY_GATE_CHECKS=1",
     )
     _, pinned = _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
     summary = await gate_batch.run_batch_gate(engine)
-    assert _git(engine.repo, "rev-parse", "HEAD") != pinned
+    assert _git(engine.repo, "rev-parse", "HEAD") == pinned
     assert summary["result"] == "skipped"
     assert [row["sha"] for row in gate_batch.open_rows(engine.store, engine.repo)] == [pinned]
     assert _git(engine.repo, "for-each-ref", gate_batch.GREEN_REF) == ""
@@ -1016,13 +1050,59 @@ async def test_batch_cannot_pass_after_recipe_removes_all_checks(engine, monkeyp
     assert len(gate_batch.open_rows(engine.store, engine.repo)) == 1
 
 
-@pytest.mark.parametrize("empty_message", ["no affected client tests", "no server test files", "no tests ran"])
+@pytest.mark.parametrize(
+    "empty_message",
+    [
+        "no affected client tests", "no affected server tests", "no server test files", "no tests ran",
+        "ok example.org/empty [no test files]", "0 passing", "5 skipped", "",
+    ],
+)
 async def test_batch_rejects_a_wrapper_that_reports_no_tests(engine, empty_message):
     # The wrapper compares with HEAD, as Tentura's affected wrapper does.
     _recipe(engine.repo, check=f"git diff --quiet HEAD -- mypkg && printf '%s\\n' '{empty_message}'")
     _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
     assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
     assert len(gate_batch.open_rows(engine.store, engine.repo)) == 1
+
+
+@pytest.mark.parametrize("same_failure", [False, True])
+async def test_bisect_requires_the_same_failure_and_a_passing_predecessor(engine, same_failure):
+    _recipe(engine.repo, check="sh suite.sh")
+    (engine.repo / "suite.sh").write_text(
+        "case $(cat mypkg/__init__.py) in\n"
+        "  ALPHA) echo 'FAILED test_pkg.py::test_alpha'; echo '1 failed'; exit 1 ;;\n"
+        "  BETA) echo 'FAILED test_pkg.py::test_beta'; echo '1 failed'; exit 1 ;;\n"
+        "  *) echo 'test_pkg.py::test_alpha PASSED'; echo '1 passed' ;;\n"
+        "esac\n"
+    )
+    _git(engine.repo, "add", "suite.sh")
+    _git(engine.repo, "commit", "-qm", "add suite")
+    bead, _ = _land(engine, "breaks alpha", {"mypkg/__init__.py": "ALPHA\n"})
+    if not same_failure:
+        (engine.repo / "mypkg/__init__.py").write_text("BETA\n")
+        _git(engine.repo, "commit", "-qam", "fix alpha and break beta")
+
+    summary = await gate_batch.run_batch_gate(engine)
+
+    assert summary.get("culprit") == (bead if same_failure else None)
+    assert summary["result"] == ("red" if same_failure else "red-unattributed")
+    assert engine.beads.show(bead).status == ("open" if same_failure else "closed")
+
+
+async def test_bisect_does_not_blame_a_landing_when_parent_only_passes_another_test(engine):
+    _recipe(engine.repo, check="sh suite.sh")
+    (engine.repo / "suite.sh").write_text(
+        "if grep -q ALPHA mypkg/__init__.py; then\n"
+        "  echo 'FAILED test_pkg.py::test_alpha'; echo '1 failed'; exit 1\n"
+        "fi\n"
+        "echo 'test_pkg.py::test_beta PASSED'; echo '1 passed'\n"
+    )
+    _git(engine.repo, "add", "suite.sh")
+    _git(engine.repo, "commit", "-qm", "add suite")
+    bead, _ = _land(engine, "breaks alpha", {"mypkg/__init__.py": "ALPHA\n"})
+
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red-unattributed"
+    assert engine.beads.show(bead).status == "closed"
 
 
 async def test_bisect_runs_the_affected_check_on_the_predecessor(engine):
@@ -1043,14 +1123,17 @@ async def test_bisect_does_not_blame_a_landing_for_a_later_manual_commit(engine)
     assert engine.beads.show(bead).status == "closed"
 
 
-async def test_bisect_failing_to_restore_preserves_the_recovery_record(engine):
-    _recipe(engine.repo, check="! grep -q BROKEN mypkg/__init__.py && printf edited > mypkg/__init__.py")
+async def test_bisect_keeps_tracked_changes_out_of_the_primary_checkout(engine):
+    _recipe(
+        engine.repo,
+        check="if grep -q BROKEN mypkg/__init__.py; then echo 'FAILED test_pkg.py::test_clean'; exit 1; fi; "
+        "printf edited > mypkg/__init__.py; echo 'test_pkg.py::test_clean PASSED'; echo '1 passed'",
+    )
     _, sha = _land(engine, "one", {"mypkg/__init__.py": "BROKEN = 1\n"})
-    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
-    state = gate_batch.status(engine.store, engine.repo)
-    assert (state["state"], state["branch"], state["head"]) == (gate_batch.BISECTING, "main", sha)
-    _git(engine.repo, "restore", "mypkg/__init__.py")
-    assert gate_batch.restore_checkout(engine.store, engine.repo)
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+    assert gate_batch.status(engine.store, engine.repo)["state"] == gate_batch.IDLE
+    assert engine.primary_checkout_dirty() is None
+    assert _git(engine.repo, "symbolic-ref", "--short", "HEAD") == "main"
     assert _git(engine.repo, "rev-parse", "HEAD") == sha
 
 

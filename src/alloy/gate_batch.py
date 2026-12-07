@@ -10,11 +10,10 @@ runs the group's gate right after it). Then:
   lands with the `Alloy-Gate: pending` trailer; the engine records a row here
   (`record_landing`).
 - Between beads the scheduler asks `due()` and runs `run_batch_gate()`: the
-  gate checks for the union of the pending landings' paths, once, on HEAD of
-  the primary checkout. Green clears the batch and moves `refs/alloy/gate-green`.
-  Red reruns the red checks newest first on each older landing's tree
-  (`git checkout --detach`, restored in a `finally`) until one is green; the
-  landing after it is the culprit: its bead is reopened with the log, and
+  gate checks for the union of the pending landings' paths on a private
+  checkout of the captured HEAD. Green clears the batch and moves `refs/alloy/gate-green`.
+  Red reruns the red checks on private checkouts of recorded landings and
+  their parents. A landing that introduced the tip's failure is reopened, and
   `holder()` holds every other bead until a batch gate is green again.
 - `pending_reachable()` is the push guard (`alloy gate pending --fail-if-pending`);
   `request()` (`alloy gate request`) asks the scheduler for the group's gate
@@ -41,6 +40,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterable, Iterator
 
 from alloy import beads as bd
@@ -495,9 +495,19 @@ def holder(store, repo: Path | str, bead_id: str) -> tuple[str, str] | None:
 # -- git ------------------------------------------------------------------------
 
 
+_GIT_CHECKOUT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+    "GIT_QUARANTINE_PATH", "GIT_IMPLICIT_WORK_TREE", "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+)
+
+
 def _git(repo: Path, *args: str, check: bool = True, data: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args], cwd=str(repo), capture_output=True, text=True, check=check, timeout=120, input=data
+        ["git", "--no-replace-objects", *args], cwd=repo,
+        env={key: value for key, value in os.environ.items() if key not in _GIT_CHECKOUT_ENV},
+        capture_output=True, text=True, check=check, timeout=120, input=data,
     )
 
 
@@ -651,15 +661,43 @@ _NO_TESTS = re.compile(
     r"\b(?:no tests (?:ran|collected|to run)|no affected (?:client |server )?tests|no server test files)\b",
     re.IGNORECASE,
 )
+_CHECK_COUNT = re.compile(r"^ALLOY_GATE_CHECKS=(\d+)\s*$", re.MULTILINE)
+_DART_PASSED = re.compile(r"^\d+:\d+ \+([1-9]\d*)(?: ~\d+)?: All tests passed!\s*$", re.MULTILINE)
+_GO_PASSED = re.compile(r"^--- PASS: \S+ \([\d.]+s\)\s*$", re.MULTILINE)
+_PASSED_TEST = re.compile(r"^(?:ALLOY_GATE_PASSED=(\S+::\S+)$|(\S+::\S+) PASSED(?:\s|$))", re.MULTILINE)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _check_output(result: CheckResult) -> str:
+    if not result.log_path:
+        return _ANSI.sub("", result.output_tail)
+    text = Path(result.log_path).read_text(encoding="utf-8")
+    header = f"\npurpose={result.purpose}\nkind={result.kind}\nexit={result.exit_code}\n\n"
+    return _ANSI.sub("", text.partition(header)[2])
 
 
 def _empty_check(result: CheckResult) -> bool:
-    if result.passed == 0 and result.failed in (None, 0):
+    output = _check_output(result)
+    reported = [int(value) for value in _CHECK_COUNT.findall(output)]
+    if _NO_TESTS.search(output) or result.passed == 0 or 0 in reported:
         return True
-    if result.log_path:
-        with Path(result.log_path).open(encoding="utf-8") as output:
-            return any(_NO_TESTS.search(line) for line in output if not line.startswith("$ "))
-    return bool(_NO_TESTS.search(result.output_tail))
+    return not (result.passed or reported or _DART_PASSED.search(output) or _GO_PASSED.search(output))
+
+
+@contextmanager
+def _pinned_checkout(repo: Path, head: str, log_dir: Path) -> Iterator[Path]:
+    """Share immutable objects while keeping HEAD, the index and files private."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="tree-", dir=log_dir) as directory:
+        tree = Path(directory)
+        _git(repo, "clone", "--quiet", "--shared", "--no-checkout", "--", str(repo), str(tree))
+        _git(tree, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", head)
+        yield tree
+
+
+def _require_test_tree(tree: Path, head: str) -> None:
+    if _head(tree) != head or _git(tree, "status", "--porcelain", "--untracked-files=no").stdout:
+        raise CheckoutChanged(f"the batch check modified its pinned checkout at {head[:12]}")
 
 
 async def _run(
@@ -667,6 +705,7 @@ async def _run(
     spec: CommandSpec,
     config: RecipeConfig,
     *,
+    tree: Path,
     base: str,
     head: str,
     log_dir: Path,
@@ -679,11 +718,13 @@ async def _run(
     command = spec.cmd.replace("{base}", base)
     request = CheckRequest(command=command, purpose=spec.purpose or "batch gate", kind="regression")
     timeout_s = (spec.timeout_minutes or config.verification.max_command_timeout_minutes) * 60
-    env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head}
+    env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head, "GIT_NO_REPLACE_OBJECTS": "1"}
     started = utcnow()
-    result = await run_check(request, engine.repo, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env)
+    result = await run_check(
+        request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
+    )
     if result.ok and _empty_check(result):
-        result.refused = "the command reported an empty test selection"
+        result.refused = "the command supplied no positive evidence of executed checks"
     result.origin = "gate"
     check_stats.record_check(
         engine.store,
@@ -704,16 +745,18 @@ async def _run(
 async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch: str, bead: str, counter: list[int]):
     """Run each check; (all results, the red ones)."""
     results, red = [], []
-    _require_checkout(engine, head)
-    for spec, config in checks:
-        result = await _run(
-            engine, spec, config, base=base, head=head, log_dir=log_dir, index=counter[0], batch=batch, bead=bead
-        )
-        _require_checkout(engine, head)
-        counter[0] += 1
-        results.append(result)
-        if not result.ok:
-            red.append((spec, config, result))
+    with _pinned_checkout(engine.repo, head, log_dir) as tree:
+        _require_test_tree(tree, head)
+        for spec, config in checks:
+            result = await _run(
+                engine, spec, config, tree=tree, base=base, head=head,
+                log_dir=log_dir, index=counter[0], batch=batch, bead=bead,
+            )
+            _require_test_tree(tree, head)
+            counter[0] += 1
+            results.append(result)
+            if not result.ok:
+                red.append((spec, config, result))
     return results, red
 
 
@@ -755,6 +798,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     _, red = await _run_all(
         engine, checks, base=base, head=head, log_dir=log_dir, batch=batch, bead=newest, counter=counter
     )
+    _require_checkout(engine, head)
     if not red:
         _green(engine, rows, batch, head)
         summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
@@ -820,16 +864,12 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str) -> None:
 async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
     """Attribute red only across an adjacent failing commit and green parent."""
     store, repo = engine.store, engine.repo
-    branch = _branch(repo)
     first_red = red[0][2]
     culprit = None
     why = first_red.refused or "red on the base or between recorded landings"
     if not any(result.refused for _, _, result in red):
-        _set_status(store, repo, BISECTING, branch=branch, head=head, detail=f"{batch}: {_label(red[0][0])} red")
-        try:
-            culprit, why = await _find_culprit(engine, rows, red, head, batch, log_dir, counter)
-        finally:
-            _restore_saved_head(repo, head, branch)
+        culprit, why = await _find_culprit(engine, rows, red, head, batch, log_dir, counter)
+        _require_checkout(engine, head)
     if culprit is None:
         detail = f"{batch}: {_label(red[0][0])} could not be attributed ({why}); log {first_red.log_path}"
         _set_status(store, repo, RED_UNATTRIBUTED, detail=detail)
@@ -864,37 +904,44 @@ async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, co
     return {"result": RED, "batch": batch, "culprit": culprit["bead_id"], "detail": detail}
 
 
+def _failure_ids(result: CheckResult) -> set[str]:
+    from alloy.recipes.known_red import LOAD_FAILURE, failing_tests, failure_key
+
+    if not result.runnable or result.ok:
+        return set()
+    tests = failing_tests(_check_output(result))
+    if not tests or any(not file or name == LOAD_FAILURE for file, name in tests):
+        return set()
+    if result.failed is not None and result.failed != len(tests):
+        return set()
+    return {failure_key(test) for test in tests}
+
+
 async def _find_culprit(engine, rows, red, head: str, batch: str, log_dir: Path, counter: list[int]):
     checks = [(spec, config) for spec, config, _ in red]
-    tested = {head: RED}
+    expected = [_failure_ids(result) for _, _, result in red]
+    if not all(expected):
+        return None, "the failing checks did not identify every failing test"
 
-    async def verdict(sha: str) -> str:
-        if sha not in tested:
-            _git(engine.repo, "checkout", "-q", "--detach", sha)
-            # Compare the predecessor to the failing tip. Comparing it to
-            # itself selects nothing for affected-only checks on the base.
-            results, failures = await _run_all(
-                engine,
-                checks,
-                base=head,
-                head=sha,
-                log_dir=log_dir,
-                batch=batch,
-                bead=rows[-1]["bead_id"],
-                counter=counter,
-            )
-            tested[sha] = "unknown" if any(result.refused for result in results) else RED if failures else GREEN
-        return tested[sha]
-
+    current = head
     for row in reversed(rows):
-        if await verdict(row["sha"]) != RED:
-            return None, f"red could not be reproduced on recorded landing {row['sha'][:12]}"
-        parent = _git(engine.repo, "rev-parse", f"{row['sha']}^").stdout.strip()
-        previous = await verdict(parent)
-        if previous == GREEN:
-            return row, ""
-        if previous != RED:
-            return None, f"no check evidence on predecessor {parent[:12]}"
+        if row["sha"] != current:
+            return None, f"a commit outside the batch at {current[:12]} could have contributed to the failure"
+        parent = _git(engine.repo, "rev-parse", f"{current}^").stdout.strip()
+        # Comparing the predecessor to itself can make an affected suite skip
+        # the very tests we need evidence about. Compare it to the failing tip.
+        results, red_on_parent = await _run_all(
+            engine, checks, base=head, head=parent, log_dir=log_dir, batch=batch,
+            bead=rows[-1]["bead_id"], counter=counter,
+        )
+        if not red_on_parent:
+            passed = [{a or b for a, b in _PASSED_TEST.findall(_check_output(result))} for result in results]
+            if all(tests <= good for tests, good in zip(expected, passed, strict=True)):
+                return row, ""
+            return None, f"predecessor {parent[:12]} did not report passing the same tests"
+        if [_failure_ids(result) for result in results] != expected:
+            return None, f"the failures differ on predecessor {parent[:12]}"
+        current = parent
     return None, "red on the base too"
 
 

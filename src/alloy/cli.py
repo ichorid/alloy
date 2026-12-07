@@ -1035,7 +1035,7 @@ def gate_run(
     why: Optional[str] = WhyOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
-    """Run the batch landing gate now, in the primary checkout (stop the scheduler first)."""
+    """Test a private checkout of the current batch now (stop the scheduler first)."""
     from alloy import gate_batch
 
     engine = _engine(repo, root)
