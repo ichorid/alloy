@@ -1013,6 +1013,47 @@ async def test_batch_rejects_a_wrapper_that_reports_no_tests(engine, empty_messa
     assert len(gate_batch.open_rows(engine.store, engine.repo)) == 1
 
 
+async def test_bisect_runs_the_affected_check_on_the_predecessor(engine):
+    (engine.repo / "mypkg/__init__.py").write_text("BROKEN = 1\n")
+    _git(engine.repo, "commit", "-qam", "already failing")
+    _recipe(engine.repo, check='git diff --quiet "$ALLOY_GATE_BASE" -- mypkg || ! grep -rq BROKEN mypkg')
+    bead, _ = _land(engine, "touches affected package", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red-unattributed"
+    assert engine.beads.show(bead).status == "closed"
+
+
+async def test_bisect_does_not_blame_a_landing_for_a_later_manual_commit(engine):
+    _recipe(engine.repo)
+    bead, _ = _land(engine, "green landing", {"mypkg/a.py": "A = 1\n"})
+    (engine.repo / "mypkg/__init__.py").write_text("BROKEN = 1\n")
+    _git(engine.repo, "commit", "-qam", "later manual break")
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red-unattributed"
+    assert engine.beads.show(bead).status == "closed"
+
+
+async def test_bisect_failing_to_restore_preserves_the_recovery_record(engine):
+    _recipe(engine.repo, check="! grep -q BROKEN mypkg/__init__.py && printf edited > mypkg/__init__.py")
+    _, sha = _land(engine, "one", {"mypkg/__init__.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
+    state = gate_batch.status(engine.store, engine.repo)
+    assert (state["state"], state["branch"], state["head"]) == (gate_batch.BISECTING, "main", sha)
+    _git(engine.repo, "restore", "mypkg/__init__.py")
+    assert gate_batch.restore_checkout(engine.store, engine.repo)
+    assert _git(engine.repo, "rev-parse", "HEAD") == sha
+
+
+def test_bisect_recovery_refuses_a_moved_branch(engine):
+    _, prev = _land(engine, "one", {"mypkg/a.py": "A = 1\n"}, recipe=_recipe(engine.repo))
+    gate_batch._set_status(engine.store, engine.repo, gate_batch.BISECTING, branch="main", head=prev)
+    _git(engine.repo, "checkout", "-q", "--detach", "HEAD^")
+    _git(engine.repo, "branch", "-f", "main", "HEAD")
+
+    with pytest.raises(RuntimeError, match="moved"):
+        gate_batch.restore_checkout(engine.store, engine.repo)
+    state = gate_batch.status(engine.store, engine.repo)
+    assert (state["state"], state["head"]) == (gate_batch.BISECTING, prev)
+
+
 @pytest.mark.parametrize("verdict", ["red", "skipped"])
 def test_gate_run_exits_nonzero_unless_green(engine, verdict):
     _recipe(engine.repo)

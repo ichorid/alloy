@@ -447,6 +447,8 @@ def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     """Why the batch gate should run now, or None."""
     rows = open_rows(store, repo)
     state = status(store, repo)
+    if state["state"] == BISECTING:
+        return "restore an interrupted gate-batch bisect"
     if not rows:
         if state.get("request"):
             with _conn(store) as conn:
@@ -563,13 +565,36 @@ def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
 def restore_checkout(store, repo: Path) -> str | None:
     """After a crash mid-bisect: check the recorded branch out again. Returns
     what it did, or None when nothing was needed."""
-    state = status(store, repo)
-    if state["state"] != BISECTING or not state.get("branch"):
+    if status(store, repo)["state"] != BISECTING:
         return None
-    if _branch(repo) != state["branch"]:
-        _git(repo, "checkout", "-q", state["branch"])
-    _set_status(store, repo, IDLE, detail="restored after an interrupted bisect; the next batch gate reruns")
-    return f"checked out {state['branch']} again after an interrupted gate-batch bisect"
+    with checkout_lock(repo, gate=True):
+        return _restore_interrupted(store, repo)
+
+
+def _restore_interrupted(store, repo: Path) -> str | None:
+    state = status(store, repo)
+    if state["state"] != BISECTING:
+        return None
+    head, branch = state["head"], state["branch"]
+    _restore_saved_head(repo, head, branch)
+    _set_status(store, repo, IDLE, detail="restored after an interrupted bisect", request="rerun interrupted bisect")
+    return f"checked out {branch or head} again after an interrupted gate-batch bisect"
+
+
+def _restore_saved_head(repo: Path, head: str, branch: str | None) -> None:
+    if branch:
+        target = _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}", check=False).stdout.strip()
+        if target != head:
+            raise CheckoutChanged(f"saved branch {branch} moved during the bisect (expected {head[:12]})")
+    if _branch(repo) != branch or _head(repo) != head:
+        args = (branch,) if branch else ("--detach", head)
+        proc = _git(repo, "checkout", "-q", *args, check=False)
+        if proc.returncode:
+            raise CheckoutChanged(f"could not restore {branch or head} after the bisect: {proc.stderr.strip()}")
+    if _branch(repo) != branch or _head(repo) != head:
+        raise CheckoutChanged(f"could not restore {branch or head} at {head[:12]} after the bisect")
+    if _git(repo, "status", "--porcelain", "--untracked-files=no").stdout:
+        raise CheckoutChanged("the checkout has tracked modifications after the bisect")
 
 
 def pending_reachable(store, repo: Path, ref: str = "HEAD") -> list[dict[str, Any]]:
@@ -698,6 +723,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     store, repo = engine.store, engine.repo
     if any(run["status"] in (RUN_RUNNING, RUN_CLAIMING) and pid_alive(run["pid"]) for run in store.active_runs(repo)):
         return {"result": "skipped", "why": "an Alloy run has an active claim on the checkout"}
+    _restore_interrupted(store, repo)
     rows = open_rows(store, repo)
     if not rows:
         return {"result": "skipped", "why": "no pending landings"}
@@ -725,7 +751,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
         _green(engine, rows, batch, head)
         summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
     else:
-        summary = await _bisect(engine, rows, red, base=base, head=head, batch=batch, log_dir=log_dir, counter=counter)
+        summary = await _bisect(engine, rows, red, head=head, batch=batch, log_dir=log_dir, counter=counter)
     _record_run(
         store, repo, batch=batch, reason=reason, rows=rows, checks=len(checks), summary=summary, started=started
     )
@@ -783,38 +809,21 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str) -> None:
     log.info("%s: batch gate green; %s -> %s", batch, ref, head[:12])
 
 
-async def _bisect(engine, rows, red, *, base: str, head: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
-    """Newest first: rerun the red checks on each older landing's tree (then
-    the base) until one is green; the landing after it is the culprit."""
+async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
+    """Attribute red only across an adjacent failing commit and green parent."""
     store, repo = engine.store, engine.repo
     branch = _branch(repo)
-    red_checks = [(spec, config) for spec, config, _ in red]
     first_red = red[0][2]
-    _set_status(store, repo, BISECTING, branch=branch, head=head, detail=f"{batch}: {_label(red[0][0])} red")
-    culprit_index: int | None = None
-    try:
-        trees = [row["sha"] for row in rows[:-1]][::-1] + [base]  # newest-but-one ... oldest, then the base
-        for step, sha in enumerate(trees):
-            _git(repo, "checkout", "-q", "--detach", sha)
-            _, still_red = await _run_all(
-                engine, red_checks, base=base, head=sha, log_dir=log_dir, batch=batch,
-                bead=rows[-1]["bead_id"], counter=counter,
-            )
-            if not still_red:
-                culprit_index = len(rows) - 1 - step
-                break
-    finally:
-        if branch:
-            _git(repo, "checkout", "-q", branch, check=False)
-        else:
-            _git(repo, "checkout", "-q", "--detach", head, check=False)
-        if _head(repo) != head:
-            log.error("%s: HEAD is %s after the bisect, expected %s", batch, _head(repo), head)
-    if culprit_index is None:
-        detail = (
-            f"{batch}: {_label(red[0][0])} is red on the last gate-green tree {base[:12]} too "
-            f"(flaky, environment or a red base); log {first_red.log_path}"
-        )
+    culprit = None
+    why = first_red.refused or "red on the base or between recorded landings"
+    if not any(result.refused for _, _, result in red):
+        _set_status(store, repo, BISECTING, branch=branch, head=head, detail=f"{batch}: {_label(red[0][0])} red")
+        try:
+            culprit, why = await _find_culprit(engine, rows, red, head, batch, log_dir, counter)
+        finally:
+            _restore_saved_head(repo, head, branch)
+    if culprit is None:
+        detail = f"{batch}: {_label(red[0][0])} could not be attributed ({why}); log {first_red.log_path}"
         _set_status(store, repo, RED_UNATTRIBUTED, detail=detail)
         store.events.emit(
             "stalled",
@@ -825,22 +834,60 @@ async def _bisect(engine, rows, red, *, base: str, head: str, batch: str, log_di
             batch=batch,
         )
         return {"result": RED_UNATTRIBUTED, "batch": batch, "detail": detail}
-    culprit = rows[culprit_index]
     detail = f"{_label(red[0][0])} red since {culprit['sha'][:12]} ({culprit['bead_id']}); log {first_red.log_path}"
-    with _conn(store) as conn:
-        conn.execute("UPDATE gate_batch_landings SET state = ?, note = ? WHERE id = ?", (RED, detail, culprit["id"]))
-        newest_id = conn.execute("SELECT MAX(id) FROM gate_batch_landings WHERE repo = ?", (str(repo),)).fetchone()[0]
-    _set_status(store, repo, RED, culprit=culprit["bead_id"], red_after_id=newest_id, detail=detail)
+    _set_status(
+        store,
+        repo,
+        RED,
+        culprit=culprit["bead_id"],
+        red_after_id=rows[-1]["id"],
+        detail=detail,
+        red_landing_id=culprit["id"],
+    )
     _reopen(engine, culprit, first_red, detail)
     store.events.emit(
         "stalled",
         bead=culprit["bead_id"],
-        reason=f"gate batch red: {detail}; the bead is reopened, other dispatch holds until a batch gate is green",
+        reason=f"gate batch red: {detail}; other dispatch holds until a batch gate is green",
         stage="gate-batch",
         result=RED,
         batch=batch,
     )
     return {"result": RED, "batch": batch, "culprit": culprit["bead_id"], "detail": detail}
+
+
+async def _find_culprit(engine, rows, red, head: str, batch: str, log_dir: Path, counter: list[int]):
+    checks = [(spec, config) for spec, config, _ in red]
+    tested = {head: RED}
+
+    async def verdict(sha: str) -> str:
+        if sha not in tested:
+            _git(engine.repo, "checkout", "-q", "--detach", sha)
+            # Compare the predecessor to the failing tip. Comparing it to
+            # itself selects nothing for affected-only checks on the base.
+            results, failures = await _run_all(
+                engine,
+                checks,
+                base=head,
+                head=sha,
+                log_dir=log_dir,
+                batch=batch,
+                bead=rows[-1]["bead_id"],
+                counter=counter,
+            )
+            tested[sha] = "unknown" if any(result.refused for result in results) else RED if failures else GREEN
+        return tested[sha]
+
+    for row in reversed(rows):
+        if await verdict(row["sha"]) != RED:
+            return None, f"red could not be reproduced on recorded landing {row['sha'][:12]}"
+        parent = _git(engine.repo, "rev-parse", f"{row['sha']}^").stdout.strip()
+        previous = await verdict(parent)
+        if previous == GREEN:
+            return row, ""
+        if previous != RED:
+            return None, f"no check evidence on predecessor {parent[:12]}"
+    return None, "red on the base too"
 
 
 def _reopen(engine, culprit: dict[str, Any], result: CheckResult, detail: str) -> None:
@@ -869,6 +916,8 @@ def clear(store, beads, repo: Path, why: str) -> list[str]:
 
 
 def _clear(store, beads, repo: Path, why: str) -> list[str]:
+    if status(store, repo)["state"] == BISECTING:
+        raise CheckoutChanged("restore the interrupted bisect before clearing the batch")
     rows = open_rows(store, repo)
     if rows:
         _publish_refs(repo, {f"{WAIVED_REFS}/{row['sha']}": row["sha"] for row in rows})
