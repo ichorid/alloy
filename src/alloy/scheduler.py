@@ -400,7 +400,7 @@ class Scheduler:
             bead = self.next_task()
         if bead is None and self._hold is None and await self._gate_batch(queue_empty=True):
             return True
-        if bead is None or self._dirty_checkout_holds(bead):
+        if bead is None:
             self._idle_why = IDLE_HOLD if self._hold is not None else IDLE_NO_READY
             return False
         return await self._run_picked(bead)
@@ -685,10 +685,8 @@ class Scheduler:
                 )
                 held_ready += 1
                 continue
-            if bead.manual:
-                continue  # human-operated: never Alloy's, whatever its recipe says
-            if bead.issue_type == "epic":
-                continue  # tracking only: epics close via _completed_epics, never a run
+            if bead.manual or bead.issue_type == "epic":
+                continue  # human-operated or tracking only
             if (bead.recipe or self._default_recipe) not in known:
                 self._note_unknown_recipe(bead)
                 continue
@@ -701,6 +699,8 @@ class Scheduler:
                 continue
             if self._epic_dispatch_blocked(bead.id):
                 continue
+            if self._dirty_checkout_holds(bead):
+                return None
             self._note_hold(None)
             return bead
         if held_by is not None and (self._maybe_park(held_by[0]) or self._maybe_skip_hold(held_by[0], held_ready)):

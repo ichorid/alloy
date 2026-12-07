@@ -247,3 +247,15 @@ def test_without_hold_policy_nothing_is_skipped(scheduler, beads_project):
     run_id = _seed_waiting_run(scheduler, beads_project, stuck, "tdd-loop", minutes_ago=600)
     assert scheduler.next_task() is None
     assert scheduler.engine.store.get_run(run_id)["status"] == RUN_WAITING_HUMAN
+
+
+async def test_dirty_checkout_hold_survives_normal_polling(scheduler, beads_project, clock):
+    bd_create(beads_project, "next", alloy_recipe="tdd-loop")
+    _dirty(beads_project)
+    for _ in range(4):
+        assert await scheduler.tick() is False
+        clock.advance(5)
+
+    [event] = _events(scheduler, "held-idle")
+    assert event["ready_idle"] == 1
+    assert event["idle_minutes"] == 15

@@ -854,3 +854,31 @@ async def test_stats_gate_reports_group_sizes_decision_reasons_and_time_saved(en
         cli_app, ["stats", "gate", "--repo", str(engine.repo), "--root", str(engine.paths.root), "--since", "1d"]
     )
     assert result.exit_code == 0 and "gate batching: 1 group gate" in result.stdout
+
+
+# -- gate-batching review regressions ----------------------------------------------------
+
+
+def _gate_cli(engine, *args):
+    return CliRunner().invoke(cli_app, ["gate", *args, "--repo", str(engine.repo), "--root", str(engine.paths.root)])
+
+
+@pytest.mark.parametrize("verdict", ["red", "skipped"])
+def test_gate_run_exits_nonzero_unless_green(engine, verdict):
+    _recipe(engine.repo)
+    if verdict == "red":
+        _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    else:
+        _land(engine, "green", {"mypkg/b.py": "B = 1\n"})
+        (engine.repo / "mypkg/b.py").write_text("B = 2\n")
+    result = _gate_cli(engine, "run", "--json")
+    assert json.loads(result.stdout)["result"] == verdict
+    assert result.exit_code != 0
+
+
+async def test_default_landing_gate_checkpoint_has_no_batch_keys(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    config = replace(load_recipe("fast-track"), landing_gate=gate(["mypkg/**"], cmd=PROBE))
+    final = await harness_for(project, alloy_home, config, "fast-track").start()
+    assert final["outcome"] == "done"
+    assert "gate_pending" not in final

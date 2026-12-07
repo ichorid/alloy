@@ -1044,6 +1044,8 @@ def gate_run(
         _emit(summary, True)
     else:
         console.print(summary)
+    if summary["result"] != gate_batch.GREEN:
+        raise typer.Exit(1)
 
 
 @gate_app.command(name="request")

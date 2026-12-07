@@ -252,7 +252,7 @@ def _make_node_landing_gate(ctx):
             "journal": journal,
             # While a gate batch is red the landing still joins it, so the
             # next batch gate covers it (alloy.gate_batch).
-            "gate_pending": member,
+            **({"gate_pending": member} if member is not None else {}),
         }
 
     return landing_gate
