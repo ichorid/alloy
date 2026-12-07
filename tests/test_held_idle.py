@@ -250,8 +250,9 @@ def test_without_hold_policy_nothing_is_skipped(scheduler, beads_project):
 
 
 async def test_dirty_checkout_hold_survives_normal_polling(scheduler, beads_project, clock):
-    bd_create(beads_project, "next", alloy_recipe="tdd-loop")
+    bead = bd_create(beads_project, "next", alloy_recipe="tdd-loop")
     _dirty(beads_project)
+    assert scheduler.next_task().id == bead
     for _ in range(4):
         assert await scheduler.tick() is False
         clock.advance(5)

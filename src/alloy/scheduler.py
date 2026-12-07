@@ -412,7 +412,7 @@ class Scheduler:
     async def _pick_and_run(self) -> bool:
         """Pick the next bead, or run the last batch when the queue drains."""
         with self._beads_snapshot():
-            bead = self.next_task()
+            bead = self.next_task(preserve_checkout_hold=True)
         if bead is None:
             if self._hold is None:
                 gate = await self._gate_batch(queue_empty=True)
@@ -420,6 +420,11 @@ class Scheduler:
                     return gate
             self._idle_why = IDLE_HOLD if self._hold is not None else IDLE_NO_READY
             return False
+        if self._dirty_checkout_holds(bead):
+            self._idle_why = IDLE_HOLD
+            return False
+        if self._hold is not None:
+            self._note_hold(None)
         return await self._run_picked(bead)
 
     async def _gate_batch(self, *, queue_empty: bool) -> bool | None:
@@ -687,7 +692,7 @@ class Scheduler:
         snapshot = getattr(self.engine.beads, "snapshot", None)
         return snapshot() if snapshot is not None else contextlib.nullcontext()
 
-    def next_task(self) -> bd.Bead | None:
+    def next_task(self, *, preserve_checkout_hold: bool = False) -> bd.Bead | None:
         """Highest-priority ready bead with a known assigned or default recipe."""
         from alloy import recipes
 
@@ -725,9 +730,10 @@ class Scheduler:
                 continue
             if self._epic_dispatch_blocked(bead.id):
                 continue
-            if self._dirty_checkout_holds(bead):
-                return None
-            self._note_hold(None)
+            # Only dispatch knows if the checkout is ready. Carry its hold
+            # through selection so the next poll can refresh the same timer.
+            if not (preserve_checkout_hold and self._hold and self._hold[0] == PRIMARY_CHECKOUT_HOLDER):
+                self._note_hold(None)
             return bead
         if held_by is not None and (self._maybe_park(held_by[0]) or self._maybe_skip_hold(held_by[0], held_ready)):
             return None  # the next tick dispatches on the cleaned checkout
