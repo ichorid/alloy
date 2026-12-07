@@ -725,6 +725,10 @@ class Engine:
         run_id = record["run_id"]
         try:
             sha = gate_batch.recorded_landing(self.store, self.repo, run_id)
+            registered = sha is not None
+            base = record.get("base_commit")
+            if not registered and base and gate_batch.open_rows(self.store, self.repo):
+                sha = gate_batch.committed_landing(self.repo, base, run_id, bead_id=bead.id)
         except gate_batch.CheckoutChanged as exc:
             raise EngineError(str(exc)) from exc
         if sha is None:
@@ -734,7 +738,15 @@ class Engine:
         snapshot = read_checkpoint(self.paths.workflows_db, record["thread_id"])
         final = snapshot["values"] if snapshot else {}
         if final.get("outcome") != Outcome.DONE.value:
-            raise EngineError(f"{bead.id}: the recorded landing has no completed workflow checkpoint")
+            raise EngineError(f"{bead.id}: landing {sha[:12]} has no completed workflow checkpoint")
+        if not registered:
+            pending = final.get("gate_pending")
+            if not pending and gate_batch.is_culprit(self.store, self.repo, bead.id):
+                pending = {"paths": [], "deferred": False, "checks": []}
+            if not pending:
+                raise EngineError(f"{bead.id}: landing {sha[:12]} has no batch membership in its checkpoint")
+            config = self.load_config(record["recipe"])
+            self._record_gate_landing(config, bead.id, run_id, sha, record["recipe"], pending)
         reason = final.get("outcome_reason", "")
         if not self._finish_landed(bead.id, run_id, record["recipe"], record["branch"], sha, final, expect):
             raise self._lost_settle(bead.id, run_id, Outcome.DONE.value)
@@ -1095,7 +1107,7 @@ class Engine:
                 else:
                     self._log_lost_settle(bead.id, run_id, "failed")
                 raise
-            self._record_gate_landing(ctx, bead.id, run_id, commit_sha, recipe_name, gate_pending)
+            self._record_gate_landing(ctx.recipe, bead.id, run_id, commit_sha, recipe_name, gate_pending)
             settled = self._finish_landed(
                 bead.id, run_id, recipe_name, ctx.worktree.branch, commit_sha, final, self._owned()
             )
@@ -1176,7 +1188,7 @@ class Engine:
 
     def _record_gate_landing(
         self,
-        ctx: RunContext,
+        config: RecipeConfig,
         bead_id: str,
         run_id: str,
         sha: str | None,
@@ -1195,7 +1207,7 @@ class Engine:
             sha=sha,
             paths=list(pending.get("paths") or []),
             recipe=recipe_name,
-            batch_size=ctx.recipe.gate_batching.group_cap,
+            batch_size=config.gate_batching.group_cap,
             deferred=bool(pending.get("deferred")),
             gate_request=bool(pending.get("gate_request")),
             epic=pending.get("epic"),

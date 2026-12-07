@@ -451,13 +451,16 @@ def commit_message(bead, pending: dict[str, Any] | None, *, run_id: str | None =
     return message
 
 
-def committed_landing(repo: Path, base: str, run_id: str) -> str | None:
+def committed_landing(repo: Path, base: str, run_id: str, *, bead_id: str | None = None) -> str | None:
     """Find a commit left by this run before it recorded or settled its landing."""
-    fmt = f"--format=%H%x00%(trailers:key={RUN_TRAILER},valueonly,separator=%x2C)"
+    fmt = (
+        f"--format=%H%x00%s%x00%(trailers:key={RUN_TRAILER},valueonly,separator=%x2C)"
+        "%x00%(trailers:key=Alloy-Gate,valueonly,separator=%x2C)"
+    )
     commits = _git(repo, "log", fmt, "--fixed-strings", f"--grep={RUN_TRAILER}: {run_id}", f"{base}..HEAD")
     for line in commits.stdout.splitlines():
-        sha, _, trailer = line.partition("\0")
-        if trailer == run_id:
+        sha, subject, owner, gate = line.split("\0", 3)
+        if owner == run_id and gate == PENDING and (bead_id is None or subject.startswith(f"{bead_id}: ")):
             return sha
     return None
 
@@ -607,6 +610,27 @@ def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
             "state": PENDING,
             "created_at": datetime.fromtimestamp(int(timestamp), tz=timezone.utc).isoformat(),
         }
+
+
+def interrupted_landings(
+    store, repo: Path, orphans: list[dict[str, Any]], *, report_unregistered: bool = False
+) -> set[str]:
+    """Find orphaned owners of both recorded and trailer-only batch commits."""
+    rows = open_rows(store, repo)
+    runs = unsettled_landing_runs(store, repo, rows)
+    known = {row["sha"] for row in rows}
+    unregistered = {row["sha"] for row in _unverified_trailers(repo, _head(repo)) if row["sha"] not in known}
+    for record in orphans:
+        base = record.get("base_commit")
+        if not unregistered or not base or record.get("repo") != str(repo) or record["run_id"] in runs:
+            continue
+        sha = committed_landing(repo, base, record["run_id"], bead_id=record["bead_id"])
+        if sha in unregistered and _is_ancestor(repo, base, sha):
+            runs.add(record["run_id"])
+            unregistered.remove(sha)
+    if report_unregistered and unregistered:
+        log.warning("cannot recover batch commits without an orphaned owner: %s", ", ".join(sorted(unregistered)))
+    return runs
 
 
 def restore_checkout(store, repo: Path) -> str | None:

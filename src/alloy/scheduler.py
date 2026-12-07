@@ -328,12 +328,19 @@ class Scheduler:
         recovered: list[str] = []
         store, repo = self.engine.store, self.engine.repo
         gate_due = gate_batch.due(store, repo, queue_empty=False)
-        landings = gate_batch.unsettled_landing_runs(store, repo) if gate_due else set()
-        for record in self.engine.store.orphaned_runs():
+        orphans = store.orphaned_runs()
+        landings: set[str] = set()
+        if gate_due:
+            try:
+                landings = gate_batch.interrupted_landings(store, repo, orphans, report_unregistered=True)
+            except Exception:
+                log.exception("cannot inspect interrupted batch landings")
+                return recovered
+        for record in orphans:
             if (
                 record.get("repo") not in (None, str(repo))
                 or (gate_due and record["run_id"] not in landings)
-                or self._gate_holds(record["bead_id"])
+                or (record["run_id"] not in landings and self._gate_holds(record["bead_id"]))
             ):
                 continue
             adopted = await self._adopt(record)
@@ -437,18 +444,19 @@ class Scheduler:
             return None
         # A committed landing can itself make the gate due. Finish its
         # interrupted settlement before selecting checks for the batch.
-        landings = gate_batch.unsettled_landing_runs(store, repo)
-        if landings:
-            for record in store.orphaned_runs():
-                if record["run_id"] in landings and not self._gate_holds(record["bead_id"]):
-                    return bool(await self._adopt(record))
         try:
+            orphans = store.orphaned_runs()
+            landings = gate_batch.interrupted_landings(store, repo, orphans)
+            for record in orphans:
+                if record["run_id"] in landings:
+                    return bool(await self._adopt(record))
             summary = await gate_batch.run_batch_gate(self.engine, reason=why)
         except Exception:
             log.exception("batch landing gate failed to run; left pending for the next tick")
             self._idle_why = IDLE_HOLD
             return False
         if summary["result"] == "skipped":
+            self._note_hold(("batch gate", summary["why"]))
             self._idle_why = IDLE_HOLD
             return False
         log.info("batch landing gate (%s): %s", why, summary)

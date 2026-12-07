@@ -1298,6 +1298,65 @@ async def test_due_gate_does_not_prevent_settlement_of_its_orphaned_landing(
     assert await scheduler.tick() is False, "the failed due gate still blocks further dispatch"
 
 
+@pytest.mark.parametrize("startup", [True, False])
+async def test_due_gate_recovers_a_commit_without_a_landing_row(engine, fake_harnesses, monkeypatch, startup):
+    from alloy.store import RUN_DONE
+
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    first, _ = _land(engine, "already pending", {"mypkg/a.py": "A = 1\n"})
+    bead = bd_create(repo, "about to land", alloy_recipe="batchy")
+    config = replace(
+        _batched_fast_track(["mypkg/**"]), graph="fast-track", landing_gate=gate(["mypkg/**"], cmd=BROKEN_CHECK)
+    )
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+
+    def interrupt_before_row(*args, **kwargs):
+        assert gate_batch.request(store, repo, "operator requested while the run was landing") == 1
+        raise OSError("crash before recording the landing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_record_gate_landing", interrupt_before_row)
+        with pytest.raises(OSError, match="before recording"):
+            await engine.run(bead)
+    run = store.latest_run_for_bead(bead)
+    pinned = _git(repo, "rev-parse", "HEAD")
+    assert f"Alloy-Run: {run['run_id']}" in _git(repo, "log", "-1", "--format=%B")
+    assert [row["bead_id"] for row in gate_batch.open_rows(store, repo)] == [first]
+
+    async def no_workflow(*args, **kwargs):
+        pytest.fail("the committed landing should settle from its checkpoint")
+
+    monkeypatch.setattr(engine, "_invoke", no_workflow)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+    if startup:
+        assert await scheduler.recover() == [bead]
+    else:
+        assert await scheduler.tick() is True
+    settled = store.get_run(run["run_id"])
+    assert (settled["status"], settled["committed_sha"]) == (RUN_DONE, pinned)
+    assert [row["bead_id"] for row in gate_batch.open_rows(store, repo)] == [first, bead]
+    assert await scheduler.tick() is True
+    assert not gate_batch.open_rows(store, repo)
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == pinned
+
+
+async def test_startup_reports_an_unregistered_commit_without_an_owner(engine, caplog):
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    _land(engine, "already pending", {"mypkg/a.py": "A = 1\n"})
+    _git(repo, "commit", "--allow-empty", "-qm", "t-missing: orphan commit\n\nAlloy-Gate: pending\nAlloy-Run: lost")
+    pinned = _git(repo, "rev-parse", "HEAD")
+    gate_batch.request(store, repo, "operator requested a gate")
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+
+    assert await scheduler.recover() == []
+    assert f"cannot recover batch commits without an orphaned owner: {pinned}" in caplog.text
+    assert await scheduler.tick() is False
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+
+
 async def test_red_hold_rechecks_a_culprit_repaired_with_an_unbatched_recipe(engine, fake_harnesses, monkeypatch):
     _recipe(engine.repo)
     culprit, broken = _land(engine, "broken", {"mypkg/__init__.py": "BROKEN = 1\n"})
