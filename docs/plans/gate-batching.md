@@ -256,7 +256,8 @@ the safety nets close a group whose `here` bead lands late.
   publish unverified commits. `alloy gate pending --ref <ref>
   --fail-if-pending` exits 3 when any pending or red landing is reachable
   from `<ref>`. The guard checks the ledger and Git commit trailers, using
-  exact landing proofs published by each lane. A push recipe lists it as
+  exact landing proofs published by each lane. The pushed tip must contain
+  the commit that passed verification. A push recipe lists it as
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
   hook template that runs it. To push everything, the manager runs
   `alloy gate request --why "push: ..."`; the scheduler runs the group gate

@@ -978,6 +978,18 @@ async def test_green_reference_is_isolated_between_linked_lanes(engine, tmp_path
     assert _git(trial.repo, "rev-parse", trial_pending["green_ref"]) == trial_sha
 
 
+async def test_push_ref_must_include_the_commit_that_passed_the_gate(engine):
+    _recipe(engine.repo)
+    _, bad = _land(engine, "breaks the gate", {"mypkg/a.py": "BROKEN = 1\n"})
+    _, fixed = _land(engine, "fixes the gate", {"mypkg/a.py": "FIXED = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+
+    assert [row["sha"] for row in gate_batch.pending_reachable(engine.store, engine.repo, bad)] == [bad]
+    assert not gate_batch.pending_reachable(engine.store, engine.repo, fixed)
+    _git(engine.repo, "commit", "--allow-empty", "-qm", "descendant of the proof")
+    assert not gate_batch.pending_reachable(engine.store, engine.repo)
+
+
 async def test_main_push_guard_checks_pending_commits_from_a_linked_lane(engine, tmp_path):
     trial = _trial_lane(engine, tmp_path)
     _recipe(engine.repo)

@@ -553,9 +553,11 @@ def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
     proofs = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)", VERIFIED_REFS, WAIVED_REFS)
     covered = set()
     for line in proofs.stdout.splitlines():
-        name, sha = line.split()
+        name, proof = line.split()
         landing = name.rsplit("/", 1)[-1]
-        if landing in pending and _is_ancestor(repo, landing, sha):
+        # A pushed prefix can contain the broken landing and omit the fix.
+        # Both endpoints of the proof must be in the history being published.
+        if landing in pending and _is_ancestor(repo, landing, proof) and _is_ancestor(repo, proof, tip):
             covered.add(landing)
     for sha, (subject, timestamp) in pending.items():
         if sha in covered:
