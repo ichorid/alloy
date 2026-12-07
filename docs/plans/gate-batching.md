@@ -192,10 +192,14 @@ the safety nets close a group whose `here` bead lands late.
    The gate locks the primary checkout against other Alloy runs and gates.
    It requires a clean checkout, pins `HEAD`, and verifies that every
    landing is reachable from it. The commands run in a private checkout of
-   that SHA, with a separate Git index, HEAD and working files. Reachable
-   pending commits from other batches need their own verification first. A
-   recorded landing that was interrupted before settlement is recovered
-   before the gate runs. Logs go to
+   that SHA, with a separate Git index, HEAD and working files. Any rewrite
+   of the private HEAD or its reflog, or any tracked edits left by a check,
+   stops the gate. Reachable pending commits from other batches need their
+   own verification first. Before a due gate runs, recovery settles its
+   interrupted landings, including commits identified by their
+   `Alloy-Gate` and `Alloy-Run` trailers before the landing row was written.
+   The scheduler reports uncovered commits without a recoverable owner.
+   Logs go to
    `<root>/logs/gate-batch-<id>/`. In the first pass, `ALLOY_GATE_BASE`
    and `{base}` identify the parent of the oldest pending landing.
    `ALLOY_GATE_HEAD` identifies the pinned checkout.
@@ -231,6 +235,15 @@ the safety nets close a group whose `here` bead lands late.
 
 ## Failure modes
 
+- **A check cannot be batched.** Batch commands must invoke a single trusted
+  project profile (`scripts/run_tests.sh <profile>`), pytest, Dart or Flutter
+  tests, `go test -json`, or the exact `alloy_test_cmd` from the bead.
+  Shell pipelines, redirections, and collection or dry-run options stay
+  in the per-landing gate. Previously deferred commands that no longer
+  qualify hold the batch. Exit zero is required, together with a positive
+  runner summary or a project profile's `ALLOY_GATE_CHECKS=<count>` report.
+  A custom `alloy_test_cmd` must emit that report as its last line after its
+  checks complete.
 - **`*-affected` suites select nothing on a committed tree.** Tentura's
   `scripts/run_tests.sh server-affected` / `client-affected` diff the
   working tree against `HEAD` (`changed_in`, `affected_tests.py

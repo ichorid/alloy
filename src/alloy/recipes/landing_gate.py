@@ -268,16 +268,20 @@ def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: 
     if spec is None or not spec.enabled:
         return None
     from alloy import gate_batch
+    from alloy.beads import META_TEST_CMD
 
     repo = ctx.worktrees.repo
+    trusted = ctx.bead.metadata.get(META_TEST_CMD, "")
     defer, why = gate_batch.defer_reason(
-        ctx.recipe, changed, selected, store=ctx.store, repo=repo, budget_landed=bool(state.get("budget_landed"))
+        ctx.recipe, changed, selected, store=ctx.store, repo=repo, budget_landed=bool(state.get("budget_landed")),
+        trusted_command=trusted,
     )
     if defer and spec.marked:
         return _marked_membership(ctx, spec, changed, selected)
     if not defer and not gate_batch.is_red(ctx.store, repo):
         return None
-    return {"paths": list(changed), "deferred": defer, "checks": [s.cmd for s in selected], "why": why}
+    checks = [check.cmd for check in selected if gate_batch.can_batch(check, trusted)]
+    return {"paths": list(changed), "deferred": defer, "checks": checks, "why": why}
 
 
 def _complexity(bead) -> str | None:

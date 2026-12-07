@@ -30,14 +30,27 @@ from alloy.scheduler import Scheduler
 from alloy.store import Store
 
 BUILTIN_TDD_LOOP = BUILTIN_RECIPE_DIR / "tdd-loop.yaml"
+BATCH_CHECK = "scripts/run_tests.sh unit"
 BROKEN_CHECK = (
     "if grep -rq BROKEN mypkg; then echo 'FAILED test_pkg.py::test_clean'; echo '1 failed'; exit 1; fi; "
-    "echo 'test_pkg.py::test_clean PASSED'; echo '1 passed'"
+    "echo 'test_pkg.py::test_clean PASSED'; echo ALLOY_GATE_CHECKS=1"
 )
 
 
 def _git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _profile(repo, body):
+    wrapper = repo / "scripts/run_tests.sh"
+    text = f"#!/bin/sh\n{body}\n"
+    if not wrapper.exists() or wrapper.read_text() != text:
+        wrapper.parent.mkdir(exist_ok=True)
+        wrapper.write_text(text)
+        wrapper.chmod(0o755)
+        _git(repo, "add", "scripts/run_tests.sh")
+        _git(repo, "commit", "-qm", "configure the test profile")
+    return BATCH_CHECK
 
 
 # -- config -----------------------------------------------------------------------------
@@ -60,20 +73,21 @@ def test_gate_batching_is_off_by_default_and_validated():
 # -- the landing gate node --------------------------------------------------------------
 
 
-def _batched_fast_track(paths, **batching):
+def _batched_fast_track(paths, *, cmd=BATCH_CHECK, **batching):
     config = load_recipe("fast-track")
-    return replace(config, landing_gate=gate(paths), gate_batching=GateBatchSpec(enabled=True, **batching))
+    return replace(config, landing_gate=gate(paths, cmd=cmd), gate_batching=GateBatchSpec(enabled=True, **batching))
 
 
 async def test_a_batched_landing_skips_its_gate_and_is_marked_pending(project, alloy_home, fake_harnesses):
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    _profile(project, GATE_CMD)
     harness = harness_for(project, alloy_home, _batched_fast_track(["mypkg/**"]), "fast-track")
     final = await harness.start()
 
     assert final["outcome"] == "done"
-    assert all(c["command"] != GATE_CMD for c in final["checks"]), "the gate check (red here) never ran"
+    assert all(c["command"] != BATCH_CHECK for c in final["checks"]), "the gate check (red here) never ran"
     pending = final["gate_pending"]
-    assert pending["deferred"] is True and pending["checks"] == [GATE_CMD]
+    assert pending["deferred"] is True and pending["checks"] == [BATCH_CHECK]
     assert "mypkg/__init__.py" in pending["paths"]
     assert any("deferred to the batch gate" in line for line in final["journal"])
 
@@ -89,7 +103,7 @@ async def test_a_gate_always_path_runs_its_own_gate(project, alloy_home, fake_ha
             ]
         }
     )
-    config = _batched_fast_track(["mypkg/**"], gate_always=("mypkg/**",))
+    config = _batched_fast_track(["mypkg/**"], cmd=GATE_CMD, gate_always=("mypkg/**",))
     config = replace(config, limits=replace(config.limits, max_iterations=20))
     harness = harness_for(project, alloy_home, config, "fast-track")
     final = await harness.start()
@@ -112,9 +126,11 @@ def test_commit_message_carries_the_trailer_only_when_deferred():
 # -- the batch gate ---------------------------------------------------------------------
 
 
-def _recipe(project, *, check=BROKEN_CHECK, batch_size=3):
+def _recipe(project, *, check=BROKEN_CHECK, batch_size=3, raw=False):
     import yaml
 
+    if not raw:
+        check = _profile(project, check)
     raw = yaml.safe_load(BUILTIN_TDD_LOOP.read_text(encoding="utf-8"))
     raw.update(
         {
@@ -329,6 +345,7 @@ async def test_a_batched_run_commits_with_the_trailer_and_records_its_landing(
     beads_project, alloy_home, fake_harnesses, monkeypatch
 ):
     engine = Engine.open(beads_project, alloy_home)
+    _profile(beads_project, BROKEN_CHECK)
     config = _batched_fast_track(["mypkg/**"])
     monkeypatch.setattr(engine, "load_config", lambda name: config)
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
@@ -535,7 +552,8 @@ def _marked_fast_track(gate_cmd=GATE_CMD, **batching):
 def _marked_harness(project, alloy_home, store, *, gate_cmd=GATE_CMD, **metadata):
     bead = make_bead(metadata={"alloy_recipe": "fast-track", **metadata})
     return make_harness(
-        project, alloy_home, bead=bead, config=_marked_fast_track(gate_cmd), recipe_name="fast-track", store=store
+        project, alloy_home, bead=bead, config=_marked_fast_track(_profile(project, gate_cmd)),
+        recipe_name="fast-track", store=store,
     )
 
 
@@ -550,7 +568,7 @@ async def test_marked_a_small_simple_landing_defers_and_records_its_decision(pro
     final = await _marked_harness(project, alloy_home, store, alloy_complexity="simple").start()
 
     assert final["outcome"] == "done"
-    assert all(c["command"] != GATE_CMD for c in final["checks"]), "deferred: the (red) gate never ran"
+    assert all(c["command"] != BATCH_CHECK for c in final["checks"]), "deferred: the (red) gate never ran"
     pending = final["gate_pending"]
     assert pending["deferred"] and not pending["gate_request"] and pending["rule"] == "small"
     assert any("gate decision defer (small)" in line for line in final["journal"])
@@ -571,7 +589,7 @@ async def test_marked_gate_now_with_nothing_pending_runs_its_own_gate(project, a
     final = await _marked_harness(project, alloy_home, store, gate_cmd=PROBE, alloy_complexity="complex").start()
 
     assert final["outcome"] == "done"
-    assert any(c["command"] == PROBE and c["purpose"] == "package suite" for c in final["checks"]), "own gate ran"
+    assert any(c["command"] == BATCH_CHECK and c["purpose"] == "package suite" for c in final["checks"]), "own gate ran"
     assert final.get("gate_pending") is None, "a group of one: no landing row"
     [row] = _decisions(store)
     assert (row["action"], row["rule"]) == ("own-gate", "default")
@@ -597,7 +615,7 @@ async def test_marked_here_with_pending_landings_lands_and_requests_the_group_ga
 
     pending = final["gate_pending"]
     assert pending["deferred"] and pending["gate_request"] and pending["rule"] == "marked-here"
-    assert all(c["command"] != GATE_CMD for c in final["checks"]), "the group's gate runs after the landing"
+    assert all(c["command"] != BATCH_CHECK for c in final["checks"]), "the group's gate runs after the landing"
     [row] = _decisions(store)
     assert (row["mark"], row["action"], row["group_size"]) == ("here", "gate-now", 2)
 
@@ -646,7 +664,9 @@ def _marked_recipe(project, check=BROKEN_CHECK):
         {
             "name": "marky",
             "graph": "tdd-loop",
-            "landing_gate": [{"paths": ["mypkg/**"], "checks": [{"cmd": check, "purpose": "package suite"}]}],
+            "landing_gate": [{"paths": ["mypkg/**"], "checks": [
+                {"cmd": _profile(project, check), "purpose": "package suite"},
+            ]}],
             "gate_batching": {"mode": "marked", "max_group": 7},
         }
     )
@@ -740,7 +760,7 @@ async def test_a_red_group_still_bisects_and_reopens_in_marked_mode(engine):
 
 
 async def test_marked_engine_landing_row_carries_the_decision(engine, beads_project, fake_harnesses, monkeypatch):
-    config = _marked_fast_track()
+    config = _marked_fast_track(_profile(beads_project, GATE_CMD))
     monkeypatch.setattr(engine, "load_config", lambda name: config)
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
     bead_id = bd_create(beads_project, "add slugify", alloy_recipe="fast-track", alloy_complexity="simple")
@@ -884,7 +904,7 @@ async def test_batch_does_not_verify_a_branch_missing_its_pending_landing(engine
 async def test_batch_reads_pinned_tree_even_if_primary_head_changes_and_returns(engine, monkeypatch, want):
     from alloy import verify
 
-    _recipe(engine.repo, check=f"grep -qx 'A = {want}' mypkg/a.py && echo '1 passed'")
+    _recipe(engine.repo, check=f"grep -qx 'A = {want}' mypkg/a.py && echo ALLOY_GATE_CHECKS=1")
     _, pinned = _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
     _git(engine.repo, "checkout", "-qb", "other")
     (engine.repo / "mypkg/a.py").write_text("A = 2\n")
@@ -940,7 +960,7 @@ async def test_batch_refuses_head_that_moves_and_returns_inside_the_check(engine
     test.write_text("from pathlib import Path\n\ndef test_pinned():\n    assert not Path('mypkg/broken.py').exists()\n")
     _git(repo, "add", "scripts", "tests")
     _git(repo, "commit", "-qm", "add passing gate on the parent")
-    _recipe(repo, check="scripts/run_tests.sh unit")
+    _recipe(repo, check=BATCH_CHECK, raw=True)
     _, pinned = _land(engine, "broken tip", {"mypkg/broken.py": "BROKEN = True\n"})
 
     summary = await gate_batch.run_batch_gate(engine)
@@ -948,6 +968,74 @@ async def test_batch_refuses_head_that_moves_and_returns_inside_the_check(engine
     assert summary["result"] == "skipped" and "HEAD moved" in summary["why"]
     assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
     assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [pinned]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_batch_cannot_pass_from_a_pytest_collection_node_name(engine, wrapped):
+    repo = engine.repo
+    _recipe(repo, check="pytest --collect-only -q tests/test_collected.py", raw=not wrapped)
+    _land(engine, "collect only", {
+        "mypkg/a.py": "A = 1\n",
+        "tests/test_collected.py": "import pytest\n\n"
+        "@pytest.mark.parametrize('status', ['1 passed'])\n"
+        "def test_status(status):\n    pytest.fail('The gate must execute this test')\n",
+    })
+
+    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+
+
+async def test_batch_accepts_pytests_final_summary(engine):
+    repo = engine.repo
+    _recipe(repo, check="pytest -q tests/test_executed.py", raw=True)
+    _, pinned = _land(engine, "passing suite", {
+        "mypkg/a.py": "A = 1\n",
+        "tests/test_executed.py": "def test_executed():\n    assert True\n",
+    })
+
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == pinned
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_batch_custom_command_must_match_bead_metadata(engine, authorized):
+    repo = engine.repo
+    script = repo / "verify-unit"
+    script.write_text("#!/bin/sh\ntest -f mypkg/a.py && echo ALLOY_GATE_CHECKS=1\n")
+    script.chmod(0o755)
+    _git(repo, "add", "verify-unit")
+    _git(repo, "commit", "-qm", "add project verification")
+    _recipe(repo, check="./verify-unit", raw=True)
+    bead, _ = _land(engine, "custom verification", {"mypkg/a.py": "A = 1\n"})
+    if authorized:
+        _bd(repo, "update", bead, "--set-metadata", "alloy_test_cmd=./verify-unit")
+
+    summary = await gate_batch.run_batch_gate(engine)
+
+    assert summary["result"] == ("green" if authorized else "skipped")
+
+
+async def test_batch_rejects_a_pipeline_that_masks_pytest_failure(engine):
+    repo = engine.repo
+    _recipe(repo, check="pytest -q tests/test_pipeline.py | cat", raw=True)
+    _land(engine, "failing suite", {
+        "mypkg/a.py": "A = 1\n",
+        "tests/test_pipeline.py": "def test_green():\n    pass\n\ndef test_red():\n    assert False\n",
+    })
+
+    assert (await gate_batch.run_batch_gate(engine))["result"] != "green"
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+
+
+async def test_an_ineligible_batch_command_runs_its_own_gate(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    command = "test -s mypkg/__init__.py"
+    config = _batched_fast_track(["mypkg/**"], cmd=command)
+    final = await harness_for(project, alloy_home, config, "fast-track").start()
+
+    assert final["outcome"] == "done"
+    assert "gate_pending" not in final
+    assert any(check["command"] == command and check["origin"] == "gate" for check in final["checks"])
 
 
 @pytest.mark.parametrize("contender", ["gate", "run"])
@@ -1098,7 +1186,7 @@ async def test_bisect_requires_the_same_failure_and_a_passing_predecessor(engine
         "case $(cat mypkg/__init__.py) in\n"
         "  ALPHA) echo 'FAILED test_pkg.py::test_alpha'; echo '1 failed'; exit 1 ;;\n"
         "  BETA) echo 'FAILED test_pkg.py::test_beta'; echo '1 failed'; exit 1 ;;\n"
-        "  *) echo 'test_pkg.py::test_alpha PASSED'; echo '1 passed' ;;\n"
+        "  *) echo 'test_pkg.py::test_alpha PASSED'; echo ALLOY_GATE_CHECKS=1 ;;\n"
         "esac\n"
     )
     _git(engine.repo, "add", "suite.sh")
@@ -1121,7 +1209,7 @@ async def test_bisect_does_not_blame_a_landing_when_parent_only_passes_another_t
         "if grep -q ALPHA mypkg/__init__.py; then\n"
         "  echo 'FAILED test_pkg.py::test_alpha'; echo '1 failed'; exit 1\n"
         "fi\n"
-        "echo 'test_pkg.py::test_beta PASSED'; echo '1 passed'\n"
+        "echo 'test_pkg.py::test_beta PASSED'; echo ALLOY_GATE_CHECKS=1\n"
     )
     _git(engine.repo, "add", "suite.sh")
     _git(engine.repo, "commit", "-qm", "add suite")
@@ -1153,7 +1241,7 @@ async def test_bisect_keeps_tracked_changes_out_of_the_primary_checkout(engine):
     _recipe(
         engine.repo,
         check="if grep -q BROKEN mypkg/__init__.py; then echo 'FAILED test_pkg.py::test_clean'; exit 1; fi; "
-        "printf edited > mypkg/__init__.py; echo 'test_pkg.py::test_clean PASSED'; echo '1 passed'",
+        "printf edited > mypkg/__init__.py; echo 'test_pkg.py::test_clean PASSED'; echo ALLOY_GATE_CHECKS=1",
     )
     _, sha = _land(engine, "one", {"mypkg/__init__.py": "BROKEN = 1\n"})
     assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
@@ -1263,7 +1351,7 @@ async def test_due_gate_does_not_prevent_settlement_of_its_orphaned_landing(
     assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
     store = engine.store
     config = replace(
-        _batched_fast_track(["mypkg/**"]), graph="fast-track", landing_gate=gate(["mypkg/**"], cmd=BROKEN_CHECK)
+        _batched_fast_track(["mypkg/**"]), graph="fast-track"
     )
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
     finish = store.finish_run
@@ -1307,7 +1395,7 @@ async def test_due_gate_recovers_a_commit_without_a_landing_row(engine, fake_har
     first, _ = _land(engine, "already pending", {"mypkg/a.py": "A = 1\n"})
     bead = bd_create(repo, "about to land", alloy_recipe="batchy")
     config = replace(
-        _batched_fast_track(["mypkg/**"]), graph="fast-track", landing_gate=gate(["mypkg/**"], cmd=BROKEN_CHECK)
+        _batched_fast_track(["mypkg/**"]), graph="fast-track"
     )
     monkeypatch.setattr(engine, "load_config", lambda name: config)
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
@@ -1420,6 +1508,7 @@ async def test_default_landing_gate_checkpoint_has_no_batch_keys(project, alloy_
 async def test_failed_landing_insert_leaves_the_run_adoptable(engine, fake_harnesses, monkeypatch):
     from alloy.store import RUN_RUNNING
 
+    _profile(engine.repo, BROKEN_CHECK)
     config = _batched_fast_track(["mypkg/**"])
     monkeypatch.setattr(engine, "load_config", lambda name: config)
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})

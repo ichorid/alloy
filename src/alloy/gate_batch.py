@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -318,6 +319,7 @@ def defer_reason(
     store,
     repo: Path | str,
     budget_landed: bool,
+    trusted_command: str = "",
 ) -> tuple[bool, str]:
     """(defer?, why) for a bead about to run its landing gate. Never defers
     unless `gate_batching.enabled`; then not for a gate-always path, a red
@@ -334,6 +336,8 @@ def defer_reason(
         return False, f"touches gate_always paths ({', '.join(always[:3])})"
     if is_red(store, repo):
         return False, "the gate batch is red: every landing runs its own gate until it is green"
+    if any(not _batch_runner(check.cmd, trusted_command) for check in selected):
+        return False, "a selected command must run its own gate"
     return True, f"deferred to the batch gate ({len(selected)} check(s))"
 
 
@@ -685,6 +689,56 @@ class MissingChecks(RuntimeError):
     """The recipe no longer supplies the checks a landing deferred."""
 
 
+_WRAPPERS = {"scripts/run_tests.sh", "./scripts/run_tests.sh"}
+_PREVIEW_FLAGS = {
+    "--co", "--collect-only", "--collectonly", "--dry-run", "--dryrun", "--list-tests", "--setup-only",
+    "--setup-plan", "--fixtures", "--fixtures-per-test", "--help", "--version", "-h", "-list", "-test.list",
+}
+
+
+def _batch_runner(command: str, trusted_command: str = "") -> str | None:
+    # Keep shell syntax out even for an operator-supplied alloy_test_cmd.
+    # A pipeline or compound command can turn the runner's failure into a zero.
+    if any(char in command for char in "|&;<>$`\r\n"):
+        return None
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return None
+    if not args or any(arg.split("=", 1)[0] in _PREVIEW_FLAGS for arg in args[1:]):
+        return None
+    program = Path(args[0]).name
+    if args[0] in _WRAPPERS:
+        return "wrapper" if len(args) == 2 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args[1]) else None
+    if program in ("pytest", "py.test") or (
+        re.fullmatch(r"python(?:3(?:\.\d+)?)?", program) and args[1:3] == ["-m", "pytest"]
+    ):
+        return "pytest"
+    if program in ("dart", "flutter") and args[1:2] == ["test"]:
+        return "dart"
+    if program == "go" and args[1:2] == ["test"]:
+        return "go" if "-json" in args[2:] and "-n" not in args[2:] else None
+    if command == trusted_command:
+        return "custom"
+    return None
+
+
+def can_batch(spec: CommandSpec, trusted_command: str = "") -> bool:
+    return _batch_runner(spec.cmd, trusted_command) is not None
+
+
+def _require_batch_commands(engine, bead_id: str, specs: list[CommandSpec]) -> None:
+    if all(can_batch(spec) for spec in specs):
+        return
+    try:
+        trusted = engine.beads.show(bead_id).metadata.get(bd.META_TEST_CMD, "")
+    except bd.BeadsError as exc:
+        raise MissingChecks(f"{bead_id}: could not read trusted batch command metadata: {exc}") from exc
+    for spec in specs:
+        if not can_batch(spec, trusted):
+            raise MissingChecks(f"{bead_id}: command is ineligible for a batch gate: {spec.cmd}")
+
+
 def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, RecipeConfig]]:
     from alloy.recipes.landing_gate import gate_checks
 
@@ -701,10 +755,13 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
             configs[name] = engine.load_config(name)
         config = configs[name]
         specs = gate_checks(config.landing_gate, row["paths"])
-        if expected is not None and set(expected) - {spec.cmd for spec in specs}:
-            raise MissingChecks(f"{row['bead_id']}: the recipe is missing deferred gate checks")
+        if expected is not None:
+            if set(expected) - {spec.cmd for spec in specs}:
+                raise MissingChecks(f"{row['bead_id']}: the recipe is missing deferred gate checks")
+            specs = [spec for spec in specs if spec.cmd in expected]
         if not specs and row["note"] != "own gate ran (batch red)":
             raise MissingChecks(f"{row['bead_id']}: the recipe selects no gate checks")
+        _require_batch_commands(engine, row["bead_id"], specs)
         for spec in specs:
             selected.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
     if not selected:
@@ -716,9 +773,13 @@ _NO_TESTS = re.compile(
     r"\b(?:no tests (?:ran|collected|to run)|no affected (?:client |server )?tests|no server test files)\b",
     re.IGNORECASE,
 )
-_CHECK_COUNT = re.compile(r"^ALLOY_GATE_CHECKS=(\d+)\s*$", re.MULTILINE)
-_DART_PASSED = re.compile(r"^\d+:\d+ \+([1-9]\d*)(?: ~\d+)?: All tests passed!\s*$", re.MULTILINE)
-_GO_PASSED = re.compile(r"^--- PASS: \S+ \([\d.]+s\)\s*$", re.MULTILINE)
+_CHECK_COUNT = re.compile(r"ALLOY_GATE_CHECKS=(\d+)")
+_PYTEST_COUNTS = r"\d+ (?:passed|failed|errors?|skipped|deselected|warnings?|xfailed|xpassed|reruns?)"
+_PYTEST_SUMMARY = re.compile(
+    rf"(?:=+ )?({_PYTEST_COUNTS}(?:, {_PYTEST_COUNTS})*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?"
+)
+_PYTEST_COLLECTION = re.compile(r"(?:=+ )?\d+ tests? collected(?: / \d+ deselected)?(?: in [\d.]+s)?(?: =+)?")
+_DART_SUMMARY = re.compile(r"\d+:\d{2} \+([0-9]+)(?: ~\d+)?(?: -(\d+))?: (All tests passed!|Some tests failed\.)")
 _PASSED_TEST = re.compile(r"^(?:ALLOY_GATE_PASSED=(\S+::\S+)$|(\S+::\S+) PASSED(?:\s|$))", re.MULTILINE)
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -731,12 +792,50 @@ def _check_output(result: CheckResult) -> str:
     return _ANSI.sub("", text.partition(header)[2])
 
 
-def _empty_check(result: CheckResult) -> bool:
+def _summary_verdict(line: str, runner: str) -> bool | None:
+    if runner in ("pytest", "wrapper") and _PYTEST_COLLECTION.fullmatch(line):
+        return False
+    if runner in ("pytest", "wrapper") and (match := _PYTEST_SUMMARY.fullmatch(line)):
+        counts = {label: int(count) for count, label in (item.split() for item in match[1].split(", "))}
+        return bool(counts.get("passed")) and not any(counts.get(key) for key in ("failed", "error", "errors"))
+    if runner in ("dart", "wrapper") and (match := _DART_SUMMARY.fullmatch(line)):
+        return int(match[1]) > 0 and not int(match[2] or 0) and match[3] == "All tests passed!"
+    if runner in ("wrapper", "custom") and (match := _CHECK_COUNT.fullmatch(line)):
+        return int(match[1]) > 0
+    return None
+
+
+def _go_executed_tests(lines: list[str]) -> bool:
+    # go test -json reports named test outcomes separately from package outcomes.
+    try:
+        events = [json.loads(line) for line in lines]
+    except ValueError:
+        return False
+    if not all(isinstance(event, dict) for event in events):
+        return False
+    terminal = {event.get("Package"): event.get("Action") for event in events
+                if not event.get("Test") and event.get("Action") in ("pass", "fail", "skip")}
+    passed = {event.get("Package") for event in events if event.get("Test") and event.get("Action") == "pass"}
+    return (
+        bool(passed) and all(terminal.get(package) == "pass" for package in passed)
+        and not any(event.get("Action") == "fail" or str(event.get("Output", "")).rstrip().endswith("(cached)")
+                    for event in events)
+    )
+
+
+def _executed_checks(result: CheckResult, runner: str) -> bool:
     output = _check_output(result)
-    reported = [int(value) for value in _CHECK_COUNT.findall(output)]
-    if _NO_TESTS.search(output) or result.passed == 0 or 0 in reported:
-        return True
-    return not (result.passed or reported or _DART_PASSED.search(output) or _GO_PASSED.search(output))
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not result.ok or not lines or _NO_TESTS.search(output):
+        return False
+    if runner == "go":
+        return _go_executed_tests(lines)
+    if runner != "wrapper":
+        return _summary_verdict(lines[-1], runner) is True
+    # A project profile can run several suites and print cleanup logs after
+    # their summaries. A failed or empty suite's summary vetoes positive evidence.
+    summaries = [_summary_verdict(line, runner) for line in lines]
+    return True in summaries and False not in summaries
 
 
 @contextmanager
@@ -795,6 +894,15 @@ async def _run(
     from alloy.verify import run_check
 
     command = spec.cmd.replace("{base}", base)
+    runner = _batch_runner(command, command)
+    if runner is None:
+        raise MissingChecks(f"command is ineligible for a batch gate: {spec.cmd}")
+    if runner == "wrapper" and (
+        (tree / "scripts/run_tests.sh").is_symlink()
+        or _git(tree, "ls-files", "--error-unmatch", "--", "scripts/run_tests.sh", check=False).returncode
+    ):
+        raise MissingChecks("the batch profile requires a tracked scripts/run_tests.sh in the pinned checkout")
+    command = shlex.join(shlex.split(command))
     request = CheckRequest(command=command, purpose=spec.purpose or "batch gate", kind="regression")
     timeout_s = (spec.timeout_minutes or config.verification.max_command_timeout_minutes) * 60
     env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head, "GIT_NO_REPLACE_OBJECTS": "1"}
@@ -803,7 +911,7 @@ async def _run(
         request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
     )
     _require_test_tree(tree, head, stamp)
-    if result.ok and _empty_check(result):
+    if result.ok and not _executed_checks(result, runner):
         result.refused = "the command supplied no positive evidence of executed checks"
     result.origin = "gate"
     check_stats.record_check(
