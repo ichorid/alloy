@@ -321,11 +321,16 @@ class Scheduler:
             if restored:
                 log.warning("%s", restored)
         self._drain_outbox()
+        gate_batch.retry_reopen(self.engine)
         # Before adoption: a hand-landed run must be booked done, not re-run.
         self._finish_hand_landings()
         self._resolve_stuck_claims()
         recovered: list[str] = []
+        if gate_batch.due(self.engine.store, self.engine.repo, queue_empty=False):
+            return recovered
         for record in self.engine.store.orphaned_runs():
+            if self._gate_holds(record["bead_id"]):
+                continue
             adopted = await self._adopt(record)
             if adopted is None:
                 return recovered
@@ -365,6 +370,10 @@ class Scheduler:
         if len(self._running()) >= self.concurrency:
             self._idle_why = IDLE_SLOT_BUSY
             return False
+        gate = await self._gate_batch(queue_empty=False)
+        if gate is not None:
+            return gate
+        gate_batch.retry_reopen(self.engine)
         # A run whose process died mid-session (or a stuck claim the sweep
         # above just promoted) is adopted here, not only at startup: nothing
         # else ever continues it, and until it ends it holds its bead
@@ -373,7 +382,11 @@ class Scheduler:
         # session (and never blocks picking other work); `alloy run`/`alloy
         # cancel` on it, or a restart's `recover()`, still can.
         for record in self.engine.store.orphaned_runs():
-            if record["run_id"] in self._adopt_refused or record.get("repo") not in (None, str(self.engine.repo)):
+            if (
+                record["run_id"] in self._adopt_refused
+                or record.get("repo") not in (None, str(self.engine.repo))
+                or self._gate_holds(record["bead_id"])
+            ):
                 continue
             adopted = await self._adopt(record)
             if adopted is None:
@@ -392,33 +405,34 @@ class Scheduler:
         return await self._pick_and_run()
 
     async def _pick_and_run(self) -> bool:
-        """A due batch landing gate first (alloy.gate_batch: a full batch,
-        or one more when nothing else is dispatchable), else the next pick."""
-        if await self._gate_batch(queue_empty=False):
-            return True
+        """Pick the next bead, or run the last batch when the queue drains."""
         with self._beads_snapshot():
             bead = self.next_task()
-        if bead is None and self._hold is None and await self._gate_batch(queue_empty=True):
-            return True
         if bead is None:
+            if self._hold is None:
+                gate = await self._gate_batch(queue_empty=True)
+                if gate is not None:
+                    return gate
             self._idle_why = IDLE_HOLD if self._hold is not None else IDLE_NO_READY
             return False
         return await self._run_picked(bead)
 
-    async def _gate_batch(self, *, queue_empty: bool) -> bool:
+    async def _gate_batch(self, *, queue_empty: bool) -> bool | None:
         """Run the batch landing gate when it is due (alloy.gate_batch; only
         recipes with `gate_batching.enabled` ever create landings for it).
-        True when it ran."""
+        True when it ran, False when it could not run, None when it is not due."""
         store, repo = self.engine.store, self.engine.repo
         why = gate_batch.due(store, repo, queue_empty=queue_empty)
         if why is None:
-            return False
+            return None
         try:
             summary = await gate_batch.run_batch_gate(self.engine, reason=why)
         except Exception:
             log.exception("batch landing gate failed to run; left pending for the next tick")
+            self._idle_why = IDLE_HOLD
             return False
         if summary["result"] == "skipped":
+            self._idle_why = IDLE_HOLD
             return False
         log.info("batch landing gate (%s): %s", why, summary)
         return True
@@ -975,7 +989,13 @@ class Scheduler:
     def _pick_holder(self, bead_id: str) -> tuple[str, str] | None:
         """What holds `bead_id` at pick time: a red gate batch (every bead but
         its culprit, alloy.gate_batch), else `_dispatch_holder`."""
-        return gate_batch.holder(self.engine.store, self.engine.repo, bead_id) or self._dispatch_holder(bead_id)
+        holder = gate_batch.holder(self.engine.store, self.engine.repo, bead_id)
+        if holder or gate_batch.status(self.engine.store, self.engine.repo).get("culprit") == bead_id:
+            return holder
+        return self._dispatch_holder(bead_id)
+
+    def _gate_holds(self, bead_id: str) -> bool:
+        return gate_batch.holder(self.engine.store, self.engine.repo, bead_id) is not None
 
     def _top_level_unit(self, bead_id: str) -> str:
         """The epic root a bead belongs to, or the bead itself when standalone."""
@@ -1170,6 +1190,8 @@ class Scheduler:
         for run in self.engine.store.active_runs():
             if run["status"] != RUN_WAITING_HUMAN or not run.get("retry_at"):
                 continue
+            if self._gate_holds(run["bead_id"]):
+                continue
             retry_at = _parse_iso(run["retry_at"])
             if retry_at is not None and retry_at <= now and not self._is_epic(run["bead_id"]):
                 return run
@@ -1187,7 +1209,7 @@ class Scheduler:
         ready_ids = {bead.id for bead in self.engine.beads.ready(limit=1000, lane=self.lane)}
         for run in parked:
             bead_id = run["bead_id"]
-            if bead_id not in ready_ids:
+            if bead_id not in ready_ids or self._gate_holds(bead_id):
                 continue
             bead = self.engine.beads.show(bead_id)
             if not bead.recipe or bead.issue_type == "epic":

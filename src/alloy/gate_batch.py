@@ -43,10 +43,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from alloy import beads as bd
 from alloy import check_stats
 from alloy.config import CommandSpec, RecipeConfig
 from alloy.lanes import DEFAULT_LANE, root_lane
-from alloy.models import CheckRequest, CheckResult, clip, utcnow
+from alloy.models import CheckRequest, CheckResult, utcnow
 from alloy.procs import pid_alive
 from alloy.store import RUN_CLAIMING, RUN_RUNNING
 
@@ -61,6 +62,7 @@ RUN_TRAILER = "Alloy-Run"
 META_GATE_STATE = "alloy_gate_state"
 """Bead metadata: pending / green / red. (`alloy_gate` is the here/defer/auto
 mark, alloy.gate_policy.)"""
+META_GATE_REOPENED = "alloy_gate_reopened"
 STAGE_BATCH_GATE = "batch-gate"
 EVENT_GATE_BATCH = "gate-batch"
 
@@ -460,8 +462,7 @@ def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     if state["state"] == RED_UNATTRIBUTED:
         return None  # a human decides (`alloy gate clear` or a fix by hand)
     if state["state"] == RED:
-        after = state.get("red_after_id") or 0
-        return "the red batch's culprit landed again" if any(row["id"] > after for row in rows) else None
+        return "the red batch's culprit landed again" if _culprit_landed_again(state, rows) else None
     asked = [row for row in rows if row.get("gate_request")]
     if asked:
         last = asked[-1]
@@ -474,6 +475,11 @@ def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     if queue_empty:
         return f"queue empty with {len(rows)} pending landing(s)"
     return None
+
+
+def _culprit_landed_again(state, rows) -> bool:
+    after = state.get("red_after_id") or 0
+    return any(row["id"] > after and row["bead_id"] == state["culprit"] for row in rows)
 
 
 def holder(store, repo: Path | str, bead_id: str) -> tuple[str, str] | None:
@@ -844,7 +850,7 @@ async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, co
         detail=detail,
         red_landing_id=culprit["id"],
     )
-    _reopen(engine, culprit, first_red, detail)
+    retry_reopen(engine)
     store.events.emit(
         "stalled",
         bead=culprit["bead_id"],
@@ -890,18 +896,36 @@ async def _find_culprit(engine, rows, red, head: str, batch: str, log_dir: Path,
     return None, "red on the base too"
 
 
-def _reopen(engine, culprit: dict[str, Any], result: CheckResult, detail: str) -> None:
-    beads = engine.beads
+def retry_reopen(engine) -> None:
+    """Deliver the reopening recorded in the ledger, including after a crash."""
+    store, repo, beads = engine.store, engine.repo, engine.beads
+    state = status(store, repo)
+    if state["state"] != RED:
+        return
+    rows = open_rows(store, repo)
+    if _culprit_landed_again(state, rows):
+        return
+    bead_id = state["culprit"]
+    detail = state["detail"]
+    culprit = next((row for row in rows if row["bead_id"] == bead_id and row["note"] == detail), None)
+    if culprit is None:
+        return
+    marker = f"{culprit['sha']}:{state['red_after_id']}"
     try:
-        beads.set_status(culprit["bead_id"], "open")
-        beads.set_metadata(culprit["bead_id"], {META_GATE_STATE: RED})
-        beads.note(
-            culprit["bead_id"],
-            f"alloy: the batch landing gate is red and bisects to this bead's commit {culprit['sha'][:12]}: "
-            f"{detail}. Fix it forward (the commit stays on the branch).\n{clip(result.output_tail, 2000)}",
-        )
-    except Exception:
-        log.exception("%s: could not reopen the gate-batch culprit", culprit["bead_id"])
+        bead = beads.show(bead_id)
+        if bead.metadata.get(META_GATE_REOPENED) != marker:
+            if bead.status != bd.STATUS_DONE:
+                return
+            note = f"alloy: the batch landing gate is {detail}. Fix it forward (the commit stays on the branch)."
+            if not beads.reopen_with_note(bead_id, note, {META_GATE_STATE: RED, META_GATE_REOPENED: marker}):
+                return
+        with _conn(store) as conn:
+            conn.execute(
+                "UPDATE gate_batch_landings SET note = ? WHERE id = ? AND note = ?",
+                (f"reopened: {detail}", culprit["id"], detail),
+            )
+    except (bd.BeadsError, OSError):
+        log.exception("%s: could not reopen the gate-batch culprit; will retry", bead_id)
 
 
 def _label(spec: CommandSpec) -> str:

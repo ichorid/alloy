@@ -1054,6 +1054,78 @@ def test_bisect_recovery_refuses_a_moved_branch(engine):
     assert (state["state"], state["head"]) == (gate_batch.BISECTING, prev)
 
 
+async def test_red_hold_retries_reopening_after_beads_recovers(engine, monkeypatch):
+    from alloy.beads import BeadsError
+
+    _recipe(engine.repo)
+    culprit, _ = _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    run_bd = engine.beads._run
+    with monkeypatch.context() as patch:
+
+        def unavailable(args, **kwargs):
+            if args[:4] == ["update", culprit, "-s", "open"]:
+                raise BeadsError("temporarily unavailable")
+            return run_bd(args, **kwargs)
+
+        patch.setattr(engine.beads, "_run", unavailable)
+        assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+        assert engine.beads.show(culprit).status == "closed"
+
+    reopened_engine = Engine.open(engine.repo, engine.paths.root)
+    scheduler = Scheduler(engine=reopened_engine, poll_seconds=0.01, once=True)
+    await scheduler.recover()
+    assert reopened_engine.beads.show(culprit).status == "open"
+    assert reopened_engine.beads.show(culprit).metadata[gate_batch.META_GATE_STATE] == "red"
+    reopened_engine.beads.set_status(culprit, "implementing")
+    await scheduler.recover()
+    assert reopened_engine.beads.show(culprit).status == "implementing"
+
+
+async def test_retry_timer_cannot_resume_an_unrelated_bead_during_a_red_hold(engine, monkeypatch):
+    from test_dispatch_policy import _seed_waiting_run
+
+    from alloy.models import utcnow
+
+    _recipe(engine.repo)
+    later = bd_create(engine.repo, "later", alloy_recipe="batchy")
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+    run_id = _seed_waiting_run(scheduler, engine.repo, later, "batchy", minutes_ago=20)
+    engine.store.update_run(run_id, retry_at=utcnow().isoformat())
+    gate_batch._set_status(engine.store, engine.repo, gate_batch.RED, culprit="t-culprit")
+
+    resumed = []
+
+    async def resume(record):
+        resumed.append(record["bead_id"])
+        return True
+
+    monkeypatch.setattr(scheduler, "_resume_due", resume)
+    assert await scheduler.tick() is False
+    assert resumed == []
+
+
+async def test_red_hold_only_rechecks_after_its_own_culprit_lands(engine):
+    _recipe(engine.repo)
+    _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    _land(engine, "unrelated", {"mypkg/a.py": "A = 1\n"})
+    assert gate_batch.due(engine.store, engine.repo, queue_empty=False) is None
+
+
+async def test_due_gate_failure_keeps_the_cap_closed(engine, monkeypatch):
+    _recipe(engine.repo, batch_size=1)
+    _land(engine, "one", {"mypkg/a.py": "A = 1\n"})
+    bd_create(engine.repo, "next", alloy_recipe="tdd-loop")
+    (engine.repo / ".alloy/recipes/batchy.yaml").unlink()
+    scheduler = Scheduler(engine=engine, poll_seconds=0.01, once=True)
+
+    async def dispatch(*args, **kwargs):
+        pytest.fail("the due gate failed and the group is already at its cap")
+
+    monkeypatch.setattr(scheduler, "_run_picked", dispatch)
+    assert await scheduler.tick() is False
+
+
 @pytest.mark.parametrize("verdict", ["red", "skipped"])
 def test_gate_run_exits_nonzero_unless_green(engine, verdict):
     _recipe(engine.repo)

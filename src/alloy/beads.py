@@ -595,6 +595,18 @@ class BeadsClient:
             args += ["--set-metadata", f"{key}={value}"]
         self._run(args)
 
+    def reopen_with_note(self, bead_id: str, note: str, metadata: dict[str, Any]) -> bool:
+        """Atomically reopen a closed bead with its note and disposition."""
+        args = ["update", bead_id, "-s", STATUS_READY, "--if-status", STATUS_DONE, "--append-notes", note]
+        for key, value in metadata.items():
+            args += ["--set-metadata", f"{key}={value}"]
+        proc = self._run(args, check=False)
+        if proc.returncode == CAS_CONFLICT_EXIT:
+            return False
+        if proc.returncode != 0:
+            raise BeadsError(f"reopen of {bead_id} failed: {proc.stderr.strip()}")
+        return True
+
     def set_acceptance(self, bead_id: str, text: str) -> None:
         """Replace the bead's acceptance criteria (the refine role appends a
         section; the operator's own text stays above it)."""

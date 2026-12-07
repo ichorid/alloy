@@ -178,31 +178,34 @@ the safety nets close a group whose `here` bead lands late.
    checks. The bead's own targeted checks were green already: the judge
    only says done on green required checks. The state carries
    `gate_pending = {checks, paths}`.
-2. **Commit.** The engine commits as always, with the trailer
-   `Alloy-Gate: pending` in the message. It records one row in
+2. **Commit.** The engine includes `Alloy-Gate: pending` and the run ID
+   in the commit message. It records one row in
    `gate_batch_landings` (bead, run, sha, changed paths, recipe, group cap,
    `state=pending`, and in marked mode the decision and `gate_request`),
-   closes the bead and sets the metadata `alloy_gate_state=pending`.
+   then settles the run and closes the bead. An interrupted run can find
+   its commit by the run ID and finish recording it.
 3. **Batch gate.** The scheduler runs the batch gate in `tick()`, between
    beads, when `due()` says so (the group lifecycle above; in count mode:
    pending landings >= `batch_size`, an empty queue, a request, or a red
    batch's culprit landing again).
 
-   It needs a clean primary checkout; a dirty one leaves it for the dirty
-   hold. It selects the gate checks for the **union** of the pending
-   landings' paths and runs them in the primary checkout on `HEAD`, each
-   with its own timeout. Logs go to `<root>/logs/gate-batch-<id>/`. The
-   environment carries `ALLOY_GATE_BASE` (the parent of the oldest pending
-   landing, which is the last gate-green tree) and `ALLOY_GATE_HEAD`. A
-   `{base}` placeholder in a command is replaced by the same sha.
+   The gate locks the primary checkout against other Alloy runs and gates.
+   It requires a clean checkout, pins `HEAD`, and verifies that every
+   landing is reachable from it. Reachable pending commits from other
+   batches need their own verification first. Logs go to
+   `<root>/logs/gate-batch-<id>/`. In the first pass, `ALLOY_GATE_BASE`
+   and `{base}` identify the parent of the oldest pending landing.
+   `ALLOY_GATE_HEAD` identifies the pinned checkout.
 4. **Green.** Every pending row goes to `green`, the bead metadata goes to
-   `alloy_gate_state=green`, the ref `refs/alloy/gate-green` moves to `HEAD`, and a
+   `alloy_gate_state=green`, the lane's green ref moves to the tested SHA, and a
    `gate-batch` event (`result: green`) is written.
-5. **Red.** The red checks are rerun newest first, on the tree of each
-   older landing (step 6). The first landing whose predecessor tree is
-   green is the culprit.
+5. **Red.** The red checks rerun newest first. Alloy attributes the failure
+   to a landing when its commit reproduces the failure and its immediate
+   parent passes. During these comparisons `ALLOY_GATE_BASE` and `{base}`
+   identify the failing tip, so affected checks have a comparison tree.
    - The culprit's row goes to `red`. The bead is reopened (`open`) with a
-     note naming the red check and its log, and `alloy_gate_state=red`. A
+     note naming the red check and its log, and `alloy_gate_state=red`.
+     The scheduler retries the reopen after an interruption or Beads error. A
      `stalled` event with `stage: gate-batch` and `result: red` is written.
    - Every other pending row stays `pending`: the tree it was tested on
      contained the culprit, so its result says nothing.
@@ -210,18 +213,17 @@ the safety nets close a group whose `here` bead lands late.
      gate is green again. While a batch is red no gate is deferred, so the
      culprit's rerun runs its own full gate. When it lands, the next tick
      reruns the batch gate.
-   - No landing has a green predecessor, i.e. the last gate-green tree is
-     red too. Then the failure is not the batch's (a flaky test, the
-     environment, a red base). The batch goes to `red-unattributed`,
+   - Failures without a reproducible failing landing and a passing parent
+     go to `red-unattributed`,
      dispatch is held, and a `stalled` event asks a human. `alloy gate
-     clear --why "<reason>"` marks the batch green by hand.
+     clear --why "<reason>"` records a manual waiver for the batch.
 6. **Bisect mechanics.** It runs in place, in the primary checkout. The
    scheduler is idle and the checkout is clean, because Alloy commits
    everything. The scheduler records the branch and `HEAD` in the batch
    row (`state=bisecting`), runs `git checkout --detach <sha>` per step,
    and in a `finally` returns with `git checkout <branch>` and verifies
-   `HEAD`. A crash mid-bisect leaves the branch name in the row;
-   `Scheduler.recover()` checks it out again before anything dispatches.
+   `HEAD`. Failed restoration keeps the branch and SHA in the ledger.
+   Recovery verifies the saved branch and SHA before dispatch resumes.
    A scratch worktree per step was rejected. A Tentura tree needs `pub
    get` and `build_runner` before its suites run (minutes per step), and
    a detached checkout of a clean tree costs nothing. Only the red checks
@@ -234,12 +236,14 @@ the safety nets close a group whose `here` bead lands late.
   `scripts/run_tests.sh server-affected` / `client-affected` diff the
   working tree against `HEAD` (`changed_in`, `affected_tests.py
   --base HEAD`). After the commit that diff is empty, so a batch gate
-  running the same command would test nothing and pass. Before batching is
+  running the same command can select zero tests. Alloy blocks a batch
+  with no selected commands or a command reporting an empty selection.
+  Before batching is
   turned on, the project must honour `ALLOY_GATE_BASE` (for Tentura:
   `--base "${ALLOY_GATE_BASE:-HEAD}"` in `affected_tests` and the same base
   in `changed_in`), or the recipe must use `{base}` in its gate commands.
-  Alloy cannot tell whether a script honours it. This is the main reason
-  the flag stays off.
+  Gate commands that select tests must report an empty selection or return
+  a nonzero exit code.
 - **Red main during a batch.** Between a red landing and the batch gate,
   later beads run on a tree with an unverified commit. Their own checks
   can go red for the culprit's reason. The known-red path (rerun on the
@@ -251,13 +255,14 @@ the safety nets close a group whose `here` bead lands late.
 - **Push window while gate-pending commits exist.** A push must not
   publish unverified commits. `alloy gate pending --ref <ref>
   --fail-if-pending` exits 3 when any pending or red landing is reachable
-  from `<ref>`. A push recipe (a `graph: script` ship recipe) lists it as
+  from `<ref>`. The guard checks the ledger and Git commit trailers, using
+  exact landing proofs published by each lane. A push recipe lists it as
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
   hook template that runs it. To push everything, the manager runs
   `alloy gate request --why "push: ..."`; the scheduler runs the group gate
   at its next tick, the request clears on green, and the guard then passes.
-  Without waiting, the safe push target is `refs/alloy/gate-green`, the last
-  tree a batch gate passed:
+  `alloy gate run` exits successfully only after a green verdict.
+  For the main lane, the last verified ref is `refs/alloy/gate-green`:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.
 - **Lanes.** Each lane has its own checkout, `--root` and `alloy.db`, so its
   groups, status row and holds are its own: a red group in a lane whose
@@ -269,11 +274,11 @@ the safety nets close a group whose `here` bead lands late.
   root>` passes; the merge refuses otherwise (the same pre-push hook on the
   merge push). A lane that rebases onto `main` rebases onto
   `refs/alloy/gate-green` of the main lane instead, so it never picks up
-  main's gate-pending commits. The ref lives in the shared git object store,
-  so both checkouts see it.
+  main's gate-pending commits. Each linked lane publishes a separate ref.
+  `alloy gate pending --json` reports the ref under `green_ref`.
 - **Hand landings and manual commits** while a batch is pending are not
-  rows. They are tested by the next batch gate, because it runs on `HEAD`,
-  and a red caused by one of them bisects to the next landing after it.
+  rows. They are tested by the next batch gate, because it runs on `HEAD`.
+  A failure introduced between recorded landings is left unattributed.
   Hand-landing during a batch is therefore discouraged; the manager can
   run `alloy gate run` (the batch gate now) first.
 - **Scheduler stop during a batch gate.** A stop waits for the batch gate,
