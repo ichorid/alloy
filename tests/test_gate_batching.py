@@ -924,6 +924,32 @@ async def test_batch_cannot_certify_a_commit_created_during_verification(engine)
     assert _git(engine.repo, "for-each-ref", gate_batch.GREEN_REF) == ""
 
 
+async def test_batch_refuses_head_that_moves_and_returns_inside_the_check(engine):
+    repo = engine.repo
+    script = repo / "scripts/run_tests.sh"
+    script.parent.mkdir()
+    script.write_text(
+        "#!/bin/sh\nset -eu\n"
+        "pinned=$(git rev-parse HEAD)\n"
+        "git checkout -q --detach HEAD^\n"
+        "trap 'git checkout -q --detach \"$pinned\"' EXIT\n"
+        "pytest -q tests/test_pinned.py\n"
+    )
+    script.chmod(0o755)
+    test = repo / "tests/test_pinned.py"
+    test.write_text("from pathlib import Path\n\ndef test_pinned():\n    assert not Path('mypkg/broken.py').exists()\n")
+    _git(repo, "add", "scripts", "tests")
+    _git(repo, "commit", "-qm", "add passing gate on the parent")
+    _recipe(repo, check="scripts/run_tests.sh unit")
+    _, pinned = _land(engine, "broken tip", {"mypkg/broken.py": "BROKEN = True\n"})
+
+    summary = await gate_batch.run_batch_gate(engine)
+
+    assert summary["result"] == "skipped" and "HEAD moved" in summary["why"]
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [pinned]
+
+
 @pytest.mark.parametrize("contender", ["gate", "run"])
 async def test_batch_excludes_other_batches_and_bead_runs_in_the_same_checkout(
     engine, monkeypatch, tmp_path, contender

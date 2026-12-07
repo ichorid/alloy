@@ -721,13 +721,36 @@ def _pinned_checkout(repo: Path, head: str, log_dir: Path) -> Iterator[Path]:
     log_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="tree-", dir=log_dir) as directory:
         tree = Path(directory)
-        _git(repo, "clone", "--quiet", "--shared", "--no-checkout", "--", str(repo), str(tree))
+        _git(
+            repo, "clone", "--quiet", "--shared", "--no-checkout",
+            "--config", "core.logAllRefUpdates=always", "--", str(repo), str(tree),
+        )
         _git(tree, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", head)
         yield tree
 
 
-def _require_test_tree(tree: Path, head: str) -> None:
-    if _head(tree) != head or _git(tree, "status", "--porcelain", "--untracked-files=no").stdout:
+def _head_stamp(tree: Path) -> tuple[tuple[int, int, int, int], ...]:
+    # A checkout and restoration leaves the same SHA, but rewrites HEAD and
+    # appends to its reflog. ctime also detects replacing or truncating those
+    # files back to their original contents.
+    stamps = []
+    try:
+        for path in (tree / ".git/HEAD", tree / ".git/logs/HEAD"):
+            info = path.stat()
+            stamps.append((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size))
+    except OSError as exc:
+        raise CheckoutChanged("the batch check's private HEAD or reflog is unavailable") from exc
+    return tuple(stamps)
+
+
+def _require_test_tree(tree: Path, head: str, stamp: tuple[tuple[int, int, int, int], ...]) -> None:
+    if _head_stamp(tree) != stamp or _head(tree) != head or _branch(tree) is not None:
+        raise CheckoutChanged(f"HEAD moved in the batch check's pinned checkout at {head[:12]}")
+    # Reject index flags Git would otherwise use to hide tracked changes.
+    tracked = _git(tree, "-c", "core.quotePath=true", "ls-files", "-v").stdout.splitlines()
+    if any(not entry.startswith("H ") for entry in tracked) or _git(
+        tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no"
+    ).stdout:
         raise CheckoutChanged(f"the batch check modified its pinned checkout at {head[:12]}")
 
 
@@ -739,6 +762,7 @@ async def _run(
     tree: Path,
     base: str,
     head: str,
+    stamp: tuple[tuple[int, int, int, int], ...],
     log_dir: Path,
     index: int,
     batch: str,
@@ -754,6 +778,7 @@ async def _run(
     result = await run_check(
         request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
     )
+    _require_test_tree(tree, head, stamp)
     if result.ok and _empty_check(result):
         result.refused = "the command supplied no positive evidence of executed checks"
     result.origin = "gate"
@@ -777,13 +802,13 @@ async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch
     """Run each check; (all results, the red ones)."""
     results, red = [], []
     with _pinned_checkout(engine.repo, head, log_dir) as tree:
-        _require_test_tree(tree, head)
+        stamp = _head_stamp(tree)
+        _require_test_tree(tree, head, stamp)
         for spec, config in checks:
             result = await _run(
-                engine, spec, config, tree=tree, base=base, head=head,
+                engine, spec, config, tree=tree, base=base, head=head, stamp=stamp,
                 log_dir=log_dir, index=counter[0], batch=batch, bead=bead,
             )
-            _require_test_tree(tree, head)
             counter[0] += 1
             results.append(result)
             if not result.ok:
