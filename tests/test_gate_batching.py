@@ -971,6 +971,19 @@ async def test_batch_refuses_head_that_moves_and_returns_inside_the_check(engine
     assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [pinned]
 
 
+@pytest.mark.parametrize("path", ["mypkg/a.py", "untracked.txt"])
+async def test_batch_refuses_check_that_leaves_its_checkout_dirty(engine, path):
+    repo = engine.repo
+    _recipe(repo, check=f"echo modified > {path} && test -s {path} && echo ALLOY_GATE_CHECKS=1")
+    _, pinned = _land(engine, "passing check with a side effect", {"mypkg/a.py": "A = 1\n"})
+
+    summary = await gate_batch.run_batch_gate(engine)
+
+    assert summary["result"] == "skipped" and "modified its pinned checkout" in summary["why"]
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [pinned]
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_batch_cannot_pass_from_a_pytest_collection_node_name(engine, wrapped):
     repo = engine.repo

@@ -851,14 +851,24 @@ def _head_stamp(tree: Path) -> tuple[tuple[int, int, int, int], ...]:
     return tuple(stamps)
 
 
-def _require_test_tree(tree: Path, head: str, stamp: tuple[tuple[int, int, int, int], ...]) -> None:
+def _require_test_tree(
+    tree: Path, head: str, tree_hash: str, stamp: tuple[tuple[int, int, int, int], ...]
+) -> None:
     if _head_stamp(tree) != stamp or _head(tree) != head or _branch(tree) is not None:
         raise CheckoutChanged(f"HEAD moved in the batch check's pinned checkout at {head[:12]}")
     # Reject index flags Git would otherwise use to hide tracked changes.
     tracked = _git(tree, "-c", "core.quotePath=true", "ls-files", "-v").stdout.splitlines()
-    if any(not entry.startswith("H ") for entry in tracked) or _git(
-        tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no"
-    ).stdout:
+    if (
+        any(not entry.startswith("H ") for entry in tracked)
+        or _git(tree, "rev-parse", "HEAD^{tree}").stdout.strip() != tree_hash
+        or _git(
+            tree, "-c", "core.fsmonitor=false", "status", "--porcelain",
+            "--untracked-files=all", "--ignore-submodules=none",
+        ).stdout
+        or _git(
+            tree, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", "HEAD", "--", check=False
+        ).returncode
+    ):
         raise CheckoutChanged(f"the batch check modified its pinned checkout at {head[:12]}")
 
 
@@ -870,6 +880,7 @@ async def _run(
     tree: Path,
     base: str,
     head: str,
+    tree_hash: str,
     stamp: tuple[tuple[int, int, int, int], ...],
     log_dir: Path,
     index: int,
@@ -895,7 +906,7 @@ async def _run(
     result = await run_check(
         request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
     )
-    _require_test_tree(tree, head, stamp)
+    _require_test_tree(tree, head, tree_hash, stamp)
     if result.ok and not _executed_checks(result, runner):
         result.refused = "the command supplied no positive evidence of executed checks"
     result.origin = "gate"
@@ -918,12 +929,13 @@ async def _run(
 async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch: str, bead: str, counter: list[int]):
     """Run each check; (all results, the red ones)."""
     results, red = [], []
+    tree_hash = _git(engine.repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
     with _pinned_checkout(engine.repo, head, log_dir) as tree:
         stamp = _head_stamp(tree)
-        _require_test_tree(tree, head, stamp)
+        _require_test_tree(tree, head, tree_hash, stamp)
         for spec, config in checks:
             result = await _run(
-                engine, spec, config, tree=tree, base=base, head=head, stamp=stamp,
+                engine, spec, config, tree=tree, base=base, head=head, tree_hash=tree_hash, stamp=stamp,
                 log_dir=log_dir, index=counter[0], batch=batch, bead=bead,
             )
             counter[0] += 1

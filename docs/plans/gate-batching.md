@@ -244,6 +244,13 @@ the safety nets close a group whose `here` bead lands late.
   Exit zero is required, together with a positive test summary or a project
   profile's `ALLOY_GATE_CHECKS=<count>` report. A custom `alloy_test_cmd` must
   emit that report as its last line after its checks complete.
+- **A check leaves the checkout dirty.** The private checkout must still be
+  on the pinned commit with the same tracked tree hash, an empty porcelain
+  status and no diff against HEAD after each check. The repository's own
+  tracked scripts, wrappers and test fixtures are trusted to exercise the
+  pinned content and report what ran. A fixture that swaps and restores
+  tracked bytes mid-run or a wrapper that fabricates results is outside
+  the batch gate's threat model.
 - **The recipe was removed after a crash.** Recovery uses the final
   checkpoint and the commit trailer to register and settle the landing.
   The pending batch still holds pushes until its recipe and checks are
