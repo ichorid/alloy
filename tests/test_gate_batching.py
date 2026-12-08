@@ -2357,3 +2357,17 @@ def test_wrapper_forms_with_dot_slash_and_several_profiles_can_batch(tmp_path):
     assert not ok("./scripts/run_tests.sh client-gates > out.txt")
     assert not ok("./scripts/run_tests.sh ../x")
     assert not ok("./scripts/other.sh unit")
+
+
+def test_repo_tag_check_script_can_batch_with_its_summary_line(tmp_path):
+    from alloy import gate_batch as gb
+    from alloy.config import CommandSpec
+
+    def ok(cmd):
+        return gb.can_batch(CommandSpec(cmd=cmd, purpose="p", timeout_minutes=5), repo=tmp_path)
+
+    assert ok("python3 scripts/check_repo_files_tags.py")
+    assert not ok("python3 scripts/check_repo_files_tags.py --fix")
+    assert not ok("python3 scripts/other.py")
+    assert gb._TAGCHECK_SUMMARY.fullmatch("check_repo_files_tags: 177 repo-files tests, all tagged")
+    assert not gb._TAGCHECK_SUMMARY.fullmatch("check_repo_files_tags: 0 repo-files tests, all tagged")

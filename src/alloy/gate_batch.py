@@ -942,6 +942,8 @@ def _batch_runner(command: str, trusted_command: str, *, repo: Path) -> str | No
         profile = r"[a-zA-Z0-9][a-zA-Z0-9_-]*"
         # One or more profile names, nothing else (no flags, paths or redirections).
         return "wrapper" if len(args) >= 2 and all(re.fullmatch(profile, arg) for arg in args[1:]) else None
+    if args in (["python3", _TAGCHECK_SCRIPT], ["python", _TAGCHECK_SCRIPT]):
+        return "tagcheck"  # one tracked repo guard with its own positive summary line
     if program == "pytest" or (program == "python" and args[1:3] == ["-m", "pytest"]):
         return "pytest" if _external_runner(program, repo) else None
     if command == trusted_command:
@@ -1059,6 +1061,8 @@ _NO_TESTS = re.compile(
     r"\b(?:no tests (?:ran|collected|to run)|no affected (?:client |server )?tests|no server test files)\b",
     re.IGNORECASE,
 )
+_TAGCHECK_SCRIPT = "scripts/check_repo_files_tags.py"
+_TAGCHECK_SUMMARY = re.compile(r"check_repo_files_tags: [1-9]\d* repo-files tests, all tagged")
 _CHECK_COUNT = re.compile(r"ALLOY_GATE_CHECKS=(\d+)")
 _PYTEST_COUNTS = r"\d+ (?:passed|failed|errors?|skipped|deselected|warnings?|xfailed|xpassed|reruns?)"
 _PYTEST_SUMMARY = re.compile(
@@ -1096,6 +1100,8 @@ def _executed_checks(result: CheckResult, runner: str) -> bool:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     if not result.ok or not lines or _NO_TESTS.search(output):
         return False
+    if runner == "tagcheck":
+        return _TAGCHECK_SUMMARY.fullmatch(lines[-1]) is not None
     if runner != "wrapper":
         return _summary_verdict(lines[-1], runner) is True
     # A project profile can run several suites and print cleanup logs after
@@ -1179,6 +1185,11 @@ async def _run(
         or _git(tree, "ls-files", "--error-unmatch", "--", "scripts/run_tests.sh", check=False).returncode
     ):
         raise MissingChecks("the batch profile requires a tracked scripts/run_tests.sh in the pinned checkout")
+    if runner == "tagcheck" and (
+        (tree / _TAGCHECK_SCRIPT).is_symlink()
+        or _git(tree, "ls-files", "--error-unmatch", "--", _TAGCHECK_SCRIPT, check=False).returncode
+    ):
+        raise MissingChecks("the batch tag check requires a tracked " + _TAGCHECK_SCRIPT + " in the pinned checkout")
     command = shlex.join(shlex.split(command))
     request = CheckRequest(command=command, purpose=spec.purpose or "batch gate", kind="regression")
     timeout_s = (spec.timeout_minutes or config.verification.max_command_timeout_minutes) * 60
