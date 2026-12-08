@@ -203,8 +203,10 @@ the safety nets close a group whose `here` bead lands late.
    The scheduler reports uncovered commits without a recoverable owner.
    Logs go to
    `<root>/logs/gate-batch-<id>/`. In the first pass, `ALLOY_GATE_BASE`
-   and `{base}` identify the parent of the oldest pending landing.
-   `ALLOY_GATE_HEAD` identifies the pinned checkout.
+   and `{base}` identify the last green tip. A first batch starts at the
+   parent of its oldest landing, or at the common base with verified source
+   history if the lane received a merge. `ALLOY_GATE_HEAD` identifies the
+   pinned checkout.
 4. **Green.** Every pending row goes to `green`, the bead metadata goes to
    `alloy_gate_state=green`, the lane's green ref moves to the tested SHA, and a
    `gate-batch` event (`result: green`) is written.
@@ -303,16 +305,21 @@ the safety nets close a group whose `here` bead lands late.
   groups, status row and holds are its own: a red group in a lane whose
   branch is not `main` holds only that lane's dispatch and stays on that
   lane's branch; `main` and the other lanes go on. Chains form only between
-  beads of one lane (rule 9 and the planner). Before the lane merges into
-  `main`: `alloy gate request --why "lane merge: <lane>"` on the lane's root,
-  wait for green, then `alloy gate pending --fail-if-pending --root <lane
-  root>` passes; the merge refuses otherwise (the same pre-push hook on the
-  merge push). A lane that rebases onto `main` rebases onto
+  beads of one lane (rule 9 and the planner). Before merging a lane with
+  pending landings into `main`, run `alloy gate request --why "lane merge: <lane>"`
+  on the lane's root and wait for green. For an empty batch, follow the
+  manual sequence under Known limitations and recovery. Confirm the
+  source tip with `alloy gate pending --fail-if-pending --root <lane-root>`
+  before merging. The pre-push hook also requires proof on the destination
+  tip after the merge. A lane that rebases onto `main` rebases onto
   `refs/alloy/gate-green` of the main lane instead, so it never picks up
   main's gate-pending commits. Each linked lane publishes a separate ref.
   `alloy gate pending --json` reports the ref under `green_ref`.
 - **Hand landings and manual commits** while a batch is pending are not
-  rows. They are tested by the next batch gate, because it runs on `HEAD`.
+  rows. When the history contains commits outside the pending rows, the
+  batch gate adds the manual gate's checks for the whole diff, including
+  checks from the pending landings' recipes. It requires all selected
+  checks to run successfully before publishing proof for `HEAD`.
   A failure introduced between recorded landings is left unattributed.
   Hand-landing during a batch is therefore discouraged; the manager can
   run `alloy gate run` (the batch gate now) first.
@@ -320,8 +327,8 @@ the safety nets close a group whose `here` bead lands late.
   run` tests `gate-green..HEAD` as a manual batch. This covers manual
   commits, successful per-bead gates, waived batches and merge commits.
   For a destination lane's first proof after a verified merge, the base
-  is the common ancestor of the tip's first parent and a verified source
-  commit in its history. The path diff selects landing checks from
+  is the common ancestor of a verified source commit and the destination's
+  first parent at integration. The path diff selects landing checks from
   batching-enabled recipes. If no path matches, the gate runs the configured
   landing checks from those recipes, so an unmatched or empty diff still
   needs positive execution evidence. A project with only affected-test
@@ -357,6 +364,35 @@ the safety nets close a group whose `here` bead lands late.
 Stop the lane scheduler with `alloy stop` before manual recovery. Run the
 commands with the affected lane's checkout and Alloy root.
 
+- **A destination merge needs a manual verification recipe.** A verified
+  source lane still needs a proof for the destination tip after merging.
+  For a pytest project, save this as
+  `.alloy/recipes/manual-verification.yaml` in the destination checkout.
+  For other runners, point `cmd` at a tracked full-suite profile such as
+  `scripts/run_tests.sh full`.
+  Keep the existing bead recipes and recipe assignments.
+
+  ```yaml
+  name: manual-verification
+  gate_batching: {enabled: true}
+  landing_gate:
+    - paths: ["**"]
+      checks:
+        - cmd: pytest -q
+          purpose: verify the merged tip
+  ```
+
+  From the destination checkout run
+  `alloy stop --root <destination-root> --why "verify lane merge"`,
+  wait for the scheduler to exit, then run
+  `alloy gate run --root <destination-root>` before pushing.
+- **A pre-merge request with zero open landings is dropped.** If the source
+  tip already has an exact proof, `alloy gate pending --fail-if-pending`
+  passes and the lane can merge. If the empty batch needs a new proof,
+  run `alloy stop --root <lane-root> --why "verify source tip before merge"`,
+  wait for the scheduler to exit, then run
+  `alloy gate run --root <lane-root>`. Confirm with
+  `alloy gate pending --fail-if-pending --root <lane-root>` before merging.
 - **Branch switch before the first binding.** A legacy batch can bind to a
   topic branch if it contains the pending commit and the old run never
   recorded its branch. The intended branch then has an empty ledger and
