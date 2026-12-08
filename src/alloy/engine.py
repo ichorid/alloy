@@ -607,6 +607,11 @@ class Engine:
         config = self.load_config(recipe_name)
         worktrees = WorktreeManager(repo=self.repo, root=self.paths.worktrees)
         if worktree is None:
+            if config.gate_batching.enabled:
+                try:
+                    gate_batch.require_landing_branch(self.store, self.repo)
+                except gate_batch.CheckoutChanged as exc:
+                    raise EngineError(str(exc)) from exc
             # Every bead runs directly in the primary checkout, on whatever
             # branch is already checked out there -- no isolated worktree, no
             # separate bead branch.
@@ -1011,6 +1016,14 @@ class Engine:
             self.store.mark_resumed(run_id)
             log.info("%s: run %s resumed (%s)", bead.id, run_id, recipe_name)
 
+    def _commit_landing(self, ctx: RunContext, bead: Bead, run_id: str, pending: dict[str, Any] | None) -> str | None:
+        if pending:
+            gate_batch.require_landing_branch(self.store, self.repo)
+            if sha := gate_batch.committed_landing(self.repo, ctx.worktree.base_commit, run_id):
+                return sha
+        message = gate_batch.commit_message(bead, pending, run_id=run_id)
+        return ctx.worktrees.commit_wip(ctx.worktree, message)
+
     def _settle(
         self,
         ctx: RunContext,
@@ -1084,12 +1097,7 @@ class Engine:
                     "checks": [],
                 }
             try:
-                commit_sha = (
-                    gate_batch.committed_landing(self.repo, ctx.worktree.base_commit, run_id) if gate_pending else None
-                )
-                if not commit_sha:
-                    message = gate_batch.commit_message(bead, gate_pending, run_id=run_id)
-                    commit_sha = ctx.worktrees.commit_wip(ctx.worktree, message)
+                commit_sha = self._commit_landing(ctx, bead, run_id, gate_pending)
             except Exception as exc:
                 log.exception("%s: run %s verified done but commit_wip failed", bead.id, run_id)
                 settled = self.store.finish_run(

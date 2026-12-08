@@ -640,6 +640,15 @@ def _ref_commit(repo: Path, ref: str | None) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def require_landing_branch(store, repo: Path) -> None:
+    current = _symbolic_ref(repo, "HEAD")
+    branch = _symbolic_ref(repo, _branch_binding(green_ref(repo, store.path.parent)))
+    if branch and current != branch:
+        raise CheckoutChanged(f"batch landing requires HEAD on its landing branch {branch}")
+    if not current or not current.startswith("refs/heads/"):
+        raise CheckoutChanged("batch landing requires HEAD on a local branch")
+
+
 def _bind_lane_branch(conn, repo: Path, ref: str, *, initial: str | None = None) -> str | None:
     binding = _branch_binding(ref)
     if branch := _symbolic_ref(repo, binding):

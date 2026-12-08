@@ -1819,3 +1819,27 @@ async def test_batch_refuses_incomparable_landings_even_if_both_reach_head(engin
     assert result["result"] == "skipped" and "ancestry chain" in result["why"], result
     assert _git(repo, "for-each-ref", gate_batch.GREEN_REF, gate_batch.VERIFIED_REFS) == ""
     assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [main, topic]
+
+
+@pytest.mark.parametrize("red", [False, True])
+async def test_direct_batch_run_refuses_a_checkout_outside_its_bound_branch(engine, fake_harnesses, monkeypatch, red):
+    from alloy.engine import EngineError
+
+    repo = engine.repo
+    _recipe(repo)
+    culprit, _ = _land(engine, "bind the lane", {"mypkg/a.py": "BROKEN = 1\n" if red else "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == ("red" if red else "green")
+    config = replace(_batched_fast_track(["mypkg/**"]), graph="fast-track")
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    bead = culprit if red else bd_create(repo, "wrong branch", alloy_recipe="batchy")
+    before = gate_batch.open_rows(engine.store, repo)
+    _git(repo, "switch", "-qc", "topic")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(EngineError, match="landing branch refs/heads/main"):
+        await engine.run(bead)
+
+    assert engine.beads.show(bead).status == "open"
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert gate_batch.open_rows(engine.store, repo) == before
