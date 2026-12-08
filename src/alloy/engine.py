@@ -335,6 +335,8 @@ class Engine:
                 raise EngineError(f"run for {bead_id} already finished ({record['status']})")
         self._refuse_if_any_live(bead_id)
         bead = self.beads.show(bead_id)
+        if record["status"] == RUN_RUNNING and (landed := self._settle_recorded_landing(bead, record)):
+            return landed
         pending = has_pending_interrupt(self.paths.workflows_db, record["thread_id"])
         if record.get("retry_at"):
             self.store.update_run(record["run_id"], retry_at=None)

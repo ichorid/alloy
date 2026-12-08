@@ -1554,6 +1554,42 @@ async def test_startup_reports_an_unregistered_commit_without_an_owner(engine, c
     assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
 
 
+async def test_resume_settles_a_commit_after_its_recipe_was_removed(engine, fake_harnesses, monkeypatch):
+    from alloy.store import RUN_DONE
+
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    bead = bd_create(repo, "about to land", alloy_recipe="batchy")
+    config = replace(_batched_fast_track(["mypkg/**"]), graph="fast-track")
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+
+    def interrupt_before_row(*args, **kwargs):
+        raise OSError("crash before recording the landing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "load_config", lambda name: config)
+        patch.setattr(engine, "_record_gate_landing", interrupt_before_row)
+        with pytest.raises(OSError, match="before recording"):
+            await engine.run(bead)
+    run = store.latest_run_for_bead(bead)
+    head = _git(repo, "rev-parse", "HEAD")
+    recipe = repo / ".alloy/recipes/batchy.yaml"
+    original = recipe.read_text()
+    recipe.unlink()
+
+    assert (await engine.resume(bead)).outcome == "done"
+    settled = store.get_run(run["run_id"])
+    assert (settled["status"], settled["committed_sha"]) == (RUN_DONE, head)
+    assert engine.beads.show(bead).status == "closed"
+    [landing] = gate_batch.open_rows(store, repo)
+    assert (landing["sha"], landing["batch_size"]) == (head, config.gate_batching.group_cap)
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+    recipe.write_text(original)
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
 async def test_red_hold_rechecks_a_culprit_repaired_with_an_unbatched_recipe(engine, fake_harnesses, monkeypatch):
     _recipe(engine.repo)
     culprit, broken = _land(engine, "broken", {"mypkg/__init__.py": "BROKEN = 1\n"})
