@@ -1683,6 +1683,27 @@ async def test_due_gate_failure_keeps_the_cap_closed(engine, monkeypatch):
     assert await scheduler.tick() is False
 
 
+async def test_direct_run_at_the_batch_cap_runs_its_own_gate(engine, fake_harnesses, monkeypatch):
+    repo, store = engine.repo, engine.store
+    _recipe(repo, batch_size=1)
+    _, first = _land(engine, "fills the batch", {"mypkg/a.py": "A = 1\n"})
+    config = replace(_batched_fast_track(["mypkg/**"], batch_size=1), graph="fast-track")
+    monkeypatch.setattr(engine, "load_config", lambda name: config)
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    bead = bd_create(repo, "second landing", alloy_recipe="batchy")
+
+    result = await engine.run(bead)
+
+    assert result.outcome == "done"
+    assert "Alloy-Gate: pending" not in _git(repo, "log", "-1", "--format=%B")
+    with store.connect() as conn:
+        checks = conn.execute(
+            "SELECT outcome FROM check_runs WHERE run_id = ? AND stage = 'landing-gate'", (result.run_id,)
+        ).fetchall()
+    assert [row["outcome"] for row in checks] == ["pass"]
+    assert [row["sha"] for row in gate_batch.open_rows(store, repo)] == [first]
+
+
 @pytest.mark.parametrize("verdict", ["red", "skipped"])
 def test_gate_run_exits_nonzero_unless_green(engine, verdict):
     _recipe(engine.repo)

@@ -133,7 +133,8 @@ packages, p_fail, estimated own-gate seconds, group size).
    - an explicit request (`alloy gate request --why "push: ..."`, before a
      push or a lane merge);
    - the group reached its cap (`max_group`; `batch_size` in count mode),
-     a safety net for landings recorded without a decision;
+     a safety net for landings recorded without a decision. A direct run
+     at the cap runs its own landing gate;
    - nothing is dispatchable (the queue is empty);
    - a red group's culprit landed again or closed after being reopened.
 4. **Green.** Every row goes green, `refs/alloy/gate-green` moves, a pending

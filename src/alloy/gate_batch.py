@@ -340,6 +340,10 @@ def defer_reason(
         return False, "the gate batch is red: every landing runs its own gate until it is green"
     if any(not can_batch(check, trusted_command, repo=repo) for check in selected):
         return False, "a selected command must run its own gate"
+    rows = open_rows(store, repo)
+    cap = min([spec.group_cap, *(row["batch_size"] for row in rows)])
+    if len(rows) >= cap:
+        return False, f"the gate batch is at its group cap ({cap}); this landing runs its own gate"
     return True, f"deferred to the batch gate ({len(selected)} check(s))"
 
 
