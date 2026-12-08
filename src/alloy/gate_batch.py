@@ -41,6 +41,7 @@ import subprocess
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cmp_to_key
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Iterable, Iterator
@@ -1047,6 +1048,37 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
         return {"result": "skipped", "why": str(exc)}
 
 
+def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> tuple[list[dict[str, Any]], str]:
+    for row in rows:
+        sha = row["sha"]
+        if _ref_commit(repo, sha) != sha or not _is_ancestor(repo, sha, head):
+            raise CheckoutChanged(f"pending landings are missing from HEAD: {sha[:12]}")
+        run = store.get_run(row["run_id"])
+        if run and (recorded_base := run["base_commit"]):
+            if recorded_base == sha or _ref_commit(repo, recorded_base) != recorded_base or not _is_ancestor(
+                repo, recorded_base, sha
+            ):
+                raise CheckoutChanged(f"pending landing {sha[:12]} does not descend from its recorded base")
+
+    def compare(left, right) -> int:
+        a, b = left["sha"], right["sha"]
+        if a == b:
+            return 0
+        if _is_ancestor(repo, a, b):
+            return -1
+        if _is_ancestor(repo, b, a):
+            return 1
+        raise CheckoutChanged(f"pending landings {a[:12]} and {b[:12]} do not form an ancestry chain")
+
+    # A recovered landing can be recorded after its descendants.
+    ordered = sorted(rows, key=cmp_to_key(compare))
+    oldest = ordered[0]["sha"]
+    base = _ref_commit(repo, f"{oldest}^")
+    if base is None:
+        raise CheckoutChanged(f"cannot identify the parent of pending landing {oldest[:12]}")
+    return ordered, base
+
+
 async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     store, repo = engine.store, engine.repo
     if any(run["status"] in (RUN_RUNNING, RUN_CLAIMING) and pid_alive(run["pid"]) for run in store.active_runs(repo)):
@@ -1065,9 +1097,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     if branch is None:
         raise CheckoutChanged(f"cannot identify the landing branch for {ref}")
     _require_checkout(engine, head, branch)
-    missing = [row["sha"][:12] for row in rows if not _is_ancestor(repo, row["sha"], head)]
-    if missing:
-        return {"result": "skipped", "why": f"pending landings are missing from HEAD: {', '.join(missing)}"}
+    rows, base = _batch_history(store, repo, rows, head)
     known = {row["sha"] for row in rows}
     uncovered = [row["sha"][:12] for row in _unverified_trailers(repo, head) if row["sha"] not in known]
     if uncovered:
@@ -1075,7 +1105,6 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     checks = _selected(engine, rows)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
-    base = _git(repo, "rev-parse", f"{rows[0]['sha']}^").stdout.strip()
     newest = rows[-1]["bead_id"]
     counter = [0]
     log.info("%s: batch gate over %d landing(s), %d check(s) (%s)", batch, len(rows), len(checks), reason)
@@ -1183,7 +1212,7 @@ async def _bisect(
         repo,
         RED,
         culprit=culprit["bead_id"],
-        red_after_id=rows[-1]["id"],
+        red_after_id=max(row["id"] for row in rows),
         detail=detail,
         red_landing_id=culprit["id"],
     )

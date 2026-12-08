@@ -1750,3 +1750,72 @@ async def test_failed_landing_insert_leaves_the_run_adoptable(engine, fake_harne
     assert (await engine.run(bead)).outcome == "done"
     [landing] = gate_batch.open_rows(engine.store, engine.repo)
     assert landing["sha"] == _git(engine.repo, "rev-parse", "HEAD") == sha
+
+
+async def test_batch_base_covers_a_landing_recovered_out_of_order(engine, fake_harnesses, monkeypatch):
+    repo, store = engine.repo, engine.store
+    _recipe(repo, batch_size=1, check=r"""
+set -eu
+files=$(git diff --name-only "$ALLOY_GATE_BASE" "$ALLOY_GATE_HEAD" -- mypkg)
+count=0
+for file in $files; do
+    echo "checking $file"
+    if grep -q BROKEN "$file"; then
+        echo 'FAILED test_pkg.py::test_clean'
+        exit 1
+    fi
+    count=$((count + 1))
+done
+echo "ALLOY_GATE_CHECKS=$count"
+""")
+    first = bd_create(repo, "first landing", alloy_recipe="batchy")
+    second = bd_create(repo, "second landing", alloy_recipe="batchy")
+    config = replace(_batched_fast_track(["mypkg/**"], batch_size=1), graph="fast-track")
+
+    def fail_insert(*args, **kwargs):
+        raise OSError("crash before inserting row")
+
+    fake_harnesses.configure({"implement": [
+        run_check_entry(PROBE, write=[{"path": "mypkg/first.py", "content": "BROKEN = 1\n"}]),
+        done_entry(reason="verified"),
+    ]})
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "load_config", lambda name: config)
+        with monkeypatch.context() as interrupt:
+            interrupt.setattr(engine, "_record_gate_landing", fail_insert)
+            with pytest.raises(OSError, match="crash before inserting row"):
+                await engine.run(first)
+        first_sha = _git(repo, "rev-parse", "HEAD")
+        fake_harnesses.configure({"implement": [
+            run_check_entry(PROBE, write=[{"path": "mypkg/second.py", "content": "SECOND = 1\n"}]),
+            done_entry(reason="verified"),
+        ]})
+        fake_harnesses.reset_calls()
+        assert (await engine.run(second)).outcome == "done"
+        second_sha = _git(repo, "rev-parse", "HEAD")
+        assert (await engine.resume(first)).outcome == "done"
+
+    assert [row["sha"] for row in gate_batch.open_rows(store, repo)] == [second_sha, first_sha]
+    result = await gate_batch.run_batch_gate(engine)
+    assert result["result"] in ("red", "red-unattributed"), result
+    assert "checking mypkg/first.py" in "\n".join(
+        path.read_text() for path in (engine.paths.logs / result["batch"]).rglob("*.log")
+    )
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF, gate_batch.VERIFIED_REFS) == ""
+    assert _gate_cli(engine, "pending", "--ref", second_sha, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+
+async def test_batch_refuses_incomparable_landings_even_if_both_reach_head(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _git(repo, "branch", "topic")
+    _, main = _land(engine, "first side", {"mypkg/a.py": "A = 1\n"})
+    _git(repo, "switch", "-q", "topic")
+    _, topic = _land(engine, "second side", {"mypkg/b.py": "B = 1\n"})
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "topic")
+
+    result = await gate_batch.run_batch_gate(engine)
+    assert result["result"] == "skipped" and "ancestry chain" in result["why"], result
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF, gate_batch.VERIFIED_REFS) == ""
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [main, topic]
