@@ -46,6 +46,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Iterable, Iterator
 
+import yaml
+
 from alloy import beads as bd
 from alloy import check_stats
 from alloy.config import CommandSpec, ConfigError, RecipeConfig, discover_recipes
@@ -884,6 +886,13 @@ def _require_batch_commands(engine, bead_id: str, specs: list[CommandSpec]) -> N
             raise MissingChecks(f"{bead_id}: command is ineligible for a batch gate: {spec.cmd}")
 
 
+def _load_gate_recipe(engine, name: str) -> RecipeConfig:
+    try:
+        return engine.load_config(name)
+    except (ConfigError, OSError, yaml.YAMLError) as exc:
+        raise MissingChecks(f"cannot determine batch checks from recipe {name}: {exc}") from exc
+
+
 def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, RecipeConfig]]:
     from alloy.recipes.landing_gate import gate_checks
 
@@ -897,7 +906,7 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
         if not name:
             raise MissingChecks(f"{row['bead_id']}: the landing has no gate recipe")
         if name not in configs:
-            configs[name] = engine.load_config(name)
+            configs[name] = _load_gate_recipe(engine, name)
         config = configs[name]
         specs = gate_checks(config.landing_gate, row["paths"])
         if expected is not None:
@@ -914,15 +923,22 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
     return list(selected.values())
 
 
-def _manual_checks(engine, base: str, head: str) -> list[tuple[CommandSpec, RecipeConfig]]:
+def _manual_checks(
+    engine, base: str, head: str, *, landing_recipes: Iterable[str] = (),
+) -> list[tuple[CommandSpec, RecipeConfig]]:
     from alloy.recipes.landing_gate import gate_checks
 
-    paths = _git(engine.repo, "diff", "--name-only", "--no-renames", "-z", base, head, "--").stdout.split("\0")[:-1]
+    diff = _git(engine.repo, "diff", "--name-only", "--no-renames", "-z", base, head, "--", check=False)
+    if diff.returncode:
+        raise MissingChecks(f"cannot determine the whole batch diff: {diff.stderr.strip()}")
+    paths = diff.stdout.split("\0")[:-1]
     matching: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
     fallback: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
-    for name in discover_recipes(engine.paths.shared_root, engine.repo):
-        config = engine.load_config(name)
-        if not config.gate_batching.enabled:
+    recipes = discover_recipes(engine.paths.shared_root, engine.repo)
+    landing_recipes = set(landing_recipes)
+    for name in dict.fromkeys([*recipes, *sorted(landing_recipes)]):
+        config = _load_gate_recipe(engine, name)
+        if not config.gate_batching.enabled and name not in landing_recipes:
             continue
         for spec in gate_checks(config.landing_gate, paths):
             matching.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
@@ -936,6 +952,25 @@ def _manual_checks(engine, base: str, head: str) -> list[tuple[CommandSpec, Reci
         if not can_batch(spec, repo=engine.repo):
             raise MissingChecks(f"command is ineligible for a manual batch gate: {spec.cmd}")
     return list(checks.values())
+
+
+def _batch_checks(engine, rows, known: set[str], base: str, head: str) -> list[tuple[CommandSpec, RecipeConfig]]:
+    if not rows:
+        return _manual_checks(engine, base, head)
+    checks = _selected(engine, rows)
+    history = _git(engine.repo, "rev-list", f"{base}..{head}", check=False)
+    if history.returncode:
+        raise MissingChecks(f"cannot determine which commits the batch covers: {history.stderr.strip()}")
+    if set(history.stdout.splitlines()) <= known:
+        return checks
+
+    # The ledger covers only its own commits. Select direct-landing checks
+    # against the same whole diff the batch commands will see.
+    selected = {(spec.cmd, config.gate_batching.base_env): (spec, config) for spec, config in checks}
+    landing_recipes = {row["recipe"] for row in rows if row["recipe"]}
+    for spec, config in _manual_checks(engine, base, head, landing_recipes=landing_recipes):
+        selected.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
+    return list(selected.values())
 
 
 _NO_TESTS = re.compile(
@@ -1152,19 +1187,31 @@ def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> 
     return ordered, base
 
 
+def _first_batch_base(repo: Path, landing_base: str, verified_base: str | None) -> str:
+    if verified_base is None:
+        return landing_base
+    # Include source history a manual gate would check as well as the first landing's diff.
+    common = _git(repo, "merge-base", landing_base, verified_base, check=False)
+    if common.returncode:
+        raise MissingChecks("cannot determine a common base for the pending landings and verified source history")
+    return common.stdout.strip()
+
+
 def _verified_merge_base(repo: Path, head: str) -> str | None:
-    # A destination lane can need its first proof immediately after a merge.
-    # Compare against where its first parent and the verified history meet.
+    # A destination lane may receive more commits before its first proof.
+    # Find when the verified history first entered its first-parent chain.
     proofs = _git(
         repo, "for-each-ref", f"--merged={head}", "--sort=-committerdate",
         "--format=%(refname) %(objectname)", VERIFIED_REFS,
     ).stdout.splitlines()
-    parent = _ref_commit(repo, f"{head}^1")
-    if parent is None:
-        return None
     for line in proofs:
         name, sha = line.split()
         if _proof_on_landing_branch(repo, name, sha, allow_deleted=True):
+            descendants = _git(repo, "rev-list", "--first-parent", "--ancestry-path", "--reverse", f"{sha}..{head}")
+            integration = descendants.stdout.partition("\n")[0] or head
+            parent = _ref_commit(repo, f"{integration}^1")
+            if parent is None:
+                continue
             base = _git(repo, "merge-base", parent, sha, check=False)
             if base.returncode == 0:
                 return base.stdout.strip()
@@ -1194,7 +1241,8 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     head = _head(repo)
     ref = green_ref(repo, engine.paths.root)
     green = _ref_commit(repo, ref)
-    base = green or (_verified_merge_base(repo, head) if not rows else None)
+    verified_base = None if green else _verified_merge_base(repo, head)
+    base = green or verified_base
     if not rows and (base is None or base == head):
         return {"result": "skipped", "why": "no pending landings"}
     current = _symbolic_ref(repo, "HEAD")
@@ -1203,7 +1251,8 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     if green:
         _require_green_ancestry(repo, ref, head, green)
     if rows:
-        rows, base = _batch_history(store, repo, rows, head)
+        rows, landing_base = _batch_history(store, repo, rows, head)
+        base = green or _first_batch_base(repo, landing_base, verified_base)
     if branch is None:
         with _conn(store) as conn:
             branch = _bind_lane_branch(conn, repo, ref, initial=current, legacy=current)
@@ -1216,7 +1265,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     ]
     if uncovered:
         return {"result": "skipped", "why": f"HEAD has unverified landings outside this batch: {', '.join(uncovered)}"}
-    checks = _selected(engine, rows) if rows else _manual_checks(engine, base, head)
+    checks = _batch_checks(engine, rows, known, base, head)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
     newest = rows[-1]["bead_id"] if rows else None

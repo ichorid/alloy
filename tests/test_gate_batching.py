@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
+import yaml
 from conftest import bd_create
 from support import make_bead, make_harness
 from test_fast_track import done_entry, run_check_entry
@@ -32,6 +36,7 @@ from alloy.store import Store
 
 BUILTIN_TDD_LOOP = BUILTIN_RECIPE_DIR / "tdd-loop.yaml"
 BATCH_CHECK = "scripts/run_tests.sh unit"
+DOCS_CHECK = "scripts/run_tests.sh docs"
 BROKEN_CHECK = (
     "if grep -rq BROKEN mypkg; then echo 'FAILED test_pkg.py::test_clean'; echo '1 failed'; exit 1; fi; "
     "echo 'test_pkg.py::test_clean PASSED'; echo ALLOY_GATE_CHECKS=1"
@@ -1999,6 +2004,115 @@ async def test_manual_gate_uses_last_green_as_base_and_keeps_proof_on_red(engine
     _git(repo, "commit", "-qam", "repair the manual commit")
     assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
     assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
+def _docs_gate(repo, *, command=DOCS_CHECK):
+    _recipe(repo, check=BATCH_CHECK, raw=True)
+    _profile(
+        repo,
+        'case "$1" in\n'
+        f'  unit) {BROKEN_CHECK} ;;\n'
+        '  docs) test "$(git diff --name-only "$ALLOY_GATE_BASE" HEAD -- handbook)" = handbook/release.txt || exit 2; '
+        'if grep -q BROKEN handbook/release.txt; then echo "docs test failed"; exit 1; fi; '
+        'echo ALLOY_GATE_CHECKS=1 ;;\n'
+        '  *) exit 2 ;;\n'
+        'esac',
+    )
+    recipe = repo / ".alloy/recipes/batchy.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    config["landing_gate"].append({"paths": ["handbook/**"], "checks": [{"cmd": command, "purpose": "docs suite"}]})
+    recipe.write_text(yaml.safe_dump(config))
+
+
+def _commit_broken_docs(repo):
+    (repo / "handbook").mkdir()
+    (repo / "handbook/release.txt").write_text("BROKEN\n")
+    _git(repo, "add", "handbook/release.txt")
+    _git(repo, "commit", "-qm", "break the docs gate")
+
+
+@pytest.mark.parametrize("manual_commit", ["before", "after", "empty queue"])
+def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, tmp_path, monkeypatch, manual_commit):
+    repo = engine.repo
+    _docs_gate(repo)
+    _, green = _land(engine, "establish green", {"mypkg/seed.py": "SEED = 1\n"})
+    assert _gate_cli(engine, "run").exit_code == 0
+    remote = tmp_path / "remote.git"
+    _git(repo, "init", "--bare", "-q", str(remote))
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    source = Path(__file__).resolve().parents[1]
+    shutil.copy2(source / "scripts/pre-push-gate-pending", hooks / "pre-push")
+    _git(repo, "config", "core.hooksPath", str(hooks))
+    wrapper = tmp_path / "alloy"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m alloy.cli "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("ALLOY", str(wrapper))
+    monkeypatch.setenv("ALLOY_ROOT", str(engine.paths.root))
+    monkeypatch.setenv("PYTHONPATH", str(source / "src"))
+    _git(repo, "push", str(remote), "HEAD:main")
+
+    if manual_commit == "before":
+        _commit_broken_docs(repo)
+    if manual_commit != "empty queue":
+        _land(engine, "pending code bead", {"mypkg/feature.py": "FEATURE = 1\n"})
+    if manual_commit != "before":
+        _commit_broken_docs(repo)
+
+    verdict = _gate_cli(engine, "run", "--json")
+    assert verdict.exit_code == 1 and json.loads(verdict.stdout)["result"] == "red-unattributed", verdict.output
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+    pushed = subprocess.run(["git", "push", str(remote), "HEAD:main"], cwd=repo, capture_output=True, text=True)
+    assert pushed.returncode != 0
+    expected = "no batch gate proof" if manual_commit == "empty queue" else "unverified landing"
+    assert expected in pushed.stdout + pushed.stderr
+    assert _git(remote, "rev-parse", "main") == green
+
+    (repo / "handbook/release.txt").write_text("FIXED\n")
+    if manual_commit == "after":
+        # A reverted path drops out of the whole diff, but its deferred check is still owed.
+        (repo / "mypkg/feature.py").unlink()
+    _git(repo, "commit", "-qam", "repair docs and drop superseded changes")
+    verdict = _gate_cli(engine, "run", "--json")
+    assert verdict.exit_code == 0, verdict.output
+    assert json.loads(verdict.stdout)["checks"] == (1 if manual_commit == "empty queue" else 2)
+    _git(repo, "push", str(remote), "HEAD:main")
+    assert _git(remote, "rev-parse", "main") == _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("with_landing", [False, True])
+def test_first_batch_covers_a_preceding_verified_lane_merge(engine, tmp_path, with_landing):
+    repo = engine.repo
+    _docs_gate(repo)
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(trial.repo, check=BATCH_CHECK, raw=True)
+    _commit_broken_docs(trial.repo)
+    _land(trial, "source code bead", {"mypkg/source.py": "SOURCE = 1\n"})
+    assert _gate_cli(trial, "run").exit_code == 0
+    _git(repo, "merge", "--no-ff", "-qm", "merge verified lane", "trial")
+    _git(repo, "commit", "--allow-empty", "-qm", "follow-up after the merge")
+    if with_landing:
+        _land(engine, "first destination bead", {"mypkg/feature.py": "FEATURE = 1\n"})
+
+    verdict = _gate_cli(engine, "run", "--json")
+    assert verdict.exit_code == 1 and json.loads(verdict.stdout)["result"] == "red-unattributed", verdict.output
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+
+def test_mixed_batch_refuses_a_required_check_it_cannot_run(engine):
+    repo = engine.repo
+    _docs_gate(repo, command="sh verify-docs.sh")
+    _, green = _land(engine, "establish green", {"mypkg/seed.py": "SEED = 1\n"})
+    assert _gate_cli(engine, "run").exit_code == 0
+    _commit_broken_docs(repo)
+    bead, _ = _land(engine, "pending code bead", {"mypkg/feature.py": "FEATURE = 1\n"})
+
+    verdict = _gate_cli(engine, "run", "--json")
+    payload = json.loads(verdict.stdout)
+    assert verdict.exit_code == 1 and payload["result"] == "skipped", verdict.output
+    assert "ineligible" in payload["why"] and "sh verify-docs.sh" in payload["why"]
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+    assert [row["bead_id"] for row in gate_batch.open_rows(engine.store, repo)] == [bead]
 
 
 async def test_manual_gate_refuses_to_cover_an_unregistered_landing(engine):
