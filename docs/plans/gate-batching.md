@@ -284,8 +284,8 @@ the safety nets close a group whose `here` bead lands late.
   publish unverified commits. `alloy gate pending --ref <ref>
   --fail-if-pending` exits 3 when any pending or red landing is reachable
   from `<ref>`. The guard checks the ledger and Git commit trailers, using
-  exact landing proofs published by each lane. The pushed tip must contain
-  the commit that passed verification. A push recipe lists it as
+  landing proofs published by each lane. Once a batch proof is in the
+  pushed history, the tip needs its own proof. A push recipe lists the guard as
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
   hook template that runs it. To push everything, the manager runs
   `alloy gate request --why "push: ..."`; the scheduler runs the group gate
@@ -294,8 +294,8 @@ the safety nets close a group whose `here` bead lands late.
   For the main lane, the last verified ref is `refs/alloy/gate-green`:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.
   Alloy binds each green ref to the branch where the lane lands. The batch
-  gate runs on that branch, and the push guard rejects a green ref whose
-  commit is no longer reachable from its landing branch.
+  gate runs on that branch, and the push guard only accepts proofs
+  whose commits are still reachable from their landing branches.
 - **Lanes.** Each lane has its own checkout, `--root` and `alloy.db`, so its
   groups, status row and holds are its own: a red group in a lane whose
   branch is not `main` holds only that lane's dispatch and stays on that

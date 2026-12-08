@@ -1878,3 +1878,28 @@ async def test_requested_red_gate_waits_for_orphaned_culprit_repair(engine, monk
     assert await scheduler.tick() is True
     assert gate_batch.status(store, repo)["state"] == "idle"
     assert not gate_batch.open_rows(store, repo)
+
+
+async def test_push_guard_requires_proof_for_the_exact_pushed_tip(engine):
+    repo = engine.repo
+    _recipe(repo)
+    earlier = _git(repo, "rev-parse", "HEAD")
+    _, landing = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _gate_cli(engine, "pending", "--ref", landing, "--fail-if-pending").exit_code == 0
+    _git(repo, "switch", "-qc", "recovery-copy")
+    _git(repo, "commit", "--allow-empty", "-qm", "descendant without an exact proof")
+    descendant = _git(repo, "rev-parse", "HEAD")
+    assert _gate_cli(engine, "pending", "--ref", descendant, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+    _git(repo, "branch", "-f", "main", earlier)
+    for sha in (landing, descendant):
+        assert _gate_cli(engine, "pending", "--ref", sha, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--ff-only", str(descendant))
+    _, next_landing = _land(engine, "next verified landing", {"mypkg/b.py": "B = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _gate_cli(engine, "pending", "--ref", next_landing, "--fail-if-pending").exit_code == 0
+    assert _gate_cli(engine, "pending", "--ref", landing, "--fail-if-pending").exit_code == 0
+    assert _gate_cli(engine, "pending", "--ref", descendant, "--fail-if-pending").exit_code == EXIT_GATE_PENDING

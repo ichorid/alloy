@@ -676,7 +676,30 @@ def _publish_refs(repo: Path, updates: dict[str, str], *, branch_tip: tuple[str,
     _git(repo, "update-ref", "--stdin", data=commands)
 
 
-def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
+def _proof_on_landing_branch(repo: Path, name: str, sha: str) -> bool:
+    lane, sep, _ = name.removeprefix(f"{VERIFIED_REFS}/").partition("/")
+    if not sep:
+        return False
+    branch = _symbolic_ref(repo, f"{LANE_BRANCH_REFS}/{lane}")
+    branch_tip = _ref_commit(repo, branch)
+    return bool(branch and branch.startswith("refs/heads/") and branch_tip and _is_ancestor(repo, sha, branch_tip))
+
+
+def _require_exact_push_proof(repo: Path, tip: str) -> None:
+    refs = _git(
+        repo, "for-each-ref", f"--merged={tip}", "--format=%(refname) %(objectname)",
+        GREEN_REF, LANE_GREEN_REFS, VERIFIED_REFS,
+    ).stdout.splitlines()
+    for line in refs:
+        name, sha = line.split()
+        if sha == tip and name.startswith(f"{VERIFIED_REFS}/") and _proof_on_landing_branch(repo, name, sha):
+            return
+    # A proof pins the checked tree. It cannot cover a commit after it.
+    if refs:
+        raise CheckoutChanged(f"no batch gate proof on its landing branch covers pushed tip {tip[:12]}")
+
+
+def _unverified_trailers(repo: Path, tip: str, *, validate_branches: bool = False) -> Iterator[dict[str, Any]]:
     # Inspect the pushed history itself, including commits made in other
     # worktrees and commits that never made it into a ledger.
     fmt = "--format=%H%x00%s%x00%ct%x00%(trailers:key=Alloy-Gate,valueonly,separator=%x2C)"
@@ -695,8 +718,14 @@ def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
         landing = name.rsplit("/", 1)[-1]
         # A pushed prefix can contain the broken landing and omit the fix.
         # Both endpoints of the proof must be in the history being published.
-        if landing in pending and _is_ancestor(repo, landing, proof) and _is_ancestor(repo, proof, tip):
-            covered.add(landing)
+        if landing not in pending or not _is_ancestor(repo, landing, proof) or not _is_ancestor(repo, proof, tip):
+            continue
+        if (
+            validate_branches and name.startswith(f"{VERIFIED_REFS}/")
+            and not _proof_on_landing_branch(repo, name, proof)
+        ):
+            continue
+        covered.add(landing)
     for sha, (subject, timestamp) in pending.items():
         if sha in covered:
             continue
@@ -768,20 +797,11 @@ def pending_reachable(store, repo: Path, ref: str = "HEAD", *, verify_green_ref:
     """Open (pending or red) landings whose commit is reachable from `ref`:
     the commits a push of `ref` would publish unverified."""
     tip = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
-    if verify_green_ref:
-        # A Git pre-push hook receives object IDs as well as ref names. Check
-        # matching green refs even when pushed by SHA or from another lane.
-        green_refs = _git(
-            repo, "for-each-ref", f"--points-at={tip}", "--format=%(refname)", GREEN_REF, LANE_GREEN_REFS
-        ).stdout.splitlines()
-        for green in green_refs:
-            branch = _symbolic_ref(repo, _branch_binding(green))
-            branch_tip = _ref_commit(repo, branch)
-            if not branch_tip or not _is_ancestor(repo, tip, branch_tip):
-                raise CheckoutChanged(f"{green} is outside its landing branch ({branch or 'unknown branch'})")
     rows = {row["sha"]: row for row in open_rows(store, repo) if _is_ancestor(repo, row["sha"], tip)}
-    for row in _unverified_trailers(repo, tip):
+    for row in _unverified_trailers(repo, tip, validate_branches=verify_green_ref):
         rows.setdefault(row["sha"], row)
+    if verify_green_ref and not rows:
+        _require_exact_push_proof(repo, tip)
     return list(rows.values())
 
 
