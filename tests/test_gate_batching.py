@@ -1387,31 +1387,42 @@ async def test_due_gate_does_not_prevent_settlement_of_its_orphaned_landing(
 
 
 @pytest.mark.parametrize("startup", [True, False])
-async def test_due_gate_recovers_a_commit_without_a_landing_row(engine, fake_harnesses, monkeypatch, startup):
+@pytest.mark.parametrize("previous_landing, remove_recipe", [(True, False), (True, True), (False, True)])
+async def test_due_gate_recovers_a_commit_without_a_landing_row(
+    engine, fake_harnesses, monkeypatch, startup, previous_landing, remove_recipe
+):
     from alloy.store import RUN_DONE
 
     repo, store = engine.repo, engine.store
     _recipe(repo)
-    first, _ = _land(engine, "already pending", {"mypkg/a.py": "A = 1\n"})
+    previous = []
+    if previous_landing:
+        first, _ = _land(engine, "already pending", {"mypkg/a.py": "A = 1\n"})
+        previous.append(first)
     bead = bd_create(repo, "about to land", alloy_recipe="batchy")
     config = replace(
         _batched_fast_track(["mypkg/**"]), graph="fast-track"
     )
-    monkeypatch.setattr(engine, "load_config", lambda name: config)
     fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
 
     def interrupt_before_row(*args, **kwargs):
-        assert gate_batch.request(store, repo, "operator requested while the run was landing") == 1
+        if previous_landing:
+            assert gate_batch.request(store, repo, "operator requested while the run was landing") == 1
         raise OSError("crash before recording the landing")
 
     with monkeypatch.context() as patch:
+        patch.setattr(engine, "load_config", lambda name: config)
         patch.setattr(engine, "_record_gate_landing", interrupt_before_row)
         with pytest.raises(OSError, match="before recording"):
             await engine.run(bead)
     run = store.latest_run_for_bead(bead)
     pinned = _git(repo, "rev-parse", "HEAD")
     assert f"Alloy-Run: {run['run_id']}" in _git(repo, "log", "-1", "--format=%B")
-    assert [row["bead_id"] for row in gate_batch.open_rows(store, repo)] == [first]
+    assert [row["bead_id"] for row in gate_batch.open_rows(store, repo)] == previous
+    recipe = repo / ".alloy/recipes/batchy.yaml"
+    recipe_text = recipe.read_text()
+    if remove_recipe:
+        recipe.unlink()
 
     async def no_workflow(*args, **kwargs):
         pytest.fail("the committed landing should settle from its checkpoint")
@@ -1424,7 +1435,16 @@ async def test_due_gate_recovers_a_commit_without_a_landing_row(engine, fake_har
         assert await scheduler.tick() is True
     settled = store.get_run(run["run_id"])
     assert (settled["status"], settled["committed_sha"]) == (RUN_DONE, pinned)
-    assert [row["bead_id"] for row in gate_batch.open_rows(store, repo)] == [first, bead]
+    assert engine.beads.show(bead).status == "closed"
+    landings = gate_batch.open_rows(store, repo)
+    assert [row["bead_id"] for row in landings] == [*previous, bead]
+    assert landings[-1]["batch_size"] == config.gate_batching.group_cap
+    if remove_recipe:
+        assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+        skipped = await gate_batch.run_batch_gate(engine)
+        assert skipped["result"] == "skipped" and "batchy" in skipped["why"]
+        assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+        recipe.write_text(recipe_text)
     assert await scheduler.tick() is True
     assert not gate_batch.open_rows(store, repo)
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == pinned

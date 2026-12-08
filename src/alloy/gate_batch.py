@@ -46,7 +46,7 @@ from typing import Any, Iterable, Iterator
 
 from alloy import beads as bd
 from alloy import check_stats
-from alloy.config import CommandSpec, RecipeConfig
+from alloy.config import CommandSpec, ConfigError, RecipeConfig
 from alloy.lanes import DEFAULT_LANE, root_lane
 from alloy.models import CheckRequest, CheckResult, utcnow
 from alloy.procs import pid_alive
@@ -954,7 +954,7 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
     try:
         with checkout_lock(engine.repo, gate=True):
             return await _run_batch_gate(engine, reason)
-    except (CheckoutBusy, CheckoutChanged, MissingChecks) as exc:
+    except (CheckoutBusy, CheckoutChanged, ConfigError, MissingChecks) as exc:
         return {"result": "skipped", "why": str(exc)}
 
 

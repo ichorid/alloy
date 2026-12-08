@@ -244,6 +244,10 @@ the safety nets close a group whose `here` bead lands late.
   runner summary or a project profile's `ALLOY_GATE_CHECKS=<count>` report.
   A custom `alloy_test_cmd` must emit that report as its last line after its
   checks complete.
+- **The recipe was removed after a crash.** Recovery uses the final
+  checkpoint and the commit trailer to register and settle the landing.
+  The pending batch still holds pushes until its recipe and checks are
+  available again or an operator explicitly waives the gate.
 - **`*-affected` suites select nothing on a committed tree.** Tentura's
   `scripts/run_tests.sh server-affected` / `client-affected` diff the
   working tree against `HEAD` (`changed_in`, `affected_tests.py

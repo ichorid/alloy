@@ -277,11 +277,11 @@ def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: 
         trusted_command=trusted,
     )
     if defer and spec.marked:
-        return _marked_membership(ctx, spec, changed, selected)
+        return {**_marked_membership(ctx, spec, changed, selected), "batch_size": spec.group_cap}
     if not defer and not gate_batch.is_red(ctx.store, repo):
         return None
     checks = [check.cmd for check in selected if gate_batch.can_batch(check, trusted)]
-    return {"paths": list(changed), "deferred": defer, "checks": checks, "why": why}
+    return {"paths": list(changed), "deferred": defer, "checks": checks, "why": why, "batch_size": spec.group_cap}
 
 
 def _complexity(bead) -> str | None:
