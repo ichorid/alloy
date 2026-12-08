@@ -287,15 +287,18 @@ the safety nets close a group whose `here` bead lands late.
   landing proofs published by each lane. Once a batch proof is in the
   pushed history, the tip needs its own proof. A push recipe lists the guard as
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
-  hook template that runs it. To push everything, the manager runs
-  `alloy gate request --why "push: ..."`; the scheduler runs the group gate
-  at its next tick, and the guard passes after a green verdict.
+  hook template that runs it. For pending rows, the manager can run
+  `alloy gate request --why "push: ..."` to verify the group at the next
+  scheduler tick. To verify the current tip directly, stop the scheduler
+  with `alloy stop` and run `alloy gate run` on the landing branch.
   `alloy gate run` exits successfully only after a green verdict.
   For the main lane, the last verified ref is `refs/alloy/gate-green`:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.
   Alloy binds each green ref to the branch where the lane lands. The batch
-  gate runs on that branch, and the push guard only accepts proofs
-  whose commits are still reachable from their landing branches.
+  gate runs on that branch. An exact-tip push proof needs a live landing
+  branch that contains the proof. Once a verified lane is merged, its proof
+  still covers its own landing trailers after the source branch is deleted,
+  provided the pushed history contains both the landing and its proof.
 - **Lanes.** Each lane has its own checkout, `--root` and `alloy.db`, so its
   groups, status row and holds are its own: a red group in a lane whose
   branch is not `main` holds only that lane's dispatch and stays on that
@@ -313,6 +316,21 @@ the safety nets close a group whose `here` bead lands late.
   A failure introduced between recorded landings is left unattributed.
   Hand-landing during a batch is therefore discouraged; the manager can
   run `alloy gate run` (the batch gate now) first.
+- **An ordinary tip with an empty batch.** On the bound branch, `alloy gate
+  run` tests `gate-green..HEAD` as a manual batch. This covers manual
+  commits, successful per-bead gates, waived batches and merge commits.
+  For a destination lane's first proof after a verified merge, the base
+  is the common ancestor of the tip's first parent and a verified source
+  commit in its history. The path diff selects landing checks from
+  batching-enabled recipes. If no path matches, the gate runs the configured
+  landing checks from those recipes, so an unmatched or empty diff still
+  needs positive execution evidence. A project with only affected-test
+  commands may need a full-suite check in its recipe for these cases.
+  A manual batch has no bead metadata to authorize a custom command.
+  Configure such a check as a tracked test profile for manual batches.
+  Green proves the exact tested tip. Red leaves the previous proof in place.
+  Fix the tree and run `alloy gate run` again. `alloy gate clear` waives
+  pending landings and does not issue a tip proof.
 - **Scheduler stop during a batch gate.** A stop waits for the batch gate,
   as it waits for a run. `--now` cancels only a run, not the batch gate.
   A killed scheduler leaves the landings open. The next tick reruns the
@@ -333,6 +351,58 @@ the safety nets close a group whose `here` bead lands late.
   grouped landings skipped (sum of `est_gate_s`) minus the group gates run
   (bisects included). Landings without check history have no estimate and
   are counted apart, so the saving is a lower bound.
+
+## Known limitations and recovery
+
+Stop the lane scheduler with `alloy stop` before manual recovery. Run the
+commands with the affected lane's checkout and Alloy root.
+
+- **Branch switch before the first binding.** A legacy batch can bind to a
+  topic branch if it contains the pending commit and the old run never
+  recorded its branch. The intended branch then has an empty ledger and
+  cannot publish a proof through that binding. Inspect the green ref printed
+  by `alloy gate pending --json`. For the main lane, switch back with
+  `git switch main` and correct the binding with
+  `git symbolic-ref refs/alloy/gate-branches/gate-green refs/heads/main`.
+  For a linked lane, substitute the final component of its `green_ref` and
+  its intended `refs/heads/<branch>`. If the green history is on the topic
+  branch, merge it into the intended branch before `alloy gate run`.
+  To keep the intended branch's current tree while joining related history,
+  use `git merge --no-ff -s ours refs/alloy/gate-green` on the main lane
+  (use the lane's green ref on linked lanes), then `alloy gate run`.
+  A switch during a fresh run can instead leave a pending commit on the
+  topic branch while its run records `main`. Switch to the recorded branch,
+  merge the actual pending commit without rewriting its SHA, and run
+  `alloy gate run`. If you are abandoning the stranded batch, use
+  `alloy gate clear --why "abandon stranded batch after branch switch"`
+  and verify the intended branch with `alloy gate run` if it needs a proof.
+  The default path with batching off is unaffected.
+- **Requested gate stalls a culprit repair.** If the interrupted repair's
+  recipe was removed, the scheduler may keep attempting to adopt the run.
+  When the fix is already committed and the checkout is clean, run
+  `alloy cancel <bead-id> --why "repair committed manually"` to retire the
+  orphan and then `alloy gate run` to verify the repaired batch. If the repair
+  is still in progress, restore its recipe if needed and run
+  `alloy resume <bead-id> --why "finish repair before the requested gate"`
+  followed by `alloy gate run` once it lands. This manual resume also works
+  around a requested gate that repeatedly skips a dirty checkout ahead of a
+  due retry. The default path with batching off is unaffected.
+- **Group cap after a crash before ledger insertion.** A committed landing
+  can have a pending trailer while its row is still missing. A second direct
+  run can defer based on the smaller ledger count, and recovery can leave
+  more pending rows than the configured cap. Run
+  `alloy resume <bead-id> --why "record the interrupted landing"` for the
+  interrupted owner and `alloy gate run` before starting more runs. The gate
+  verifies the recovered rows in Git ancestry order even above the cap.
+  The default path with batching off is unaffected.
+- **A rollback or history rewrite predates the lane's green tip.** The gate
+  refuses a tip that omits its green ancestor. For a rollback in the same
+  history, `git merge --no-ff -s ours refs/alloy/gate-green` retains the
+  rollback tree on a descendant, and `alloy gate run` checks the resulting
+  diff. Substitute the `green_ref` printed by `alloy gate pending --json`
+  for a linked lane. For unrelated history, the gate prints a command to
+  save it on a recovery branch and restore the bound branch to its green tip.
+  Reapply the intended changes on that history, then run `alloy gate run`.
 
 ## Implementation map
 
