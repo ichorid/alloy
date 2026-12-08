@@ -235,15 +235,15 @@ the safety nets close a group whose `here` bead lands late.
 
 ## Failure modes
 
-- **A check cannot be batched.** Batch commands must invoke a single trusted
-  project profile (`scripts/run_tests.sh <profile>`), pytest, Dart or Flutter
-  tests, `go test -json`, or the exact `alloy_test_cmd` from the bead.
-  Shell pipelines, redirections, and collection or dry-run options stay
-  in the per-landing gate. Previously deferred commands that no longer
-  qualify hold the batch. Exit zero is required, together with a positive
-  runner summary or a project profile's `ALLOY_GATE_CHECKS=<count>` report.
-  A custom `alloy_test_cmd` must emit that report as its last line after its
-  checks complete.
+- **A check cannot be batched.** The supported forms are
+  `scripts/run_tests.sh <profile>`, bare `pytest` or `python -m pytest`
+  with the executable resolved from PATH outside the repository, and the
+  exact `alloy_test_cmd` from the bead. Shell syntax such as globs, pipelines,
+  or redirections and collection or dry-run options stay in the per-landing
+  gate. Previously deferred commands that no longer qualify hold the batch.
+  Exit zero is required, together with a positive test summary or a project
+  profile's `ALLOY_GATE_CHECKS=<count>` report. A custom `alloy_test_cmd` must
+  emit that report as its last line after its checks complete.
 - **The recipe was removed after a crash.** Recovery uses the final
   checkpoint and the commit trailer to register and settle the landing.
   The pending batch still holds pushes until its recipe and checks are
@@ -259,7 +259,7 @@ the safety nets close a group whose `here` bead lands late.
   turned on, the project must honour `ALLOY_GATE_BASE` (for Tentura:
   `--base "${ALLOY_GATE_BASE:-HEAD}"` in `affected_tests` and the same base
   in `changed_in`), or the recipe must use `{base}` in its gate commands.
-  Use the runner's positive test summary, verbose Go test output, or print
+  Use the runner's positive test summary or print
   `ALLOY_GATE_CHECKS=<positive count>` after the wrapper confirms what ran.
   A non-test check can print `ALLOY_GATE_CHECKS=1` after it completes its
   verification. A silent exit zero leaves the gate red.

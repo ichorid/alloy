@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -336,7 +337,7 @@ def defer_reason(
         return False, f"touches gate_always paths ({', '.join(always[:3])})"
     if is_red(store, repo):
         return False, "the gate batch is red: every landing runs its own gate until it is green"
-    if any(not _batch_runner(check.cmd, trusted_command) for check in selected):
+    if any(not can_batch(check, trusted_command, repo=repo) for check in selected):
         return False, "a selected command must run its own gate"
     return True, f"deferred to the batch gate ({len(selected)} check(s))"
 
@@ -689,17 +690,27 @@ class MissingChecks(RuntimeError):
     """The recipe no longer supplies the checks a landing deferred."""
 
 
-_WRAPPERS = {"scripts/run_tests.sh", "./scripts/run_tests.sh"}
 _PREVIEW_FLAGS = {
     "--co", "--collect-only", "--collectonly", "--dry-run", "--dryrun", "--list-tests", "--setup-only",
     "--setup-plan", "--fixtures", "--fixtures-per-test", "--help", "--version", "-h", "-list", "-test.list",
 }
 
 
-def _batch_runner(command: str, trusted_command: str = "") -> str | None:
-    # Keep shell syntax out even for an operator-supplied alloy_test_cmd.
-    # A pipeline or compound command can turn the runner's failure into a zero.
-    if any(char in command for char in "|&;<>$`\r\n"):
+def _external_runner(program: str, repo: Path) -> bool:
+    # Resolve relative and empty PATH entries from the check's working directory.
+    search_path = os.pathsep.join(str(repo / entry) for entry in os.get_exec_path())
+    executable = shutil.which(program, path=search_path)
+    if executable is None:
+        return False
+    root = repo.resolve()
+    path = Path(executable)
+    return not (path.is_relative_to(root) or path.resolve().is_relative_to(root))
+
+
+def _batch_runner(command: str, trusted_command: str, *, repo: Path) -> str | None:
+    # Compound commands can mask failures. Requoting shell patterns and
+    # expansions would change their meaning, so keep them in the ordinary gate.
+    if any(char in command.replace("{base}", "") for char in "|&;<>$`\r\n*?[]{}~#\\"):
         return None
     try:
         args = shlex.split(command)
@@ -707,35 +718,29 @@ def _batch_runner(command: str, trusted_command: str = "") -> str | None:
         return None
     if not args or any(arg.split("=", 1)[0] in _PREVIEW_FLAGS for arg in args[1:]):
         return None
-    program = Path(args[0]).name
-    if args[0] in _WRAPPERS:
+    program = args[0]
+    if program == "scripts/run_tests.sh":
         return "wrapper" if len(args) == 2 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args[1]) else None
-    if program in ("pytest", "py.test") or (
-        re.fullmatch(r"python(?:3(?:\.\d+)?)?", program) and args[1:3] == ["-m", "pytest"]
-    ):
-        return "pytest"
-    if program in ("dart", "flutter") and args[1:2] == ["test"]:
-        return "dart"
-    if program == "go" and args[1:2] == ["test"]:
-        return "go" if "-json" in args[2:] and "-n" not in args[2:] else None
+    if program == "pytest" or (program == "python" and args[1:3] == ["-m", "pytest"]):
+        return "pytest" if _external_runner(program, repo) else None
     if command == trusted_command:
         return "custom"
     return None
 
 
-def can_batch(spec: CommandSpec, trusted_command: str = "") -> bool:
-    return _batch_runner(spec.cmd, trusted_command) is not None
+def can_batch(spec: CommandSpec, trusted_command: str = "", *, repo: Path | str) -> bool:
+    return _batch_runner(spec.cmd, trusted_command, repo=Path(repo).resolve()) is not None
 
 
 def _require_batch_commands(engine, bead_id: str, specs: list[CommandSpec]) -> None:
-    if all(can_batch(spec) for spec in specs):
+    if all(can_batch(spec, repo=engine.repo) for spec in specs):
         return
     try:
         trusted = engine.beads.show(bead_id).metadata.get(bd.META_TEST_CMD, "")
     except bd.BeadsError as exc:
         raise MissingChecks(f"{bead_id}: could not read trusted batch command metadata: {exc}") from exc
     for spec in specs:
-        if not can_batch(spec, trusted):
+        if not can_batch(spec, trusted, repo=engine.repo):
             raise MissingChecks(f"{bead_id}: command is ineligible for a batch gate: {spec.cmd}")
 
 
@@ -798,29 +803,11 @@ def _summary_verdict(line: str, runner: str) -> bool | None:
     if runner in ("pytest", "wrapper") and (match := _PYTEST_SUMMARY.fullmatch(line)):
         counts = {label: int(count) for count, label in (item.split() for item in match[1].split(", "))}
         return bool(counts.get("passed")) and not any(counts.get(key) for key in ("failed", "error", "errors"))
-    if runner in ("dart", "wrapper") and (match := _DART_SUMMARY.fullmatch(line)):
+    if runner == "wrapper" and (match := _DART_SUMMARY.fullmatch(line)):
         return int(match[1]) > 0 and not int(match[2] or 0) and match[3] == "All tests passed!"
     if runner in ("wrapper", "custom") and (match := _CHECK_COUNT.fullmatch(line)):
         return int(match[1]) > 0
     return None
-
-
-def _go_executed_tests(lines: list[str]) -> bool:
-    # go test -json reports named test outcomes separately from package outcomes.
-    try:
-        events = [json.loads(line) for line in lines]
-    except ValueError:
-        return False
-    if not all(isinstance(event, dict) for event in events):
-        return False
-    terminal = {event.get("Package"): event.get("Action") for event in events
-                if not event.get("Test") and event.get("Action") in ("pass", "fail", "skip")}
-    passed = {event.get("Package") for event in events if event.get("Test") and event.get("Action") == "pass"}
-    return (
-        bool(passed) and all(terminal.get(package) == "pass" for package in passed)
-        and not any(event.get("Action") == "fail" or str(event.get("Output", "")).rstrip().endswith("(cached)")
-                    for event in events)
-    )
 
 
 def _executed_checks(result: CheckResult, runner: str) -> bool:
@@ -828,8 +815,6 @@ def _executed_checks(result: CheckResult, runner: str) -> bool:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     if not result.ok or not lines or _NO_TESTS.search(output):
         return False
-    if runner == "go":
-        return _go_executed_tests(lines)
     if runner != "wrapper":
         return _summary_verdict(lines[-1], runner) is True
     # A project profile can run several suites and print cleanup logs after
@@ -894,7 +879,7 @@ async def _run(
     from alloy.verify import run_check
 
     command = spec.cmd.replace("{base}", base)
-    runner = _batch_runner(command, command)
+    runner = _batch_runner(command, command, repo=tree)
     if runner is None:
         raise MissingChecks(f"command is ineligible for a batch gate: {spec.cmd}")
     if runner == "wrapper" and (

@@ -10,6 +10,7 @@ is reopened, and every other bead is held until a batch gate is green.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 
@@ -985,9 +986,10 @@ async def test_batch_cannot_pass_from_a_pytest_collection_node_name(engine, wrap
     assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
 
 
-async def test_batch_accepts_pytests_final_summary(engine):
+@pytest.mark.parametrize("command", ["pytest", "python -m pytest"])
+async def test_batch_accepts_pytests_final_summary(engine, command):
     repo = engine.repo
-    _recipe(repo, check="pytest -q tests/test_executed.py", raw=True)
+    _recipe(repo, check=f"{command} -q tests/test_executed.py", raw=True)
     _, pinned = _land(engine, "passing suite", {
         "mypkg/a.py": "A = 1\n",
         "tests/test_executed.py": "def test_executed():\n    assert True\n",
@@ -995,6 +997,23 @@ async def test_batch_accepts_pytests_final_summary(engine):
 
     assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == pinned
+
+
+@pytest.mark.parametrize("command", ["./scripts/pytest", "pytest"])
+async def test_batch_refuses_repo_local_pytest(engine, monkeypatch, command):
+    repo = engine.repo
+    runner = repo / "scripts/pytest"
+    runner.parent.mkdir()
+    runner.write_text("#!/bin/sh\necho '1 passed in 0.01s'\n")
+    runner.chmod(0o755)
+    _recipe(repo, check=command, raw=True)
+    _land(engine, "repo-local runner", {"mypkg/a.py": "A = 1\n"})
+    monkeypatch.setenv("PATH", f"scripts{os.pathsep}{os.environ['PATH']}")
+
+    summary = await gate_batch.run_batch_gate(engine)
+
+    assert summary["result"] == "skipped" and "ineligible" in summary["why"]
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
 
 
 @pytest.mark.parametrize("authorized", [True, False])
@@ -1036,6 +1055,20 @@ async def test_an_ineligible_batch_command_runs_its_own_gate(project, alloy_home
     assert final["outcome"] == "done"
     assert "gate_pending" not in final
     assert any(check["command"] == command and check["origin"] == "gate" for check in final["checks"])
+
+
+async def test_pytest_glob_runs_in_the_per_landing_gate(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+    (project / "test_batch_glob.py").write_text("def test_glob():\n    assert True\n")
+    command = "pytest -q test_*.py"
+    config = _batched_fast_track(["mypkg/**"], cmd=command)
+    final = await harness_for(project, alloy_home, config, "fast-track").start()
+
+    assert final["outcome"] == "done"
+    assert "gate_pending" not in final
+    assert [
+        check["exit_code"] for check in final["checks"] if check["command"] == command and check["origin"] == "gate"
+    ] == [0]
 
 
 @pytest.mark.parametrize("contender", ["gate", "run"])
