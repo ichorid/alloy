@@ -315,6 +315,60 @@ async def test_the_scheduler_runs_a_due_batch_gate_when_the_queue_is_empty(engin
     assert await scheduler.tick() is False
 
 
+@pytest.mark.parametrize("request_gate", [False, True])
+async def test_scheduler_rechecks_a_repaired_red_batch_without_a_new_landing(engine, monkeypatch, request_gate):
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    culprit, broken = _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    assert engine.beads.show(culprit).status == "open"
+
+    (repo / "mypkg/b.py").write_text("FIXED = 1\n")
+    _git(repo, "commit", "-qam", "repair by hand")
+    head = _git(repo, "rev-parse", "HEAD")
+    if request_gate:
+        assert _gate_cli(engine, "request", "--why", "verify the hand repair").exit_code == 0
+    else:
+        recipe = repo / ".alloy/recipes/verify-repair.yaml"
+        recipe.write_text(
+            "name: verify-repair\ngraph: script\nchecks:\n"
+            "  - cmd: scripts/run_tests.sh unit\n    purpose: confirm the repair\n"
+        )
+        _bd(repo, "update", culprit, "--set-metadata", "alloy_recipe=verify-repair")
+        assert (await engine.run(culprit)).outcome == "done"
+        assert engine.beads.show(culprit).status == "closed"
+        assert _git(repo, "rev-parse", "HEAD") == head
+    assert [row["sha"] for row in gate_batch.open_rows(store, repo)] == [broken]
+
+    async def dispatch(*args, **kwargs):
+        pytest.fail("the scheduler must recheck the batch before dispatching a bead")
+
+    scheduler = Scheduler(engine=engine, once=True)
+    monkeypatch.setattr(scheduler, "_run_picked", dispatch)
+    assert await scheduler.tick() is True
+    assert not gate_batch.open_rows(store, repo)
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == head
+
+
+async def test_scheduler_tries_a_red_batch_request_once_and_reopens_a_still_broken_culprit(engine, monkeypatch):
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    culprit, _ = _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    engine.beads.close(culprit)
+    assert _gate_cli(engine, "request", "--why", "recheck").exit_code == 0
+
+    async def dispatch(*args, **kwargs):
+        pytest.fail("the scheduler must recheck the requested batch first")
+
+    scheduler = Scheduler(engine=engine, once=True)
+    monkeypatch.setattr(scheduler, "_run_picked", dispatch)
+    assert await scheduler.tick() is True
+    assert gate_batch.status(store, repo)["state"] == "red"
+    assert gate_batch.due(store, repo, queue_empty=False, beads=engine.beads) is None
+    assert engine.beads.show(culprit).status == "open"
+
+
 # -- the push guard ---------------------------------------------------------------------
 
 

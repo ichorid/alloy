@@ -135,12 +135,13 @@ packages, p_fail, estimated own-gate seconds, group size).
    - the group reached its cap (`max_group`; `batch_size` in count mode),
      a safety net for landings recorded without a decision;
    - nothing is dispatchable (the queue is empty);
-   - a red group's culprit landed again.
+   - a red group's culprit landed again or closed after being reopened.
 4. **Green.** Every row goes green, `refs/alloy/gate-green` moves, a pending
    request is cleared, and a `gate_batch_runs` row records size, result and
    duration.
 5. **Red.** Bisect, reopen the culprit and hold dispatch, as in the flow
-   below. The `gate_batch_runs` row records the culprit.
+   below. The `gate_batch_runs` row records the culprit. An explicit request
+   is consumed on a red verdict too, so the culprit can resume work.
 
 ### `alloy gate plan` (manager side, read-only)
 
@@ -287,7 +288,7 @@ the safety nets close a group whose `here` bead lands late.
   its first check, and `scripts/pre-push-gate-pending` is a git `pre-push`
   hook template that runs it. To push everything, the manager runs
   `alloy gate request --why "push: ..."`; the scheduler runs the group gate
-  at its next tick, the request clears on green, and the guard then passes.
+  at its next tick, and the guard passes after a green verdict.
   `alloy gate run` exits successfully only after a green verdict.
   For the main lane, the last verified ref is `refs/alloy/gate-green`:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.

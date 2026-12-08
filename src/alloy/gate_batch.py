@@ -492,30 +492,26 @@ def _bead_metadata(beads, bead_id: str, value: str) -> None:
 # -- scheduling -------------------------------------------------------------------
 
 
-def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
+def due(store, repo: Path | str, *, queue_empty: bool, beads=None) -> str | None:
     """Why the batch gate should run now, or None."""
     rows = open_rows(store, repo)
     state = status(store, repo)
     if state["state"] == BISECTING:
         return "restore an interrupted gate-batch bisect"
+    requested = state.get("request")
     if not rows:
-        if state.get("request"):
-            with _conn(store) as conn:
-                conn.execute(
-                    "UPDATE gate_batch_status SET request = NULL WHERE repo = ? AND request = ?",
-                    (str(repo), state["request"]),
-                )
+        _clear_request(store, repo, requested)
         return None
+    if requested:
+        return f"requested ({requested}) over {len(rows)} landing(s)"
     if state["state"] == RED_UNATTRIBUTED:
-        return None  # a human decides (`alloy gate clear` or a fix by hand)
+        return None  # Wait for an operator request after a fix by hand.
     if state["state"] == RED:
-        return "the red batch's culprit landed again" if _culprit_landed_again(state, rows) else None
+        return _red_due(state, rows, beads)
     asked = [row for row in rows if row.get("gate_request")]
     if asked:
         last = asked[-1]
         return f"gate requested by {last['bead_id']} ({last.get('rule') or 'here'}) over {len(rows)} landing(s)"
-    if state.get("request"):
-        return f"requested ({state['request']}) over {len(rows)} landing(s)"
     size = min(int(row["batch_size"]) for row in rows)
     if len(rows) >= size:
         return f"{len(rows)} pending landing(s) >= group cap {size}"
@@ -524,9 +520,36 @@ def due(store, repo: Path | str, *, queue_empty: bool) -> str | None:
     return None
 
 
+def _clear_request(store, repo: Path | str, request: str | None) -> None:
+    if request:
+        with store.connect() as conn:
+            conn.execute(
+                "UPDATE gate_batch_status SET request = NULL WHERE repo = ? AND request = ?", (str(repo), request)
+            )
+
+
+def _red_due(state, rows, beads) -> str | None:
+    if _culprit_landed_again(state, rows):
+        return "the red batch's culprit landed again"
+    if beads is not None and _reopened_culprit_closed(beads, state, rows):
+        return "the red batch's reopened culprit closed"
+    return None
+
+
 def _culprit_landed_again(state, rows) -> bool:
     after = state.get("red_after_id") or 0
     return any(row["id"] > after and row["bead_id"] == state["culprit"] for row in rows)
+
+
+def _reopened_culprit_closed(beads, state, rows) -> bool:
+    culprit = state["culprit"]
+    if not any(row["bead_id"] == culprit and row["note"] == f"reopened: {state['detail']}" for row in rows):
+        return False
+    try:
+        return beads.show(culprit).status == bd.STATUS_DONE
+    except (bd.BeadsError, OSError):
+        log.warning("%s: could not read the gate-batch culprit; leaving the batch held", culprit, exc_info=True)
+        return False
 
 
 def holder(store, repo: Path | str, bead_id: str) -> tuple[str, str] | None:
@@ -1025,6 +1048,7 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     if any(run["status"] in (RUN_RUNNING, RUN_CLAIMING) and pid_alive(run["pid"]) for run in store.active_runs(repo)):
         return {"result": "skipped", "why": "an Alloy run has an active claim on the checkout"}
     _restore_interrupted(store, repo)
+    asked = status(store, repo).get("request")
     rows = open_rows(store, repo)
     if not rows:
         return {"result": "skipped", "why": "no pending landings"}
@@ -1060,7 +1084,12 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
         _green(engine, rows, batch, head, ref, branch)
         summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
     else:
-        summary = await _bisect(engine, rows, red, head=head, branch=branch, batch=batch, log_dir=log_dir, counter=counter)
+        summary = await _bisect(
+            engine, rows, red, head=head, branch=branch, batch=batch, log_dir=log_dir, counter=counter
+        )
+        # The request got its verdict. Keep the red hold and leave any
+        # different request submitted during the gate for the next pick.
+        _clear_request(store, repo, asked)
     _record_run(
         store, repo, batch=batch, reason=reason, rows=rows, checks=len(checks), summary=summary, started=started
     )
@@ -1121,7 +1150,9 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str, ref: str, 
     log.info("%s: batch gate green; %s -> %s", batch, ref, head[:12])
 
 
-async def _bisect(engine, rows, red, *, head: str, branch: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
+async def _bisect(
+    engine, rows, red, *, head: str, branch: str, batch: str, log_dir: Path, counter: list[int]
+) -> dict[str, Any]:
     """Attribute red only across an adjacent failing commit and green parent."""
     store, repo = engine.store, engine.repo
     first_red = red[0][2]
@@ -1219,7 +1250,7 @@ def retry_reopen(engine) -> None:
     culprit = next((row for row in rows if row["bead_id"] == bead_id and row["note"] == detail), None)
     if culprit is None:
         return
-    marker = f"{culprit['sha']}:{state['red_after_id']}"
+    marker = f"{culprit['sha']}:{state['updated_at']}"
     try:
         bead = beads.show(bead_id)
         if bead.metadata.get(META_GATE_REOPENED) != marker:

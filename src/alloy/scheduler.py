@@ -327,7 +327,7 @@ class Scheduler:
         self._resolve_stuck_claims()
         recovered: list[str] = []
         store, repo = self.engine.store, self.engine.repo
-        gate_due = gate_batch.due(store, repo, queue_empty=False)
+        gate_due = gate_batch.due(store, repo, queue_empty=False, beads=self.engine.beads)
         orphans = store.orphaned_runs()
         landings: set[str] = set()
         if gate_due:
@@ -439,7 +439,7 @@ class Scheduler:
         recipes with `gate_batching.enabled` ever create landings for it).
         True when it ran, False when it could not run, None when it is not due."""
         store, repo = self.engine.store, self.engine.repo
-        why = gate_batch.due(store, repo, queue_empty=queue_empty)
+        why = gate_batch.due(store, repo, queue_empty=queue_empty, beads=self.engine.beads)
         if why is None:
             return None
         # A committed landing can itself make the gate due. Finish its
