@@ -49,7 +49,7 @@ def _lane_queue_positions(beads_list: list[bd.Bead], ready_ids: set[str]) -> dic
 
 def _print_scheduler_notes(payload: dict) -> None:
     """The held-idle line and one line per unavailable runner."""
-    held = payload["scheduler"]["held_idle"]
+    held = payload["scheduler"].get("held_idle")
     if held:
         console.print(
             f"[yellow]held-idle[/]: {held.get('ready_idle')} ready bead(s) idle since {held.get('since')} "
@@ -94,17 +94,13 @@ def status_impl(bead_id, repo, root, json, limit):
     if not bead_id:
         rows = rows[:limit]
 
+    scheduler = {"running": scheduler_pid is not None, "pid": scheduler_pid, "lane": scheduler_lane}
+    if scheduler_pid is not None and (held_idle := read_held_idle(engine.paths)) is not None:
+        scheduler["held_idle"] = held_idle
     payload = {
         "root": str(engine.paths.root),
         "repo": str(engine.repo),
-        "scheduler": {
-            "running": scheduler_pid is not None,
-            "pid": scheduler_pid,
-            "lane": scheduler_lane,
-            # A hold (not a live run) that has kept ready beads idle for
-            # `--held-idle-minutes`: {holder, hold_kind, since, ready_idle}.
-            "held_idle": read_held_idle(engine.paths) if scheduler_pid is not None else None,
-        },
+        "scheduler": scheduler,
         # Runner circuit breaker: harnesses (or single models) skipped until
         # `until`; `window` (5h/weekly/month/unknown) blocks them and `source`
         # (window/message/default) says where `until` came from.

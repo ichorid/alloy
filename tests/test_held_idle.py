@@ -101,7 +101,7 @@ def test_held_idle_is_announced_once_with_the_ready_count(scheduler, beads_proje
         catch_exceptions=False,
     )
     # status reports held_idle only for a running scheduler: point the pid file at this process.
-    assert json.loads(result.stdout)["scheduler"]["held_idle"] is None
+    assert json.loads(result.stdout)["scheduler"] == {"running": False, "pid": None, "lane": "main"}
     scheduler.pidfile.write_text(str(os.getpid()))
     result = CliRunner().invoke(
         cli_app, ["status", "--json", "--repo", str(beads_project), "--root", str(scheduler.engine.paths.root)]
