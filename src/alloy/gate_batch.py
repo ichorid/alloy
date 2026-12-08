@@ -602,7 +602,9 @@ def _is_ancestor(repo: Path, sha: str, tip: str) -> bool:
     return proc.returncode == 0
 
 
-def _require_checkout(engine, head: str, branch: str) -> None:
+def _require_checkout(engine, head: str, branch: str | None) -> None:
+    if not branch or not branch.startswith("refs/heads/"):
+        raise CheckoutChanged("batch gate requires HEAD on its local landing branch")
     if _head(engine.repo) != head:
         raise CheckoutChanged(f"HEAD changed during the batch gate (expected {head[:12]})")
     if _symbolic_ref(engine.repo, "HEAD") != branch or _ref_commit(engine.repo, branch) != head:
@@ -649,20 +651,28 @@ def require_landing_branch(store, repo: Path) -> None:
         raise CheckoutChanged("batch landing requires HEAD on a local branch")
 
 
-def _bind_lane_branch(conn, repo: Path, ref: str, *, initial: str | None = None) -> str | None:
+def _bind_lane_branch(
+    conn, repo: Path, ref: str, *, initial: str | None = None, legacy: str | None = None
+) -> str | None:
     binding = _branch_binding(ref)
     if branch := _symbolic_ref(repo, binding):
         return branch
-    # Older batches already recorded their branch in the run ledger. Never
-    # infer it from whatever happens to be checked out when the gate runs.
+    # Prefer the run ledger's recorded branch. Older in-place runs stored
+    # an empty string, so use the attached checkout after validating the batch history.
     history = conn.execute(
         "SELECT DISTINCT runs.branch FROM gate_batch_landings "
         "LEFT JOIN runs ON gate_batch_landings.run_id = runs.run_id WHERE gate_batch_landings.repo = ?",
         (str(repo),),
     ).fetchall()
-    if len(history) > 1:
+    branches = {row["branch"] for row in history} - {""}
+    if not history:
+        branch = initial
+    elif not branches:
+        branch = legacy
+    elif len(branches) == 1:
+        branch = _local_branch_ref(next(iter(branches)))
+    else:
         return None
-    branch = _local_branch_ref(history[0]["branch"]) if history else initial
     if branch:
         _git(repo, "update-ref", "--stdin", data=f"symref-create {binding} {branch}\n", check=False)
     return _symbolic_ref(repo, binding)
@@ -1121,12 +1131,16 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
         return {"result": "skipped", "why": "a recorded batch landing has yet to settle"}
     head = _head(repo)
     ref = green_ref(repo, engine.paths.root)
-    with store.connect() as conn:
-        branch = _bind_lane_branch(conn, repo, ref)
-    if branch is None:
-        raise CheckoutChanged(f"cannot identify the landing branch for {ref}")
-    _require_checkout(engine, head, branch)
+    current = _symbolic_ref(repo, "HEAD")
+    branch = _symbolic_ref(repo, _branch_binding(ref))
+    _require_checkout(engine, head, branch or current)
     rows, base = _batch_history(store, repo, rows, head)
+    if branch is None:
+        with store.connect() as conn:
+            branch = _bind_lane_branch(conn, repo, ref, legacy=current)
+        if branch is None:
+            raise CheckoutChanged(f"cannot identify the landing branch for {ref}")
+        _require_checkout(engine, head, branch)
     known = {row["sha"] for row in rows}
     uncovered = [row["sha"][:12] for row in _unverified_trailers(repo, head) if row["sha"] not in known]
     if uncovered:

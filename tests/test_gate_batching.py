@@ -1903,3 +1903,25 @@ async def test_push_guard_requires_proof_for_the_exact_pushed_tip(engine):
     assert _gate_cli(engine, "pending", "--ref", next_landing, "--fail-if-pending").exit_code == 0
     assert _gate_cli(engine, "pending", "--ref", landing, "--fail-if-pending").exit_code == 0
     assert _gate_cli(engine, "pending", "--ref", descendant, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+
+async def test_existing_in_place_landing_can_bind_its_lane_after_upgrade(engine):
+    from alloy.store import RUN_DONE
+
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    bead, landing = _land(engine, "older batch landing", {"mypkg/a.py": "A = 1\n"})
+    binding = gate_batch._branch_binding(gate_batch.GREEN_REF)
+    _git(repo, "symbolic-ref", "--delete", binding)
+    store.create_run(run_id=f"run-{bead}", bead_id=bead, thread_id=f"run-{bead}", recipe="batchy",
+                     repo=repo, worktree=repo, branch="", log_dir=None)
+    store.update_run(f"run-{bead}", status=RUN_DONE, pid=None)
+
+    _git(repo, "switch", "-q", "--detach")
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "skipped"
+    assert [row["sha"] for row in gate_batch.open_rows(store, repo)] == [landing]
+    _git(repo, "switch", "-q", "main")
+
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _git(repo, "symbolic-ref", binding) == "refs/heads/main"
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == landing
