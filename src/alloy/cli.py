@@ -1001,6 +1001,7 @@ def gate_pending(
     ),
     local_ref: Optional[str] = typer.Option(None, "--local-ref", help="Local ref reported by Git pre-push"),
     remote_ref: Optional[str] = typer.Option(None, "--remote-ref", help="Destination ref reported by Git pre-push"),
+    remote_sha: Optional[str] = typer.Option(None, "--remote-sha", help="Destination SHA reported by Git pre-push"),
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
     """Landings whose batch landing gate has not been green yet (pending or red)."""
@@ -1008,10 +1009,12 @@ def gate_pending(
 
     engine = _engine(repo, root)
     try:
+        if fail_if_pending:
+            gate_batch.seed_push_base(engine, remote_sha)
         rows = gate_batch.pending_reachable(
             engine.store, engine.repo, ref, verify_green_ref=fail_if_pending, local_ref=local_ref, remote_ref=remote_ref
         )
-    except gate_batch.CheckoutChanged as exc:
+    except (gate_batch.CheckoutChanged, gate_batch.MissingChecks) as exc:
         if json:
             _emit({"ref": ref, "error": str(exc)}, True)
         else:
@@ -1128,7 +1131,10 @@ def gate_clear(
     if not why or not why.strip():
         _fail("--why is required: say why the open landings count as green")
     engine = _engine(repo, root)
-    cleared = gate_batch.clear(engine.store, engine.beads, engine.repo, why.strip())
+    try:
+        cleared = gate_batch.clear(engine.store, engine.beads, engine.repo, why.strip())
+    except gate_batch.CheckoutChanged as exc:
+        _fail(str(exc))
     console.print(f"cleared {len(cleared)} landing(s): {', '.join(cleared) or '-'}")
 
 

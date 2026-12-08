@@ -2052,6 +2052,71 @@ def _push_refused(repo, reason, refspec="HEAD:main"):
     assert pushed.returncode != 0 and reason in pushed.stdout + pushed.stderr, (pushed.stdout, pushed.stderr)
 
 
+@pytest.mark.parametrize("first_use", ["gate", "push", "landing"])
+def test_published_linked_lane_bootstraps_from_origin(engine, tmp_path, guarded_origin, monkeypatch, first_use):
+    pilot = _trial_lane(engine, tmp_path)
+    repo = pilot.repo
+    monkeypatch.setenv("ALLOY_ROOT", str(pilot.paths.root))
+    _git(repo, "push", "origin", "trial")
+    baseline = _git(repo, "rev-parse", "refs/remotes/origin/trial")
+    ref = gate_batch.green_ref(repo, pilot.paths.root)
+    _docs_gate(repo)
+
+    _commit_broken_docs(repo)
+    if first_use == "landing":
+        _land(pilot, "first deferred bead", {"mypkg/first.py": "FIRST = 1\n"})
+        _push_refused(repo, "unverified landing", "trial")
+    elif first_use == "push":
+        _push_refused(repo, "no batch gate proof", "trial")
+    if first_use != "gate":
+        assert _git(repo, "for-each-ref", "--format=%(objectname)", ref) == baseline
+
+    result = _gate_cli(pilot, "run", "--json")
+    verdict = json.loads(result.stdout)
+    assert result.exit_code == 1 and verdict["result"] == "red-unattributed", result.output
+    assert any("docs test failed" in log.read_text() for log in (pilot.paths.logs / verdict["batch"]).glob("*.log"))
+    _push_refused(repo, "unverified landing" if first_use == "landing" else "no batch gate proof", "trial")
+    assert _git(repo, "rev-parse", ref) == baseline
+    assert _git(guarded_origin, "rev-parse", "refs/heads/trial") == baseline
+
+
+def test_first_push_refuses_missing_or_divergent_published_base(engine, guarded_origin):
+    repo = engine.repo
+    _git(repo, "push", "origin", "main")
+    baseline = _git(repo, "rev-parse", "HEAD")
+    _docs_gate(repo)
+    _commit_broken_docs(repo)
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    _push_refused(repo, "published tip from origin")
+    unrelated = _git(repo, "commit-tree", "HEAD^{tree}", "-m", "divergent published tip")
+    _git(repo, "update-ref", "refs/remotes/origin/main", unrelated)
+    _push_refused(repo, "is not an ancestor")
+    assert "is not an ancestor of refs/heads/main" in json.loads(_gate_cli(engine, "run", "--json").stdout)["why"]
+    assert _git(repo, "for-each-ref", gate_batch.GREEN_REF) == ""
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
+
+
+def test_first_waiver_keeps_the_published_green_base(engine, guarded_origin):
+    repo = engine.repo
+    _docs_gate(repo)
+    _git(repo, "push", "origin", "main")
+    baseline = _git(repo, "rev-parse", "refs/remotes/origin/main")
+    _land(engine, "first deferred bead", {"mypkg/first.py": "FIRST = 1\n"})
+    # Simulate a first landing registered by an older Alloy version.
+    _git(repo, "update-ref", "-d", gate_batch.GREEN_REF)
+    assert _gate_cli(engine, "clear", "--why", "waive this first bead").exit_code == 0
+    assert not gate_batch.open_rows(engine.store, repo)
+    assert _git(repo, "for-each-ref", "--format=%(objectname)", gate_batch.GREEN_REF) == baseline
+
+    _commit_broken_docs(repo)
+    _push_refused(repo, "no batch gate proof")
+    result = _gate_cli(engine, "run", "--json")
+    verdict = json.loads(result.stdout)
+    assert result.exit_code == 1 and verdict["result"] == "red-unattributed", result.output
+    assert any("docs test failed" in log.read_text() for log in (engine.paths.logs / verdict["batch"]).glob("*.log"))
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
+
+
 def test_fast_forward_needs_destination_proof_even_at_a_verified_source_tip(engine, tmp_path, guarded_origin):
     repo = engine.repo
     (repo / "test_merge.py").write_text(
@@ -2130,6 +2195,7 @@ def test_first_batch_covers_manual_commits_after_the_last_push(engine, guarded_o
     _git(repo, "push", "origin", "main")
     bootstrap = _gate_cli(engine, "run", "--json")
     assert bootstrap.exit_code == 1 and json.loads(bootstrap.stdout)["why"] == "no pending landings"
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == baseline
     _commit_broken_docs(repo)
     _land(engine, "first deferred bead", {"mypkg/feature.py": "FEATURE = 1\n"})
     _push_refused(repo, "unverified landing")

@@ -12,7 +12,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     *[!0]*) ;;   # a real commit
     *) continue ;;  # a branch deletion
   esac
-  if ! "$ALLOY" gate pending --ref "$local_sha" --local-ref "$local_ref" --remote-ref "$remote_ref" --fail-if-pending; then
+  if ! "$ALLOY" gate pending --ref "$local_sha" --local-ref "$local_ref" \
+      --remote-ref "$remote_ref" --remote-sha "$remote_sha" --fail-if-pending; then
     echo "pre-push: could not verify $local_ref for push; check the gate status for this lane" >&2
     status=1
   fi

@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from functools import cmp_to_key
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import yaml
 
@@ -384,13 +384,18 @@ def record_landing(
             return int(existing["id"])
         repo_path = Path(repo)
         ref = green_ref(repo_path, store.path.parent)
-        if not _symbolic_ref(repo_path, _branch_binding(ref)):
+        branch = _symbolic_ref(repo_path, _branch_binding(ref))
+        if not branch:
             run = conn.execute("SELECT branch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            branch = _local_branch_ref(run["branch"]) if run is not None else _symbolic_ref(repo_path, "HEAD")
-            tip = _ref_commit(repo_path, branch)
+            recorded = _local_branch_ref(run["branch"]) if run is not None else _symbolic_ref(repo_path, "HEAD")
+            tip = _ref_commit(repo_path, recorded)
             landing = _ref_commit(repo_path, sha)
             if tip and landing and _is_ancestor(repo_path, landing, tip):
-                _bind_lane_branch(conn, repo_path, ref, initial=branch)
+                branch = _bind_lane_branch(conn, repo_path, ref, initial=recorded)
+        if branch and not _ref_commit(repo_path, ref):
+            published = _ref_commit(repo_path, _origin_ref(branch))
+            if published:
+                _seed_green(repo_path, ref, branch, published)
         cursor = conn.execute(
             "INSERT INTO gate_batch_landings (repo, bead_id, run_id, sha, paths_json, recipe, batch_size, state,"
             " created_at, note, gate_request, epic, rule, reason, est_gate_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -688,6 +693,59 @@ def _publish_refs(repo: Path, updates: dict[str, str], *, branch_tip: tuple[str,
     _git(repo, "update-ref", "--stdin", data=commands)
 
 
+def _origin_ref(branch: str | None) -> str | None:
+    if branch and branch.startswith("refs/heads/"):
+        return f"refs/remotes/origin/{branch.removeprefix('refs/heads/')}"
+    return None
+
+
+def _seed_green(repo: Path, ref: str, branch: str, published: str) -> str:
+    tip = _ref_commit(repo, branch)
+    if not tip or not _is_ancestor(repo, published, tip):
+        raise CheckoutChanged(f"cannot seed {ref}: {_origin_ref(branch)} is not an ancestor of {branch}")
+    # Create once. The seed is a verification base, with no exact-tip push proof.
+    result = _git(repo, "update-ref", "--stdin", check=False, data=(
+        f"verify {branch} {tip}\noption no-deref\ncreate {ref} {published}\n"
+    ))
+    if green := _ref_commit(repo, ref):
+        return green
+    raise CheckoutChanged(f"could not seed {ref}: {result.stderr.strip()}")
+
+
+def _seed_lane_base(store, repo: Path, ref: str, *, enabled: Callable[[], bool]) -> str | None:
+    if green := _ref_commit(repo, ref):
+        return green
+    current = _symbolic_ref(repo, "HEAD")
+    bound = _symbolic_ref(repo, _branch_binding(ref))
+    branch = bound or current
+    published = _ref_commit(repo, _origin_ref(branch))
+    if not branch or not published or (bound is None and not enabled()):
+        return None
+    if current != branch:
+        raise CheckoutChanged(f"cannot seed {ref}: check out its landing branch {branch}")
+    if bound is None:
+        with _conn(store) as conn:
+            bound = _bind_lane_branch(conn, repo, ref, initial=branch, legacy=branch)
+        if bound != branch:
+            raise CheckoutChanged(f"cannot bind {ref} to its landing branch {branch}")
+    return _seed_green(repo, ref, branch, published)
+
+
+def _batching_enabled(engine) -> bool:
+    recipes = discover_recipes(engine.paths.shared_root, engine.repo)
+    return any(_load_gate_recipe(engine, name).gate_batching.enabled for name in recipes)
+
+
+def seed_push_base(engine, remote_sha: str | None) -> None:
+    repo = engine.repo
+    ref = green_ref(repo, engine.paths.root)
+    green = _seed_lane_base(engine.store, repo, ref, enabled=lambda: _batching_enabled(engine))
+    if not green and remote_sha and remote_sha.strip("0") and _batching_enabled(engine):
+        raise CheckoutChanged(
+            f"cannot seed {ref}: check out the landing branch and fetch its published tip from origin"
+        )
+
+
 def _proof_on_landing_branch(
     repo: Path, name: str, sha: str, *, required_branch: str | None = None, allow_deleted: bool = False
 ) -> bool:
@@ -709,7 +767,7 @@ def _proof_on_landing_branch(
 def _require_exact_push_proof(repo: Path, tip: str, branch: str | None, destination: str | None) -> None:
     refs = _git(
         repo, "for-each-ref", f"--merged={tip}", "--format=%(refname) %(objectname)",
-        GREEN_REF, LANE_GREEN_REFS, VERIFIED_REFS,
+        GREEN_REF, LANE_GREEN_REFS, VERIFIED_REFS, WAIVED_REFS,
     ).stdout.splitlines()
     if branch and branch.startswith("refs/heads/") and destination in (None, branch):
         for line in refs:
@@ -1202,16 +1260,6 @@ def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> 
     return sorted(rows, key=cmp_to_key(compare))
 
 
-def _verified_batch_base(repo: Path, head: str, green: str | None, branch: str | None) -> str | None:
-    if green and _is_ancestor(repo, green, head):
-        return green
-    if branch and branch.startswith("refs/heads/"):
-        published = _ref_commit(repo, f"refs/remotes/origin/{branch.removeprefix('refs/heads/')}")
-        if published and _is_ancestor(repo, published, head):
-            return published
-    return None
-
-
 def _fallback_batch_base(repo: Path, head: str) -> str:
     default_ref = _symbolic_ref(repo, "refs/remotes/origin/HEAD")
     default = _ref_commit(repo, default_ref)
@@ -1244,18 +1292,18 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
         return {"result": "skipped", "why": "a recorded batch landing has yet to settle"}
     head = _head(repo)
     ref = green_ref(repo, engine.paths.root)
-    green = _ref_commit(repo, ref)
+    if rows:
+        rows = _batch_history(store, repo, rows, head)
+    green = _seed_lane_base(store, repo, ref, enabled=lambda: bool(rows) or _batching_enabled(engine))
     current = _symbolic_ref(repo, "HEAD")
     branch = _symbolic_ref(repo, _branch_binding(ref))
-    verified_base = _verified_batch_base(repo, head, green, branch or current)
+    verified_base = green if green and _is_ancestor(repo, green, head) else None
     if not rows and (
         verified_base == head
-        or not (green or _git(repo, "for-each-ref", f"--merged={head}", VERIFIED_REFS).stdout)
+        or not (green or _git(repo, "for-each-ref", f"--merged={head}", VERIFIED_REFS, WAIVED_REFS).stdout)
     ):
         return {"result": "skipped", "why": "no pending landings"}
     _require_checkout(engine, head, branch or current)
-    if rows:
-        rows = _batch_history(store, repo, rows, head)
     if branch is None:
         with _conn(store) as conn:
             branch = _bind_lane_branch(conn, repo, ref, initial=current, legacy=current)
@@ -1491,6 +1539,7 @@ def _clear(store, beads, repo: Path, why: str) -> list[str]:
         raise CheckoutChanged("restore the interrupted bisect before clearing the batch")
     rows = open_rows(store, repo)
     if rows:
+        _seed_lane_base(store, repo, green_ref(repo, store.path.parent), enabled=lambda: True)
         _publish_refs(repo, {f"{WAIVED_REFS}/{row['sha']}": row["sha"] for row in rows})
     now = utcnow().isoformat()
     with _conn(store) as conn:
