@@ -19,6 +19,14 @@ class ClaudeRunner(CLIRunner):
     default_model = "sonnet"
     supports_native_schema = True
 
+    # Owner request 2026-12-08: Claude Code's experimental code mode may raise
+    # efficiency. It is a default: a recipe's `runners.claude.env` (or
+    # `claude-write`) that sets the variable, e.g. to "0", wins.
+    default_env = {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}
+
+    def __init__(self, *args, env: dict[str, str] | None = None, **kwargs) -> None:
+        super().__init__(*args, env={**self.default_env, **(env or {})}, **kwargs)
+
     def new_session_id(self) -> str | None:
         # `--session-id <uuid>`: the id is known before the call ends, so a
         # call stopped at the time limit can still be resumed.

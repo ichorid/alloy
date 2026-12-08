@@ -647,3 +647,14 @@ def test_codex_readonly_gets_no_workspace_write_overrides():
     runner = RunnerRegistry({"codex-readonly": {"writable_roots": ["/opt/flutter"]}}).get("codex-readonly")
     argv = runner.build_command("hi", model=None, effort=None, structured_schema=None)
     assert not any(arg.startswith("sandbox_workspace_write") for arg in argv)
+
+
+def test_claude_runners_enable_experimental_code_mode_unless_a_recipe_overrides():
+    from alloy.runners.claude import ClaudeRunner, ClaudeWriteRunner
+
+    for cls in (ClaudeRunner, ClaudeWriteRunner):
+        assert cls().env_overrides["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == "1"
+        assert cls(env={"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}).env_overrides[
+            "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
+        ] == "0"
+        assert cls(env={"X": "1"}).env_overrides["X"] == "1"
