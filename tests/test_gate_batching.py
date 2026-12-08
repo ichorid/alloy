@@ -1905,6 +1905,140 @@ async def test_push_guard_requires_proof_for_the_exact_pushed_tip(engine):
     assert _gate_cli(engine, "pending", "--ref", descendant, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
 
 
+@pytest.mark.parametrize("operation", ["own gate", "manual commit", "waiver", "rollback"])
+async def test_manual_gate_proves_ordinary_tip(engine, fake_harnesses, monkeypatch, operation):
+    repo = engine.repo
+    _recipe(repo)
+    _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+
+    if operation == "own gate":
+        config = replace(_batched_fast_track(["mypkg/**"], gate_always=("mypkg/**",)), graph="fast-track")
+        monkeypatch.setattr(engine, "load_config", lambda name: config)
+        fake_harnesses.configure({"implement": GREEN_GATED_FAST_TRACK})
+        bead = bd_create(repo, "own gate", alloy_recipe="batchy")
+        run = await engine.run(bead)
+        assert run.outcome == "done"
+        with engine.store.connect() as conn:
+            assert [r["outcome"] for r in conn.execute(
+                "SELECT outcome FROM check_runs WHERE run_id = ? AND stage = 'landing-gate'", (run.run_id,)
+            )] == ["pass"]
+    elif operation == "waiver":
+        _land(engine, "waived", {"mypkg/b.py": "B = 1\n"})
+        assert _gate_cli(engine, "clear", "--why", "exercise a cleared landing").exit_code == 0
+    else:
+        (repo / "README.md").write_text("ordinary change\n")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-qm", "update README")
+        if operation == "rollback":
+            ordinary = _git(repo, "rev-parse", "HEAD")
+            _, green = _land(engine, "later verified landing", {"mypkg/c.py": "C = 1\n"})
+            assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+            _git(repo, "reset", "--hard", ordinary)
+            refused = await gate_batch.run_batch_gate(engine)
+            assert "does not descend from" in refused["why"]
+            assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+            _git(repo, "merge", "--no-ff", "-s", "ours", "-qm", "roll back tree", gate_batch.GREEN_REF)
+            assert _git(repo, "rev-parse", "HEAD^{tree}") == _git(repo, "rev-parse", f"{ordinary}^{{tree}}")
+
+    tip = _git(repo, "rev-parse", "HEAD")
+    assert not gate_batch.open_rows(engine.store, repo)
+    refused = _gate_cli(engine, "pending", "--fail-if-pending")
+    verdict = await gate_batch.run_batch_gate(engine)
+    assert verdict["result"] == "green", verdict
+    assert refused.exit_code == EXIT_GATE_PENDING and "alloy gate run" in refused.output
+    assert verdict["checks"] == 1
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == tip != green
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
+@pytest.mark.parametrize("main_landing", [False, True])
+@pytest.mark.parametrize("delete_branch", [False, True])
+def test_gate_proves_merge_from_verified_lane(engine, tmp_path, delete_branch, main_landing):
+    repo = engine.repo
+    _recipe(repo)
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(trial.repo)
+    _, lane_sha = _land(trial, "trial landing", {"mypkg/a.py": "A = 1\n"})
+    assert _gate_cli(trial, "run").exit_code == 0
+    assert _gate_cli(trial, "pending", "--fail-if-pending").exit_code == 0
+    _git(repo, "merge", "--no-ff", "-qm", "merge the verified lane", "trial")
+    if delete_branch:
+        _git(repo, "worktree", "remove", "--force", str(trial.repo))
+        _git(repo, "branch", "-d", "trial")
+        assert _gate_cli(engine, "pending", "--ref", lane_sha, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+    if main_landing:
+        _, main_sha = _land(engine, "main landing", {"mypkg/b.py": "B = 1\n"})
+        assert _gate_cli(engine, "run").exit_code == 0
+        assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == main_sha
+    else:
+        assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+        verdict = _gate_cli(engine, "run", "--json")
+        assert verdict.exit_code == 0, verdict.output
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
+async def test_manual_gate_uses_last_green_as_base_and_keeps_proof_on_red(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    _profile(
+        repo,
+        f'test "$ALLOY_GATE_BASE" = {green} || exit 1\n'
+        'test "$ALLOY_GATE_HEAD" = "$(git rev-parse HEAD)" || exit 1\n' + BROKEN_CHECK,
+    )
+    (repo / "mypkg/b.py").write_text("BROKEN = 1\n")
+    _git(repo, "add", "mypkg/b.py")
+    _git(repo, "commit", "-qm", "broken manual commit")
+    assert (await gate_batch.run_batch_gate(engine))["result"] == gate_batch.RED_UNATTRIBUTED
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+    (repo / "mypkg/b.py").write_text("FIXED = 1\n")
+    _git(repo, "commit", "-qam", "repair the manual commit")
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == 0
+
+
+async def test_manual_gate_refuses_to_cover_an_unregistered_landing(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    _git(repo, "commit", "--allow-empty", "-qm", "t-crash: interrupted landing\n\nAlloy-Gate: pending")
+    refused = await gate_batch.run_batch_gate(engine)
+    assert "unverified landings outside this batch" in refused["why"]
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+
+
+async def test_manual_gate_requires_an_eligible_command(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    _recipe(repo, check="printf ALLOY_GATE_CHECKS=1", raw=True)
+    _git(repo, "commit", "--allow-empty", "-qm", "ordinary tip")
+    verdict = await gate_batch.run_batch_gate(engine)
+    assert verdict["result"] == "skipped" and "ineligible" in verdict["why"]
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+
+
+async def test_manual_gate_refuses_unrelated_history(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    unrelated = _git(repo, "commit-tree", "HEAD^{tree}", "-m", "same tree with unrelated history")
+    _git(repo, "reset", "--hard", unrelated)
+
+    verdict = await gate_batch.run_batch_gate(engine)
+    assert verdict["result"] == "skipped"
+    assert "does not descend from" in verdict["why"]
+    assert f"git branch recover-gate HEAD && git reset --keep {gate_batch.GREEN_REF}" in verdict["why"]
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+
+
 async def test_existing_in_place_landing_can_bind_its_lane_after_upgrade(engine):
     from alloy.store import RUN_DONE
 

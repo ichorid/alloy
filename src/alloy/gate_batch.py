@@ -48,7 +48,7 @@ from typing import Any, Iterable, Iterator
 
 from alloy import beads as bd
 from alloy import check_stats
-from alloy.config import CommandSpec, ConfigError, RecipeConfig
+from alloy.config import CommandSpec, ConfigError, RecipeConfig, discover_recipes
 from alloy.lanes import DEFAULT_LANE, root_lane
 from alloy.models import CheckRequest, CheckResult, utcnow
 from alloy.procs import pid_alive
@@ -686,13 +686,18 @@ def _publish_refs(repo: Path, updates: dict[str, str], *, branch_tip: tuple[str,
     _git(repo, "update-ref", "--stdin", data=commands)
 
 
-def _proof_on_landing_branch(repo: Path, name: str, sha: str) -> bool:
+def _proof_on_landing_branch(repo: Path, name: str, sha: str, *, allow_deleted: bool = False) -> bool:
     lane, sep, _ = name.removeprefix(f"{VERIFIED_REFS}/").partition("/")
     if not sep:
         return False
     branch = _symbolic_ref(repo, f"{LANE_BRANCH_REFS}/{lane}")
-    branch_tip = _ref_commit(repo, branch)
-    return bool(branch and branch.startswith("refs/heads/") and branch_tip and _is_ancestor(repo, sha, branch_tip))
+    if not branch or not branch.startswith("refs/heads/"):
+        return False
+    if branch_tip := _ref_commit(repo, branch):
+        return _is_ancestor(repo, sha, branch_tip)
+    # Merged history retains its landing evidence after source branch cleanup.
+    # Only a live landing branch can authorize an exact-tip push.
+    return allow_deleted and _git(repo, "show-ref", "--exists", branch, check=False).returncode == 2
 
 
 def _require_exact_push_proof(repo: Path, tip: str) -> None:
@@ -706,7 +711,10 @@ def _require_exact_push_proof(repo: Path, tip: str) -> None:
             return
     # A proof pins the checked tree. It cannot cover a commit after it.
     if refs:
-        raise CheckoutChanged(f"no batch gate proof on its landing branch covers pushed tip {tip[:12]}")
+        raise CheckoutChanged(
+            f"no batch gate proof on its landing branch covers pushed tip {tip[:12]}; "
+            "run `alloy gate run` on the lane's landing branch"
+        )
 
 
 def _unverified_trailers(repo: Path, tip: str, *, validate_branches: bool = False) -> Iterator[dict[str, Any]]:
@@ -732,7 +740,7 @@ def _unverified_trailers(repo: Path, tip: str, *, validate_branches: bool = Fals
             continue
         if (
             validate_branches and name.startswith(f"{VERIFIED_REFS}/")
-            and not _proof_on_landing_branch(repo, name, proof)
+            and not _proof_on_landing_branch(repo, name, proof, allow_deleted=True)
         ):
             continue
         covered.add(landing)
@@ -906,6 +914,30 @@ def _selected(engine, rows: list[dict[str, Any]]) -> list[tuple[CommandSpec, Rec
     return list(selected.values())
 
 
+def _manual_checks(engine, base: str, head: str) -> list[tuple[CommandSpec, RecipeConfig]]:
+    from alloy.recipes.landing_gate import gate_checks
+
+    paths = _git(engine.repo, "diff", "--name-only", "--no-renames", "-z", base, head, "--").stdout.split("\0")[:-1]
+    matching: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
+    fallback: dict[tuple[str, str], tuple[CommandSpec, RecipeConfig]] = {}
+    for name in discover_recipes(engine.paths.shared_root, engine.repo):
+        config = engine.load_config(name)
+        if not config.gate_batching.enabled:
+            continue
+        for spec in gate_checks(config.landing_gate, paths):
+            matching.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
+        for entry in config.landing_gate:
+            for spec in entry.checks:
+                fallback.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
+    checks = matching or fallback
+    if not checks:
+        raise MissingChecks("the manual batch selects no landing gate checks from batching-enabled recipes")
+    for spec, _ in checks.values():
+        if not can_batch(spec, repo=engine.repo):
+            raise MissingChecks(f"command is ineligible for a manual batch gate: {spec.cmd}")
+    return list(checks.values())
+
+
 _NO_TESTS = re.compile(
     r"\b(?:no tests (?:ran|collected|to run)|no affected (?:client |server )?tests|no server test files)\b",
     re.IGNORECASE,
@@ -1017,7 +1049,7 @@ async def _run(
     log_dir: Path,
     index: int,
     batch: str,
-    bead: str,
+    bead: str | None,
 ) -> CheckResult:
     from alloy.verify import run_check
 
@@ -1058,7 +1090,9 @@ async def _run(
     return result
 
 
-async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch: str, bead: str, counter: list[int]):
+async def _run_all(
+    engine, checks, *, base: str, head: str, log_dir: Path, batch: str, bead: str | None, counter: list[int]
+):
     """Run each check; (all results, the red ones)."""
     results, red = [], []
     tree_hash = _git(engine.repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
@@ -1078,7 +1112,7 @@ async def _run_all(engine, checks, *, base: str, head: str, log_dir: Path, batch
 
 
 async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
-    """Run the batch gate for the open landings of `engine.repo` on HEAD.
+    """Test open landings or the lane's commits after its last green tip.
     Returns a summary: {result: green|red|red-unattributed|skipped, ...}."""
     try:
         with checkout_lock(engine.repo, gate=True):
@@ -1118,6 +1152,36 @@ def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> 
     return ordered, base
 
 
+def _verified_merge_base(repo: Path, head: str) -> str | None:
+    # A destination lane can need its first proof immediately after a merge.
+    # Compare against where its first parent and the verified history meet.
+    proofs = _git(
+        repo, "for-each-ref", f"--merged={head}", "--sort=-committerdate",
+        "--format=%(refname) %(objectname)", VERIFIED_REFS,
+    ).stdout.splitlines()
+    parent = _ref_commit(repo, f"{head}^1")
+    if parent is None:
+        return None
+    for line in proofs:
+        name, sha = line.split()
+        if _proof_on_landing_branch(repo, name, sha, allow_deleted=True):
+            base = _git(repo, "merge-base", parent, sha, check=False)
+            if base.returncode == 0:
+                return base.stdout.strip()
+    return None
+
+
+def _require_green_ancestry(repo: Path, ref: str, head: str, green: str) -> None:
+    if _is_ancestor(repo, green, head):
+        return
+    related = _git(repo, "merge-base", green, head, check=False).returncode == 0
+    recovery = (
+        f"`git merge --no-ff -s ours {ref} && alloy gate run` to verify the current tree with the green history"
+        if related else f"`git branch recover-gate HEAD && git reset --keep {ref}` before reapplying your changes"
+    )
+    raise CheckoutChanged(f"HEAD {head[:12]} does not descend from {ref} ({green[:12]}); run {recovery}")
+
+
 async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     store, repo = engine.store, engine.repo
     if any(run["status"] in (RUN_RUNNING, RUN_CLAIMING) and pid_alive(run["pid"]) for run in store.active_runs(repo)):
@@ -1125,30 +1189,37 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     _restore_interrupted(store, repo)
     asked = status(store, repo).get("request")
     rows = open_rows(store, repo)
-    if not rows:
-        return {"result": "skipped", "why": "no pending landings"}
     if unsettled_landing_runs(store, repo, rows):
         return {"result": "skipped", "why": "a recorded batch landing has yet to settle"}
     head = _head(repo)
     ref = green_ref(repo, engine.paths.root)
+    green = _ref_commit(repo, ref)
+    base = green or (_verified_merge_base(repo, head) if not rows else None)
+    if not rows and (base is None or base == head):
+        return {"result": "skipped", "why": "no pending landings"}
     current = _symbolic_ref(repo, "HEAD")
     branch = _symbolic_ref(repo, _branch_binding(ref))
     _require_checkout(engine, head, branch or current)
-    rows, base = _batch_history(store, repo, rows, head)
+    if green:
+        _require_green_ancestry(repo, ref, head, green)
+    if rows:
+        rows, base = _batch_history(store, repo, rows, head)
     if branch is None:
-        with store.connect() as conn:
-            branch = _bind_lane_branch(conn, repo, ref, legacy=current)
+        with _conn(store) as conn:
+            branch = _bind_lane_branch(conn, repo, ref, initial=current, legacy=current)
         if branch is None:
             raise CheckoutChanged(f"cannot identify the landing branch for {ref}")
         _require_checkout(engine, head, branch)
     known = {row["sha"] for row in rows}
-    uncovered = [row["sha"][:12] for row in _unverified_trailers(repo, head) if row["sha"] not in known]
+    uncovered = [
+        row["sha"][:12] for row in _unverified_trailers(repo, head, validate_branches=True) if row["sha"] not in known
+    ]
     if uncovered:
         return {"result": "skipped", "why": f"HEAD has unverified landings outside this batch: {', '.join(uncovered)}"}
-    checks = _selected(engine, rows)
+    checks = _selected(engine, rows) if rows else _manual_checks(engine, base, head)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
-    newest = rows[-1]["bead_id"]
+    newest = rows[-1]["bead_id"] if rows else None
     counter = [0]
     log.info("%s: batch gate over %d landing(s), %d check(s) (%s)", batch, len(rows), len(checks), reason)
     started = utcnow()
@@ -1202,6 +1273,8 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str, ref: str, 
     # Prove exactly the landings selected for this lane's gate. An unrelated
     # pending trailer merged into this tree needs proof from its own gate.
     updates = {ref: head, **{f"{VERIFIED_REFS}/{lane}/{row['sha']}": head for row in rows}}
+    if not rows:
+        updates[f"{VERIFIED_REFS}/{lane}/tip-{head}"] = head
     try:
         _publish_refs(repo, updates, branch_tip=(branch, head))
     except subprocess.CalledProcessError as exc:
@@ -1217,7 +1290,7 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str, ref: str, 
         _bead_metadata(engine.beads, row["bead_id"], GREEN)
     store.events.emit(
         EVENT_GATE_BATCH,
-        bead=rows[-1]["bead_id"],
+        bead=rows[-1]["bead_id"] if rows else "",
         reason=f"batch gate green over {len(rows)} landing(s)",
         result=GREEN,
         batch=batch,
@@ -1234,7 +1307,9 @@ async def _bisect(
     first_red = red[0][2]
     culprit = None
     why = first_red.refused or "red on the base or between recorded landings"
-    if not any(result.refused for _, _, result in red):
+    if not rows:
+        why = first_red.refused or "the manual batch has no recorded landings"
+    elif not any(result.refused for _, _, result in red):
         culprit, why = await _find_culprit(engine, rows, red, head, batch, log_dir, counter)
         _require_checkout(engine, head, branch)
     if culprit is None:
@@ -1242,8 +1317,9 @@ async def _bisect(
         _set_status(store, repo, RED_UNATTRIBUTED, detail=detail)
         store.events.emit(
             "stalled",
-            bead=rows[-1]["bead_id"],
-            reason=f"gate batch red, not caused by its landings: {detail}; `alloy gate clear --why ...` after a look",
+            bead=rows[-1]["bead_id"] if rows else "",
+            reason=f"gate batch red, not caused by its landings: {detail}; `alloy gate clear --why ...` after a look"
+            if rows else f"manual batch gate red: {detail}; run `alloy gate run` again after repairing the tip",
             stage="gate-batch",
             result=RED_UNATTRIBUTED,
             batch=batch,

@@ -1029,6 +1029,8 @@ def gate_pending(
         for r in rows:
             console.print(f"  {r['sha'][:12]} {r['bead_id']} ({r['state']})")
         console.print(f"last verified lane ref: {payload['green_ref']}")
+        if fail_if_pending:
+            console.print("Run `alloy gate run` on the lane that owns the pending landings.")
     else:
         console.print(f"no unverified landing reachable from {ref} (gate batch {payload['state']})")
     if fail_if_pending and rows:
@@ -1042,7 +1044,7 @@ def gate_run(
     why: Optional[str] = WhyOption,
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
-    """Test a private checkout of the current batch now (stop the scheduler first)."""
+    """Test the lane tip, including ordinary commits after green. Stop the scheduler first."""
     from alloy import gate_batch
 
     engine = _engine(repo, root)
