@@ -2031,14 +2031,12 @@ def _commit_broken_docs(repo):
     _git(repo, "commit", "-qm", "break the docs gate")
 
 
-@pytest.mark.parametrize("manual_commit", ["before", "after", "empty queue"])
-def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, tmp_path, monkeypatch, manual_commit):
+@pytest.fixture
+def guarded_origin(engine, tmp_path, monkeypatch):
     repo = engine.repo
-    _docs_gate(repo)
-    _, green = _land(engine, "establish green", {"mypkg/seed.py": "SEED = 1\n"})
-    assert _gate_cli(engine, "run").exit_code == 0
     remote = tmp_path / "remote.git"
-    _git(repo, "init", "--bare", "-q", str(remote))
+    _git(repo, "init", "--bare", "-qb", "main", str(remote))
+    _git(repo, "remote", "add", "origin", str(remote))
     hooks = tmp_path / "hooks"
     hooks.mkdir()
     source = Path(__file__).resolve().parents[1]
@@ -2050,7 +2048,105 @@ def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, tmp_path, mo
     monkeypatch.setenv("ALLOY", str(wrapper))
     monkeypatch.setenv("ALLOY_ROOT", str(engine.paths.root))
     monkeypatch.setenv("PYTHONPATH", str(source / "src"))
-    _git(repo, "push", str(remote), "HEAD:main")
+    return remote
+
+
+def _push_refused(repo, reason, refspec="HEAD:main"):
+    pushed = subprocess.run(["git", "push", "origin", refspec], cwd=repo, capture_output=True, text=True)
+    assert pushed.returncode != 0 and reason in pushed.stdout + pushed.stderr, (pushed.stdout, pushed.stderr)
+
+
+def test_fast_forward_needs_destination_proof_even_at_a_verified_source_tip(engine, tmp_path, guarded_origin):
+    repo = engine.repo
+    (repo / "test_merge.py").write_text(
+        'from pathlib import Path\n\n'
+        'def test_merged_feature():\n'
+        '    feature = Path("mypkg/feature.py")\n'
+        '    assert not feature.exists() or "BROKEN" not in feature.read_text()\n'
+    )
+    _git(repo, "add", "test_merge.py")
+    _git(repo, "commit", "-qm", "add destination integration check")
+    baseline = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", "main")
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(trial.repo, check="echo ALLOY_GATE_CHECKS=1")
+    _, source_tip = _land(trial, "source feature", {"mypkg/feature.py": "BROKEN = True\n"})
+    assert _gate_cli(trial, "run").exit_code == 0
+    _git(repo, "push", "origin", "trial")
+    _git(repo, "merge", "--ff-only", "trial")
+    assert _git(repo, "rev-parse", "HEAD") == source_tip
+
+    recipes = repo / ".alloy/recipes"
+    recipes.mkdir(parents=True, exist_ok=True)
+    (recipes / "manual-verification.yaml").write_text(
+        'name: manual-verification\n'
+        'gate_batching: {enabled: true}\n'
+        'landing_gate:\n'
+        '  - paths: ["**"]\n'
+        '    checks:\n'
+        '      - cmd: pytest -q\n'
+        '        purpose: verify the merged tip\n'
+    )
+    red = _gate_cli(engine, "run", "--json")
+    assert red.exit_code == 1 and json.loads(red.stdout)["result"] == "red-unattributed", red.output
+    _push_refused(repo, "no batch gate proof", "main")
+    _push_refused(repo, "no batch gate proof", "trial:main")
+    _push_refused(repo, "no batch gate proof", f"{source_tip}:main")
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
+
+    (repo / "mypkg/feature.py").write_text("FIXED = True\n")
+    _git(repo, "commit", "-qam", "fix integration")
+    green = _gate_cli(engine, "run", "--json")
+    assert green.exit_code == 0 and json.loads(green.stdout)["checks"] == 1, green.output
+    _git(repo, "push", "origin", "HEAD:main")
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == _git(repo, "rev-parse", "HEAD")
+
+
+def test_first_destination_gate_covers_every_fast_forwarded_landing(engine, tmp_path, guarded_origin):
+    repo = engine.repo
+    _docs_gate(repo)
+    baseline = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", "main")
+    trial = _trial_lane(engine, tmp_path)
+    _recipe(trial.repo, check=BATCH_CHECK, raw=True)
+    (trial.repo / "handbook").mkdir()
+    _land(trial, "first source landing", {"mypkg/a.py": "A = 1\n", "handbook/release.txt": "BROKEN\n"})
+    _land(trial, "second source landing", {"mypkg/b.py": "B = 1\n"})
+    assert _gate_cli(trial, "run").exit_code == 0
+    _git(repo, "merge", "--ff-only", "trial")
+    _git(repo, "worktree", "remove", "--force", str(trial.repo))
+    _git(repo, "branch", "-d", "trial")
+
+    red = _gate_cli(engine, "run", "--json")
+    assert red.exit_code == 1 and json.loads(red.stdout)["result"] == "red-unattributed", red.output
+    _push_refused(repo, "no batch gate proof")
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
+
+
+def test_first_batch_covers_manual_commits_after_the_last_push(engine, guarded_origin):
+    repo = engine.repo
+    _docs_gate(repo)
+    baseline = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", "main")
+    bootstrap = _gate_cli(engine, "run", "--json")
+    assert bootstrap.exit_code == 1 and json.loads(bootstrap.stdout)["why"] == "no pending landings"
+    _commit_broken_docs(repo)
+    _land(engine, "first deferred bead", {"mypkg/feature.py": "FEATURE = 1\n"})
+    _push_refused(repo, "unverified landing")
+
+    red = _gate_cli(engine, "run", "--json")
+    assert red.exit_code == 1 and json.loads(red.stdout)["result"] == "red-unattributed", red.output
+    _push_refused(repo, "unverified landing")
+    assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
+
+
+@pytest.mark.parametrize("manual_commit", ["before", "after", "empty queue"])
+def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, guarded_origin, manual_commit):
+    repo = engine.repo
+    _docs_gate(repo)
+    _, green = _land(engine, "establish green", {"mypkg/seed.py": "SEED = 1\n"})
+    assert _gate_cli(engine, "run").exit_code == 0
+    _git(repo, "push", "origin", "HEAD:main")
 
     if manual_commit == "before":
         _commit_broken_docs(repo)
@@ -2062,11 +2158,9 @@ def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, tmp_path, mo
     verdict = _gate_cli(engine, "run", "--json")
     assert verdict.exit_code == 1 and json.loads(verdict.stdout)["result"] == "red-unattributed", verdict.output
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
-    pushed = subprocess.run(["git", "push", str(remote), "HEAD:main"], cwd=repo, capture_output=True, text=True)
-    assert pushed.returncode != 0
     expected = "no batch gate proof" if manual_commit == "empty queue" else "unverified landing"
-    assert expected in pushed.stdout + pushed.stderr
-    assert _git(remote, "rev-parse", "main") == green
+    _push_refused(repo, expected)
+    assert _git(guarded_origin, "rev-parse", "main") == green
 
     (repo / "handbook/release.txt").write_text("FIXED\n")
     if manual_commit == "after":
@@ -2076,8 +2170,8 @@ def test_docs_gate_blocks_push_after_an_unattributed_commit(engine, tmp_path, mo
     verdict = _gate_cli(engine, "run", "--json")
     assert verdict.exit_code == 0, verdict.output
     assert json.loads(verdict.stdout)["checks"] == (1 if manual_commit == "empty queue" else 2)
-    _git(repo, "push", str(remote), "HEAD:main")
-    assert _git(remote, "rev-parse", "main") == _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", "HEAD:main")
+    assert _git(guarded_origin, "rev-parse", "main") == _git(repo, "rev-parse", "HEAD")
 
 
 @pytest.mark.parametrize("with_landing", [False, True])
