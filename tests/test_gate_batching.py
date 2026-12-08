@@ -2341,3 +2341,19 @@ async def test_existing_in_place_landing_can_bind_its_lane_after_upgrade(engine)
     assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
     assert _git(repo, "symbolic-ref", binding) == "refs/heads/main"
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == landing
+
+
+def test_wrapper_forms_with_dot_slash_and_several_profiles_can_batch(tmp_path):
+    from alloy import gate_batch as gb
+    from alloy.config import CommandSpec
+
+    def ok(cmd):
+        return gb.can_batch(CommandSpec(cmd=cmd, purpose="p", timeout_minutes=5), repo=tmp_path)
+
+    assert ok("scripts/run_tests.sh unit")
+    assert ok("./scripts/run_tests.sh client-gates")
+    assert ok("./scripts/run_tests.sh server-mr client-affected")
+    assert not ok("./scripts/run_tests.sh client-gates --flag")
+    assert not ok("./scripts/run_tests.sh client-gates > out.txt")
+    assert not ok("./scripts/run_tests.sh ../x")
+    assert not ok("./scripts/other.sh unit")

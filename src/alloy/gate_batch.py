@@ -936,8 +936,12 @@ def _batch_runner(command: str, trusted_command: str, *, repo: Path) -> str | No
     if not args or any(arg.split("=", 1)[0] in _PREVIEW_FLAGS for arg in args[1:]):
         return None
     program = args[0]
+    if program.startswith("./"):
+        program = program[2:]  # `./scripts/run_tests.sh` is the same tracked wrapper
     if program == "scripts/run_tests.sh":
-        return "wrapper" if len(args) == 2 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args[1]) else None
+        profile = r"[a-zA-Z0-9][a-zA-Z0-9_-]*"
+        # One or more profile names, nothing else (no flags, paths or redirections).
+        return "wrapper" if len(args) >= 2 and all(re.fullmatch(profile, arg) for arg in args[1:]) else None
     if program == "pytest" or (program == "python" and args[1:3] == ["-m", "pytest"]):
         return "pytest" if _external_runner(program, repo) else None
     if command == trusted_command:
