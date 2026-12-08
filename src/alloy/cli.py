@@ -999,6 +999,8 @@ def gate_pending(
     fail_if_pending: bool = typer.Option(
         False, "--fail-if-pending", help="Exit 3 when any is found (a push recipe's first check, a pre-push hook)"
     ),
+    local_ref: Optional[str] = typer.Option(None, "--local-ref", help="Local ref reported by Git pre-push"),
+    remote_ref: Optional[str] = typer.Option(None, "--remote-ref", help="Destination ref reported by Git pre-push"),
     json: bool = typer.Option(False, "--json", help="Machine-readable output"),
 ) -> None:
     """Landings whose batch landing gate has not been green yet (pending or red)."""
@@ -1006,7 +1008,9 @@ def gate_pending(
 
     engine = _engine(repo, root)
     try:
-        rows = gate_batch.pending_reachable(engine.store, engine.repo, ref, verify_green_ref=fail_if_pending)
+        rows = gate_batch.pending_reachable(
+            engine.store, engine.repo, ref, verify_green_ref=fail_if_pending, local_ref=local_ref, remote_ref=remote_ref
+        )
     except gate_batch.CheckoutChanged as exc:
         if json:
             _emit({"ref": ref, "error": str(exc)}, True)

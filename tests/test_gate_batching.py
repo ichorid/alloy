@@ -1940,11 +1940,7 @@ async def test_manual_gate_proves_ordinary_tip(engine, fake_harnesses, monkeypat
             _, green = _land(engine, "later verified landing", {"mypkg/c.py": "C = 1\n"})
             assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
             _git(repo, "reset", "--hard", ordinary)
-            refused = await gate_batch.run_batch_gate(engine)
-            assert "does not descend from" in refused["why"]
             assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
-            _git(repo, "merge", "--no-ff", "-s", "ours", "-qm", "roll back tree", gate_batch.GREEN_REF)
-            assert _git(repo, "rev-parse", "HEAD^{tree}") == _git(repo, "rev-parse", f"{ordinary}^{{tree}}")
 
     tip = _git(repo, "rev-parse", "HEAD")
     assert not gate_batch.open_rows(engine.store, repo)
@@ -2025,7 +2021,7 @@ def _docs_gate(repo, *, command=DOCS_CHECK):
 
 
 def _commit_broken_docs(repo):
-    (repo / "handbook").mkdir()
+    (repo / "handbook").mkdir(exist_ok=True)
     (repo / "handbook/release.txt").write_text("BROKEN\n")
     _git(repo, "add", "handbook/release.txt")
     _git(repo, "commit", "-qm", "break the docs gate")
@@ -2126,6 +2122,10 @@ def test_first_destination_gate_covers_every_fast_forwarded_landing(engine, tmp_
 def test_first_batch_covers_manual_commits_after_the_last_push(engine, guarded_origin):
     repo = engine.repo
     _docs_gate(repo)
+    (repo / "handbook").mkdir()
+    (repo / "handbook/published.txt").write_text("Already published\n")
+    _git(repo, "add", "handbook")
+    _git(repo, "commit", "-qm", "publish baseline docs")
     baseline = _git(repo, "rev-parse", "HEAD")
     _git(repo, "push", "origin", "main")
     bootstrap = _gate_cli(engine, "run", "--json")
@@ -2135,7 +2135,10 @@ def test_first_batch_covers_manual_commits_after_the_last_push(engine, guarded_o
     _push_refused(repo, "unverified landing")
 
     red = _gate_cli(engine, "run", "--json")
-    assert red.exit_code == 1 and json.loads(red.stdout)["result"] == "red-unattributed", red.output
+    verdict = json.loads(red.stdout)
+    assert red.exit_code == 1 and verdict["result"] == "red-unattributed", red.output
+    logs = (engine.paths.logs / verdict["batch"]).glob("*.log")
+    assert any("docs test failed" in log.read_text() for log in logs)
     _push_refused(repo, "unverified landing")
     assert _git(guarded_origin, "rev-parse", "refs/heads/main") == baseline
 
@@ -2232,19 +2235,24 @@ async def test_manual_gate_requires_an_eligible_command(engine):
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
 
 
-async def test_manual_gate_refuses_unrelated_history(engine):
+async def test_manual_gate_checks_the_whole_tree_when_the_rewritten_tip_is_a_root(engine, guarded_origin):
     repo = engine.repo
-    _recipe(repo)
+    _docs_gate(repo)
     _, green = _land(engine, "first verified landing", {"mypkg/a.py": "A = 1\n"})
     assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
-    unrelated = _git(repo, "commit-tree", "HEAD^{tree}", "-m", "same tree with unrelated history")
+    _git(repo, "push", "origin", "main")
+    _commit_broken_docs(repo)
+    unrelated = _git(repo, "commit-tree", "HEAD^{tree}", "-m", "rewrite as a single commit")
     _git(repo, "reset", "--hard", unrelated)
+    assert _gate_cli(engine, "pending", "--fail-if-pending").exit_code == EXIT_GATE_PENDING
 
-    verdict = await gate_batch.run_batch_gate(engine)
-    assert verdict["result"] == "skipped"
-    assert "does not descend from" in verdict["why"]
-    assert f"git branch recover-gate HEAD && git reset --keep {gate_batch.GREEN_REF}" in verdict["why"]
+    assert (await gate_batch.run_batch_gate(engine))["result"] == gate_batch.RED_UNATTRIBUTED
     assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == green
+    (repo / "handbook/release.txt").write_text("FIXED\n")
+    _git(repo, "commit", "--amend", "-qa", "--no-edit")
+    verdict = await gate_batch.run_batch_gate(engine)
+    assert verdict["result"] == "green" and verdict["checks"] == 2, verdict
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == _git(repo, "rev-parse", "HEAD")
 
 
 async def test_existing_in_place_landing_can_bind_its_lane_after_upgrade(engine):

@@ -688,12 +688,16 @@ def _publish_refs(repo: Path, updates: dict[str, str], *, branch_tip: tuple[str,
     _git(repo, "update-ref", "--stdin", data=commands)
 
 
-def _proof_on_landing_branch(repo: Path, name: str, sha: str, *, allow_deleted: bool = False) -> bool:
+def _proof_on_landing_branch(
+    repo: Path, name: str, sha: str, *, required_branch: str | None = None, allow_deleted: bool = False
+) -> bool:
     lane, sep, _ = name.removeprefix(f"{VERIFIED_REFS}/").partition("/")
     if not sep:
         return False
     branch = _symbolic_ref(repo, f"{LANE_BRANCH_REFS}/{lane}")
     if not branch or not branch.startswith("refs/heads/"):
+        return False
+    if required_branch is not None and branch != required_branch:
         return False
     if branch_tip := _ref_commit(repo, branch):
         return _is_ancestor(repo, sha, branch_tip)
@@ -702,17 +706,22 @@ def _proof_on_landing_branch(repo: Path, name: str, sha: str, *, allow_deleted: 
     return allow_deleted and _git(repo, "show-ref", "--exists", branch, check=False).returncode == 2
 
 
-def _require_exact_push_proof(repo: Path, tip: str) -> None:
+def _require_exact_push_proof(repo: Path, tip: str, branch: str | None, destination: str | None) -> None:
     refs = _git(
         repo, "for-each-ref", f"--merged={tip}", "--format=%(refname) %(objectname)",
         GREEN_REF, LANE_GREEN_REFS, VERIFIED_REFS,
     ).stdout.splitlines()
-    for line in refs:
-        name, sha = line.split()
-        if sha == tip and name.startswith(f"{VERIFIED_REFS}/") and _proof_on_landing_branch(repo, name, sha):
-            return
+    if branch and branch.startswith("refs/heads/") and destination in (None, branch):
+        for line in refs:
+            name, sha = line.split()
+            if sha == tip and name.startswith(f"{VERIFIED_REFS}/") and _proof_on_landing_branch(
+                repo, name, sha, required_branch=branch
+            ):
+                return
     # A proof pins the checked tree. It cannot cover a commit after it.
-    if refs:
+    pushed_branches = {branch, destination} - {None}
+    green_refs = _git(repo, "for-each-ref", "--format=%(refname)", GREEN_REF, LANE_GREEN_REFS).stdout.splitlines()
+    if refs or any(_symbolic_ref(repo, _branch_binding(ref)) in pushed_branches for ref in green_refs):
         raise CheckoutChanged(
             f"no batch gate proof on its landing branch covers pushed tip {tip[:12]}; "
             "run `alloy gate run` on the lane's landing branch"
@@ -813,7 +822,10 @@ def _restore_saved_head(repo: Path, head: str, branch: str | None) -> None:
         raise CheckoutChanged("the checkout has tracked modifications after the bisect")
 
 
-def pending_reachable(store, repo: Path, ref: str = "HEAD", *, verify_green_ref: bool = False) -> list[dict[str, Any]]:
+def pending_reachable(
+    store, repo: Path, ref: str = "HEAD", *, verify_green_ref: bool = False,
+    local_ref: str | None = None, remote_ref: str | None = None,
+) -> list[dict[str, Any]]:
     """Open (pending or red) landings whose commit is reachable from `ref`:
     the commits a push of `ref` would publish unverified."""
     tip = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
@@ -821,7 +833,12 @@ def pending_reachable(store, repo: Path, ref: str = "HEAD", *, verify_green_ref:
     for row in _unverified_trailers(repo, tip, validate_branches=verify_green_ref):
         rows.setdefault(row["sha"], row)
     if verify_green_ref and not rows:
-        _require_exact_push_proof(repo, tip)
+        if local_ref is None:
+            # Interactive SHA checks use the current branch; hooks supply the actual ref.
+            named = _git(repo, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", ref).stdout.strip()
+            local_ref = named if named.startswith("refs/heads/") else "HEAD"
+        branch = _symbolic_ref(repo, "HEAD") if local_ref == "HEAD" else local_ref
+        _require_exact_push_proof(repo, tip, branch, remote_ref)
     return list(rows.values())
 
 
@@ -948,28 +965,31 @@ def _manual_checks(
     checks = matching or fallback
     if not checks:
         raise MissingChecks("the manual batch selects no landing gate checks from batching-enabled recipes")
-    for spec, _ in checks.values():
-        if not can_batch(spec, repo=engine.repo):
-            raise MissingChecks(f"command is ineligible for a manual batch gate: {spec.cmd}")
     return list(checks.values())
 
 
-def _batch_checks(engine, rows, known: set[str], base: str, head: str) -> list[tuple[CommandSpec, RecipeConfig]]:
-    if not rows:
-        return _manual_checks(engine, base, head)
-    checks = _selected(engine, rows)
-    history = _git(engine.repo, "rev-list", f"{base}..{head}", check=False)
-    if history.returncode:
-        raise MissingChecks(f"cannot determine which commits the batch covers: {history.stderr.strip()}")
-    if set(history.stdout.splitlines()) <= known:
-        return checks
+def _batch_checks(
+    engine, rows, known: set[str], base: str, head: str, *, whole_diff: bool
+) -> list[tuple[CommandSpec, RecipeConfig]]:
+    checks = _selected(engine, rows) if rows else []
+    if rows and not whole_diff:
+        history = _git(engine.repo, "rev-list", f"{base}..{head}", check=False)
+        if history.returncode:
+            raise MissingChecks(f"cannot determine which commits the batch covers: {history.stderr.strip()}")
+        if set(history.stdout.splitlines()) <= known:
+            return checks
 
     # The ledger covers only its own commits. Select direct-landing checks
     # against the same whole diff the batch commands will see.
     selected = {(spec.cmd, config.gate_batching.base_env): (spec, config) for spec, config in checks}
-    landing_recipes = {row["recipe"] for row in rows if row["recipe"]}
+    # A repair that already ran its own gate can join the batch with no deferred checks.
+    landing_recipes = {row["recipe"] for row in rows if row["recipe"] and row["commands"] != []}
     for spec, config in _manual_checks(engine, base, head, landing_recipes=landing_recipes):
-        selected.setdefault((spec.cmd, config.gate_batching.base_env), (spec, config))
+        key = (spec.cmd, config.gate_batching.base_env)
+        if key not in selected:
+            if not can_batch(spec, repo=engine.repo):
+                raise MissingChecks(f"command is ineligible for a manual batch gate: {spec.cmd}")
+            selected[key] = (spec, config)
     return list(selected.values())
 
 
@@ -1156,7 +1176,7 @@ async def run_batch_gate(engine, *, reason: str = "") -> dict[str, Any]:
         return {"result": "skipped", "why": str(exc)}
 
 
-def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> tuple[list[dict[str, Any]], str]:
+def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> list[dict[str, Any]]:
     for row in rows:
         sha = row["sha"]
         if _ref_commit(repo, sha) != sha or not _is_ancestor(repo, sha, head):
@@ -1179,54 +1199,38 @@ def _batch_history(store, repo: Path, rows: list[dict[str, Any]], head: str) -> 
         raise CheckoutChanged(f"pending landings {a[:12]} and {b[:12]} do not form an ancestry chain")
 
     # A recovered landing can be recorded after its descendants.
-    ordered = sorted(rows, key=cmp_to_key(compare))
-    oldest = ordered[0]["sha"]
-    base = _ref_commit(repo, f"{oldest}^")
-    if base is None:
-        raise CheckoutChanged(f"cannot identify the parent of pending landing {oldest[:12]}")
-    return ordered, base
+    return sorted(rows, key=cmp_to_key(compare))
 
 
-def _first_batch_base(repo: Path, landing_base: str, verified_base: str | None) -> str:
-    if verified_base is None:
-        return landing_base
-    # Include source history a manual gate would check as well as the first landing's diff.
-    common = _git(repo, "merge-base", landing_base, verified_base, check=False)
-    if common.returncode:
-        raise MissingChecks("cannot determine a common base for the pending landings and verified source history")
-    return common.stdout.strip()
-
-
-def _verified_merge_base(repo: Path, head: str) -> str | None:
-    # A destination lane may receive more commits before its first proof.
-    # Find when the verified history first entered its first-parent chain.
-    proofs = _git(
-        repo, "for-each-ref", f"--merged={head}", "--sort=-committerdate",
-        "--format=%(refname) %(objectname)", VERIFIED_REFS,
-    ).stdout.splitlines()
-    for line in proofs:
-        name, sha = line.split()
-        if _proof_on_landing_branch(repo, name, sha, allow_deleted=True):
-            descendants = _git(repo, "rev-list", "--first-parent", "--ancestry-path", "--reverse", f"{sha}..{head}")
-            integration = descendants.stdout.partition("\n")[0] or head
-            parent = _ref_commit(repo, f"{integration}^1")
-            if parent is None:
-                continue
-            base = _git(repo, "merge-base", parent, sha, check=False)
-            if base.returncode == 0:
-                return base.stdout.strip()
+def _verified_batch_base(repo: Path, head: str, green: str | None, branch: str | None) -> str | None:
+    if green and _is_ancestor(repo, green, head):
+        return green
+    if branch and branch.startswith("refs/heads/"):
+        published = _ref_commit(repo, f"refs/remotes/origin/{branch.removeprefix('refs/heads/')}")
+        if published and _is_ancestor(repo, published, head):
+            return published
     return None
 
 
-def _require_green_ancestry(repo: Path, ref: str, head: str, green: str) -> None:
-    if _is_ancestor(repo, green, head):
-        return
-    related = _git(repo, "merge-base", green, head, check=False).returncode == 0
-    recovery = (
-        f"`git merge --no-ff -s ours {ref} && alloy gate run` to verify the current tree with the green history"
-        if related else f"`git branch recover-gate HEAD && git reset --keep {ref}` before reapplying your changes"
-    )
-    raise CheckoutChanged(f"HEAD {head[:12]} does not descend from {ref} ({green[:12]}); run {recovery}")
+def _fallback_batch_base(repo: Path, head: str) -> str:
+    default_ref = _symbolic_ref(repo, "refs/remotes/origin/HEAD")
+    default = _ref_commit(repo, default_ref)
+    if default is None:
+        configured = _git(repo, "config", "--get", "init.defaultBranch", check=False).stdout.strip()
+        default = _ref_commit(repo, _local_branch_ref(configured))
+        default = default or _ref_commit(repo, "refs/heads/main") or _ref_commit(repo, "refs/heads/master")
+    if default and default != head:
+        common = _git(repo, "merge-base", default, head, check=False)
+        if common.returncode not in (0, 1):
+            common.check_returncode()
+        if common.returncode == 0 and (base := common.stdout.strip()) != head:
+            return base
+
+    if _git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":
+        raise MissingChecks("cannot determine the root of shallow batch history")
+    root = _git(repo, "rev-list", "--first-parent", "--max-parents=0", head).stdout.strip()
+    # A root tip has no predecessor. Compare its entire tree to the empty tree.
+    return root if root != head else _git(repo, "hash-object", "-t", "tree", "--stdin", data="").stdout.strip()
 
 
 async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
@@ -1241,18 +1245,17 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     head = _head(repo)
     ref = green_ref(repo, engine.paths.root)
     green = _ref_commit(repo, ref)
-    verified_base = None if green else _verified_merge_base(repo, head)
-    base = green or verified_base
-    if not rows and (base is None or base == head):
-        return {"result": "skipped", "why": "no pending landings"}
     current = _symbolic_ref(repo, "HEAD")
     branch = _symbolic_ref(repo, _branch_binding(ref))
+    verified_base = _verified_batch_base(repo, head, green, branch or current)
+    if not rows and (
+        verified_base == head
+        or not (green or _git(repo, "for-each-ref", f"--merged={head}", VERIFIED_REFS).stdout)
+    ):
+        return {"result": "skipped", "why": "no pending landings"}
     _require_checkout(engine, head, branch or current)
-    if green:
-        _require_green_ancestry(repo, ref, head, green)
     if rows:
-        rows, landing_base = _batch_history(store, repo, rows, head)
-        base = green or _first_batch_base(repo, landing_base, verified_base)
+        rows = _batch_history(store, repo, rows, head)
     if branch is None:
         with _conn(store) as conn:
             branch = _bind_lane_branch(conn, repo, ref, initial=current, legacy=current)
@@ -1265,7 +1268,8 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     ]
     if uncovered:
         return {"result": "skipped", "why": f"HEAD has unverified landings outside this batch: {', '.join(uncovered)}"}
-    checks = _batch_checks(engine, rows, known, base, head)
+    base = verified_base or _fallback_batch_base(repo, head)
+    checks = _batch_checks(engine, rows, known, base, head, whole_diff=verified_base is None)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
     newest = rows[-1]["bead_id"] if rows else None
@@ -1419,7 +1423,9 @@ async def _find_culprit(engine, rows, red, head: str, batch: str, log_dir: Path,
     for row in reversed(rows):
         if row["sha"] != current:
             return None, f"a commit outside the batch at {current[:12]} could have contributed to the failure"
-        parent = _git(engine.repo, "rev-parse", f"{current}^").stdout.strip()
+        parent = _ref_commit(engine.repo, f"{current}^")
+        if parent is None:
+            return None, f"no predecessor is available for {current[:12]}"
         # Comparing the predecessor to itself can make an affected suite skip
         # the very tests we need evidence about. Compare it to the failing tip.
         results, red_on_parent = await _run_all(
