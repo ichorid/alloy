@@ -1843,3 +1843,38 @@ async def test_direct_batch_run_refuses_a_checkout_outside_its_bound_branch(engi
     assert engine.beads.show(bead).status == "open"
     assert _git(repo, "rev-parse", "HEAD") == head
     assert gate_batch.open_rows(engine.store, repo) == before
+
+
+@pytest.mark.parametrize("startup", [False, True])
+async def test_requested_red_gate_waits_for_orphaned_culprit_repair(engine, monkeypatch, startup):
+    repo, store = engine.repo, engine.store
+    _recipe(repo)
+    culprit, broken = _land(engine, "broken", {"mypkg/b.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["culprit"] == culprit
+    run_id, _, _ = engine._claim(engine.beads.show(culprit), "batchy")
+    store.update_run(run_id, branch="main", worktree=str(repo), base_commit=broken, pid=None)
+    (repo / "mypkg/b.py").write_text("FIXED = 1\n")
+    assert [row["run_id"] for row in store.orphaned_runs()] == [run_id]
+    why = "recheck the repair"
+    assert gate_batch.request(store, repo, why) == 1
+    scheduler = Scheduler(engine=engine, once=True)
+    adopted = []
+
+    async def adopt(record):
+        adopted.append(record["run_id"])
+        assert gate_batch.status(store, repo)["request"] == why
+        _git(repo, "commit", "-qam", "finish the adopted repair")
+        from alloy.store import RUN_DONE
+        store.update_run(run_id, status=RUN_DONE, pid=None)
+        return True
+
+    monkeypatch.setattr(scheduler, "_adopt", adopt)
+    if startup:
+        assert await scheduler.recover() == [culprit]
+    else:
+        assert await scheduler.tick() is True
+    assert adopted == [run_id]
+    assert gate_batch.status(store, repo)["request"] == why
+    assert await scheduler.tick() is True
+    assert gate_batch.status(store, repo)["state"] == "idle"
+    assert not gate_batch.open_rows(store, repo)

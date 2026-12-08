@@ -339,7 +339,10 @@ class Scheduler:
         for record in orphans:
             if (
                 record.get("repo") not in (None, str(repo))
-                or (gate_due and record["run_id"] not in landings)
+                or (
+                    gate_due and record["run_id"] not in landings
+                    and not gate_batch.is_culprit(store, repo, record["bead_id"])
+                )
                 or (record["run_id"] not in landings and self._gate_holds(record["bead_id"]))
             ):
                 continue
@@ -448,7 +451,10 @@ class Scheduler:
             orphans = store.orphaned_runs()
             landings = gate_batch.interrupted_landings(store, repo, orphans)
             for record in orphans:
-                if record["run_id"] in landings:
+                if record["run_id"] in landings or (
+                    record.get("repo") in (None, str(repo))
+                    and gate_batch.is_culprit(store, repo, record["bead_id"])
+                ):
                     return bool(await self._adopt(record))
             summary = await gate_batch.run_batch_gate(self.engine, reason=why)
         except Exception:
