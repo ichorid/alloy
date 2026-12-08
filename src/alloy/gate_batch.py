@@ -58,6 +58,7 @@ log = logging.getLogger("alloy.gate_batch")
 GATE_TRAILER = "Alloy-Gate: pending"
 GREEN_REF = "refs/alloy/gate-green"
 LANE_GREEN_REFS = "refs/alloy/gate-green-lanes"
+LANE_BRANCH_REFS = "refs/alloy/gate-branches"
 VERIFIED_REFS = "refs/alloy/gate-verified"
 WAIVED_REFS = "refs/alloy/gate-waived"
 RUN_TRAILER = "Alloy-Run"
@@ -374,6 +375,15 @@ def record_landing(
         ).fetchone()
         if existing is not None:
             return int(existing["id"])
+        repo_path = Path(repo)
+        ref = green_ref(repo_path, store.path.parent)
+        if not _symbolic_ref(repo_path, _branch_binding(ref)):
+            run = conn.execute("SELECT branch FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            branch = _local_branch_ref(run["branch"]) if run is not None else _symbolic_ref(repo_path, "HEAD")
+            tip = _ref_commit(repo_path, branch)
+            landing = _ref_commit(repo_path, sha)
+            if tip and landing and _is_ancestor(repo_path, landing, tip):
+                _bind_lane_branch(conn, repo_path, ref, initial=branch)
         cursor = conn.execute(
             "INSERT INTO gate_batch_landings (repo, bead_id, run_id, sha, paths_json, recipe, batch_size, state,"
             " created_at, note, gate_request, epic, rule, reason, est_gate_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -564,9 +574,11 @@ def _is_ancestor(repo: Path, sha: str, tip: str) -> bool:
     return proc.returncode == 0
 
 
-def _require_checkout(engine, head: str) -> None:
+def _require_checkout(engine, head: str, branch: str) -> None:
     if _head(engine.repo) != head:
         raise CheckoutChanged(f"HEAD changed during the batch gate (expected {head[:12]})")
+    if _symbolic_ref(engine.repo, "HEAD") != branch or _ref_commit(engine.repo, branch) != head:
+        raise CheckoutChanged(f"batch gate requires HEAD on its landing branch {branch}")
     if dirty := engine.primary_checkout_dirty():
         raise CheckoutChanged(dirty)
 
@@ -581,8 +593,50 @@ def green_ref(repo: Path, root: Path) -> str:
     return f"{LANE_GREEN_REFS}/{lane_key}"
 
 
-def _publish_refs(repo: Path, updates: dict[str, str]) -> None:
-    _git(repo, "update-ref", "--stdin", data="".join(f"update {ref} {sha}\n" for ref, sha in updates.items()))
+def _branch_binding(ref: str) -> str:
+    return f"{LANE_BRANCH_REFS}/{ref.rsplit('/', 1)[-1]}"
+
+
+def _symbolic_ref(repo: Path, ref: str) -> str | None:
+    return _git(repo, "symbolic-ref", "--no-recurse", "-q", ref, check=False).stdout.strip() or None
+
+
+def _local_branch_ref(branch: str | None) -> str | None:
+    return f"refs/heads/{branch}" if branch and branch != "HEAD" else None
+
+
+def _ref_commit(repo: Path, ref: str | None) -> str | None:
+    if ref is None:
+        return None
+    result = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _bind_lane_branch(conn, repo: Path, ref: str, *, initial: str | None = None) -> str | None:
+    binding = _branch_binding(ref)
+    if branch := _symbolic_ref(repo, binding):
+        return branch
+    # Older batches already recorded their branch in the run ledger. Never
+    # infer it from whatever happens to be checked out when the gate runs.
+    history = conn.execute(
+        "SELECT DISTINCT runs.branch FROM gate_batch_landings "
+        "LEFT JOIN runs ON gate_batch_landings.run_id = runs.run_id WHERE gate_batch_landings.repo = ?",
+        (str(repo),),
+    ).fetchall()
+    if len(history) > 1:
+        return None
+    branch = _local_branch_ref(history[0]["branch"]) if history else initial
+    if branch:
+        _git(repo, "update-ref", "--stdin", data=f"symref-create {binding} {branch}\n", check=False)
+    return _symbolic_ref(repo, binding)
+
+
+def _publish_refs(repo: Path, updates: dict[str, str], *, branch_tip: tuple[str, str] | None = None) -> None:
+    commands = "".join(f"option no-deref\nupdate {ref} {sha}\n" for ref, sha in updates.items())
+    if branch_tip is not None:
+        branch, head = branch_tip
+        commands = f"option no-deref\nverify {branch} {head}\n" + commands
+    _git(repo, "update-ref", "--stdin", data=commands)
 
 
 def _unverified_trailers(repo: Path, tip: str) -> Iterator[dict[str, Any]]:
@@ -673,10 +727,21 @@ def _restore_saved_head(repo: Path, head: str, branch: str | None) -> None:
         raise CheckoutChanged("the checkout has tracked modifications after the bisect")
 
 
-def pending_reachable(store, repo: Path, ref: str = "HEAD") -> list[dict[str, Any]]:
+def pending_reachable(store, repo: Path, ref: str = "HEAD", *, verify_green_ref: bool = False) -> list[dict[str, Any]]:
     """Open (pending or red) landings whose commit is reachable from `ref`:
     the commits a push of `ref` would publish unverified."""
     tip = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
+    if verify_green_ref:
+        # A Git pre-push hook receives object IDs as well as ref names. Check
+        # matching green refs even when pushed by SHA or from another lane.
+        green_refs = _git(
+            repo, "for-each-ref", f"--points-at={tip}", "--format=%(refname)", GREEN_REF, LANE_GREEN_REFS
+        ).stdout.splitlines()
+        for green in green_refs:
+            branch = _symbolic_ref(repo, _branch_binding(green))
+            branch_tip = _ref_commit(repo, branch)
+            if not branch_tip or not _is_ancestor(repo, tip, branch_tip):
+                raise CheckoutChanged(f"{green} is outside its landing branch ({branch or 'unknown branch'})")
     rows = {row["sha"]: row for row in open_rows(store, repo) if _is_ancestor(repo, row["sha"], tip)}
     for row in _unverified_trailers(repo, tip):
         rows.setdefault(row["sha"], row)
@@ -966,6 +1031,12 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     if unsettled_landing_runs(store, repo, rows):
         return {"result": "skipped", "why": "a recorded batch landing has yet to settle"}
     head = _head(repo)
+    ref = green_ref(repo, engine.paths.root)
+    with store.connect() as conn:
+        branch = _bind_lane_branch(conn, repo, ref)
+    if branch is None:
+        raise CheckoutChanged(f"cannot identify the landing branch for {ref}")
+    _require_checkout(engine, head, branch)
     missing = [row["sha"][:12] for row in rows if not _is_ancestor(repo, row["sha"], head)]
     if missing:
         return {"result": "skipped", "why": f"pending landings are missing from HEAD: {', '.join(missing)}"}
@@ -973,7 +1044,6 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     uncovered = [row["sha"][:12] for row in _unverified_trailers(repo, head) if row["sha"] not in known]
     if uncovered:
         return {"result": "skipped", "why": f"HEAD has unverified landings outside this batch: {', '.join(uncovered)}"}
-    _require_checkout(engine, head)
     checks = _selected(engine, rows)
     batch = f"gate-batch-{uuid.uuid4().hex[:12]}"
     log_dir = engine.paths.logs / batch
@@ -985,12 +1055,12 @@ async def _run_batch_gate(engine, reason: str) -> dict[str, Any]:
     _, red = await _run_all(
         engine, checks, base=base, head=head, log_dir=log_dir, batch=batch, bead=newest, counter=counter
     )
-    _require_checkout(engine, head)
+    _require_checkout(engine, head, branch)
     if not red:
-        _green(engine, rows, batch, head)
+        _green(engine, rows, batch, head, ref, branch)
         summary = {"result": GREEN, "batch": batch, "landings": [r["bead_id"] for r in rows], "checks": len(checks)}
     else:
-        summary = await _bisect(engine, rows, red, head=head, batch=batch, log_dir=log_dir, counter=counter)
+        summary = await _bisect(engine, rows, red, head=head, branch=branch, batch=batch, log_dir=log_dir, counter=counter)
     _record_run(
         store, repo, batch=batch, reason=reason, rows=rows, checks=len(checks), summary=summary, started=started
     )
@@ -1021,13 +1091,16 @@ def _record_run(store, repo, *, batch: str, reason: str, rows, checks: int, summ
         log.warning("%s: could not record the batch gate run", batch, exc_info=True)
 
 
-def _green(engine, rows: list[dict[str, Any]], batch: str, head: str) -> None:
+def _green(engine, rows: list[dict[str, Any]], batch: str, head: str, ref: str, branch: str) -> None:
     store, repo = engine.store, engine.repo
-    ref = green_ref(repo, engine.paths.root)
     lane = ref.rsplit("/", 1)[-1]
     # Prove exactly the landings selected for this lane's gate. An unrelated
     # pending trailer merged into this tree needs proof from its own gate.
-    _publish_refs(repo, {ref: head, **{f"{VERIFIED_REFS}/{lane}/{row['sha']}": head for row in rows}})
+    updates = {ref: head, **{f"{VERIFIED_REFS}/{lane}/{row['sha']}": head for row in rows}}
+    try:
+        _publish_refs(repo, updates, branch_tip=(branch, head))
+    except subprocess.CalledProcessError as exc:
+        raise CheckoutChanged(f"could not publish the green batch on {branch}: {exc.stderr.strip()}") from exc
     now = utcnow().isoformat()
     with _conn(store) as conn:
         conn.executemany(
@@ -1048,7 +1121,7 @@ def _green(engine, rows: list[dict[str, Any]], batch: str, head: str) -> None:
     log.info("%s: batch gate green; %s -> %s", batch, ref, head[:12])
 
 
-async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
+async def _bisect(engine, rows, red, *, head: str, branch: str, batch: str, log_dir: Path, counter: list[int]) -> dict[str, Any]:
     """Attribute red only across an adjacent failing commit and green parent."""
     store, repo = engine.store, engine.repo
     first_red = red[0][2]
@@ -1056,7 +1129,7 @@ async def _bisect(engine, rows, red, *, head: str, batch: str, log_dir: Path, co
     why = first_red.refused or "red on the base or between recorded landings"
     if not any(result.refused for _, _, result in red):
         culprit, why = await _find_culprit(engine, rows, red, head, batch, log_dir, counter)
-        _require_checkout(engine, head)
+        _require_checkout(engine, head, branch)
     if culprit is None:
         detail = f"{batch}: {_label(red[0][0])} could not be attributed ({why}); log {first_red.log_path}"
         _set_status(store, repo, RED_UNATTRIBUTED, detail=detail)

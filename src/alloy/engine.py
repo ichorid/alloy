@@ -608,7 +608,8 @@ class Engine:
             # Every bead runs directly in the primary checkout, on whatever
             # branch is already checked out there -- no isolated worktree, no
             # separate bead branch.
-            worktree = Worktree(bead.id, self.repo, "", base_commit or worktrees.head(self.repo))
+            branch = worktrees.current_branch() if config.gate_batching.enabled else ""
+            worktree = Worktree(bead.id, self.repo, branch, base_commit or worktrees.head(self.repo))
             # `run()` always creates this run's own row before calling here,
             # so on a true first-ever dispatch this run_id is the only row
             # for the bead. A resume/orphan-adopt (`not fresh`) or a fresh

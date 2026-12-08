@@ -291,6 +291,9 @@ the safety nets close a group whose `here` bead lands late.
   `alloy gate run` exits successfully only after a green verdict.
   For the main lane, the last verified ref is `refs/alloy/gate-green`:
   `git push origin refs/alloy/gate-green:refs/heads/<branch>`.
+  Alloy binds each green ref to the branch where the lane lands. The batch
+  gate runs on that branch, and the push guard rejects a green ref whose
+  commit is no longer reachable from its landing branch.
 - **Lanes.** Each lane has its own checkout, `--root` and `alloy.db`, so its
   groups, status row and holds are its own: a red group in a lane whose
   branch is not `main` holds only that lane's dispatch and stays on that

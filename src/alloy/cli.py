@@ -1005,7 +1005,14 @@ def gate_pending(
     from alloy import gate_batch
 
     engine = _engine(repo, root)
-    rows = gate_batch.pending_reachable(engine.store, engine.repo, ref)
+    try:
+        rows = gate_batch.pending_reachable(engine.store, engine.repo, ref, verify_green_ref=fail_if_pending)
+    except gate_batch.CheckoutChanged as exc:
+        if json:
+            _emit({"ref": ref, "error": str(exc)}, True)
+        else:
+            err.print(str(exc), markup=False)
+        raise typer.Exit(EXIT_GATE_PENDING) from exc
     state = gate_batch.status(engine.store, engine.repo)
     payload = {
         "ref": ref,

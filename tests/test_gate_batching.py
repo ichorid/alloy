@@ -339,6 +339,49 @@ def test_the_push_guard_refuses_unverified_landings(engine):
     assert json.loads(as_json.stdout)["pending"][0]["sha"] == sha
 
 
+@pytest.mark.parametrize("detached", [False, True])
+async def test_batch_gate_requires_the_branch_that_landed_the_batch(engine, detached):
+    repo = engine.repo
+    _recipe(repo)
+    _land(engine, "first batch", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    previous_green = _git(repo, "rev-parse", gate_batch.GREEN_REF)
+    bead, broken = _land(engine, "breaks the gate", {"mypkg/b.py": "BROKEN = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "red"
+    checkout = ("--detach",) if detached else ("-b", "topic")
+    _git(repo, "checkout", "-q", *checkout)
+    (repo / "mypkg/b.py").write_text("FIXED = 1\n")
+    _git(repo, "commit", "-qam", "fix the gate")
+    repair = _git(repo, "rev-parse", "HEAD")
+
+    verdict = await gate_batch.run_batch_gate(Engine.open(repo, engine.paths.root))
+
+    assert verdict["result"] == "skipped"
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == previous_green
+    assert [row["sha"] for row in gate_batch.open_rows(engine.store, repo)] == [broken]
+    assert engine.beads.show(bead).status == "open"
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "--ff-only", repair)
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    assert _git(repo, "rev-parse", gate_batch.GREEN_REF) == repair
+
+
+async def test_push_guard_rejects_a_green_ref_outside_its_lane_branch(engine):
+    repo = engine.repo
+    _recipe(repo)
+    _land(engine, "green", {"mypkg/a.py": "A = 1\n"})
+    assert (await gate_batch.run_batch_gate(engine))["result"] == "green"
+    _git(repo, "checkout", "-qb", "topic")
+    _git(repo, "commit", "--allow-empty", "-qm", "topic-only change")
+    topic = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", gate_batch.GREEN_REF, topic)
+    _git(repo, "checkout", "-q", "main")
+
+    assert gate_batch.pending_reachable(engine.store, repo, topic) == []
+    for ref in (gate_batch.GREEN_REF, topic):  # the hook passes the SHA
+        assert _gate_cli(engine, "pending", "--ref", ref, "--fail-if-pending").exit_code == EXIT_GATE_PENDING
+
+
 # -- the engine -------------------------------------------------------------------------
 
 
