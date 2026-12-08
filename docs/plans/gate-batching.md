@@ -374,10 +374,8 @@ commands with the affected lane's checkout and Alloy root.
 - **A destination merge needs a manual verification recipe.** Run the gate
   on the destination branch after merging. This applies to fast-forwards too,
   even when the source branch already has a proof for the same SHA.
-  For a pytest project, save this as
-  `.alloy/recipes/manual-verification.yaml` in the destination checkout.
-  For other runners, point `cmd` at a tracked full-suite profile such as
-  `scripts/run_tests.sh full`.
+  Save this as `.alloy/recipes/manual-verification.yaml` in the destination
+  checkout, with a tracked `scripts/run_tests.sh` that implements `full`.
   Keep the existing bead recipes and recipe assignments.
 
   ```yaml
@@ -386,8 +384,32 @@ commands with the affected lane's checkout and Alloy root.
   landing_gate:
     - paths: ["**"]
       checks:
-        - cmd: pytest -q
+        - cmd: scripts/run_tests.sh full
           purpose: verify the merged tip
+  ```
+
+  Batching rejects shell globs in check commands. If an existing recipe
+  selects `pytest -q tests/test_*.py` for the merge, move it into a `docs`
+  profile. For pytest, the executable `scripts/run_tests.sh` can use this
+  dispatch. Commit the script before running the gate.
+
+  ```sh
+  #!/bin/sh
+  set -eu
+  case "$1" in
+    full) exec pytest -q ;;
+    docs) exec pytest -q tests/test_*.py ;;
+    *) exit 2 ;;
+  esac
+  ```
+
+  Use the profile in the existing recipe's `landing_gate` entry.
+
+  ```yaml
+  - paths: ["handbook/**"]
+    checks:
+      - cmd: scripts/run_tests.sh docs
+        purpose: verify docs
   ```
 
   From the destination checkout run
