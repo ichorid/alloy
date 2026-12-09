@@ -15,6 +15,7 @@ from alloy.models import (
     AgentResult,
     Attempt,
     CheckResult,
+    CodeReviewVerdict,
     JudgeDecision,
     ScopeVerdict,
     VerifierAction,
@@ -148,7 +149,7 @@ async def classify(
 
 
 # Gate verdicts whose `reason` is the whole signal a human later reads.
-_SANITY_CHECKED = (AcceptanceVerdict, ScopeVerdict)
+_SANITY_CHECKED = (AcceptanceVerdict, CodeReviewVerdict, ScopeVerdict)
 
 
 def answer_of(role: str, result: AgentResult, *, model_cls, default):

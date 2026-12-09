@@ -42,7 +42,7 @@ _MODEL_FAMILIES: tuple[tuple[str, str], ...] = (
     ("composer", "cursor"),
 )
 _RUNNER_FAMILIES = {"claude": "anthropic", "claude-write": "anthropic", "codex": "openai", "codex-readonly": "openai"}
-EVALUATOR_ROLES = ("acceptance", "judge")
+EVALUATOR_ROLES = ("acceptance", "judge", "review")
 
 
 def model_family(spec: RoleSpec) -> str | None:

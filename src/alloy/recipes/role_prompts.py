@@ -773,6 +773,51 @@ def acceptance_prompt(
     return assemble(ACCEPTANCE_STATIC, "", "", task, volatile).text
 
 
+REVIEW_STATIC = """You are statically reviewing a finished coding task before its landing checks run.
+You are read-only: you cannot edit code, you never run anything yourself, and you never
+ask for more verification. Alloy runs the landing checks after you; they are the only
+test authority. Your job is to read the diff and the tests and decide whether together
+they cover every acceptance criterion.
+
+Choose exactly one decision:
+- "accept" -- the diff satisfies every acceptance criterion and the tests cover them
+- "repair" -- the diff or its tests visibly fall short of a listed criterion; say in
+  `reason` exactly what must change
+
+Tests that were weakened, skipped or deleted are not evidence: if a criterion rests only
+on such a test, repair. A criterion no command can settle (a device, a visual check, a
+manual step) is never a reason to repair: list it in `follow_ups` and decide on the rest.
+Anything beyond the listed criteria (an extra edge case, hardening, style) also goes to
+`follow_ups`, not to a repair.
+
+Set `criteria_met` to true when the diff and its tests cover every listed acceptance
+criterion, whatever your decision. Give a confidence between 0 and 1."""
+
+
+def review_prompt(
+    acceptance: str,
+    diff: str,
+    changed_tests: list[str],
+    checks_this_iteration: list[dict[str, Any]],
+    not_ours: str = "",
+) -> str:
+    """The `review` role (gated-review). `checks_this_iteration` are shown as
+    headlines only (command, pass/fail, counts): the review judges the diff,
+    not the logs. `not_ours` is `known_red.excused_note` with
+    `EVALUATOR_ADVICE`."""
+    task = f"## Acceptance criteria\n{acceptance or '(none stated)'}"
+    results = [CheckResult.model_validate(item) for item in checks_this_iteration]
+    headlines = "\n".join(_render_check_lines(results)) or "(no checks were run this iteration)"
+    volatile = f"""{_diff_section(diff)}
+
+## Tests changed by the implementer
+{chr(10).join(changed_tests) or "(none)"}
+
+## Checks the implementer ran (this iteration)
+{headlines}{_section_after(not_ours)}"""
+    return assemble(REVIEW_STATIC, "", "", task, volatile).text
+
+
 VERIFIER_STATIC = f"""You are choosing the next verification check for a coding task. You are read-only:
 you cannot edit code and you never run anything yourself. Do not modify any file. Alloy runs
 the command(s) you name, in the worktree root, exactly as written, and shows you the result.

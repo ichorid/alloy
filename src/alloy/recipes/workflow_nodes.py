@@ -1008,19 +1008,21 @@ def _budget_landed_update(ctx, state: TddState, breach: str, decision: JudgeDeci
     }
 
 
-def _file_follow_up(ctx, request: str) -> str | None:
+def _file_follow_up(ctx, request: str, *, why: str | None = None) -> str | None:
     """A P3 alloy-bug for what the acceptance gate asked beyond the bead's
     criteria (bench full-6/toy-2: every criterion green, five iterations spent
-    on an extra overflow edge case, twelve dependents blocked). Best effort."""
+    on an extra overflow edge case, twelve dependents blocked). Best effort.
+    `why` replaces the description's opening sentence (the review gate)."""
     if ctx.beads is None:
         return None
+    why = why or (
+        f"The acceptance gate asked for this beyond {ctx.bead.id}'s acceptance criteria, which "
+        "were all met when the run's budget ran out:"
+    )
     try:
         return ctx.beads.create_bug(
             title=f"Follow-up from {ctx.bead.id}: {ctx.bead.title}",
-            description=(
-                f"The acceptance gate asked for this beyond {ctx.bead.id}'s acceptance criteria, which "
-                f"were all met when the run's budget ran out:\n\n{request}"
-            ),
+            description=f"{why}\n\n{request}",
             acceptance=request,
             discovered_from=ctx.bead.id,
             priority=3,
@@ -1201,16 +1203,22 @@ def _make_node_guard(ctx):
     return guard
 
 
-def _make_node_route(_dispatch_critics, *, gated: bool = False, verify_node: bool = False):
+def _make_node_route(_dispatch_critics, *, gated: bool = False, verify_node: bool = False, review: bool = False):
     """`gated`: the recipe has a `landing_gate`, so a run that would finish
     done goes through the `landing_gate` node (alloy.recipes.landing_gate)
     instead of the final broader pass: the gate already is the operator's
     declared landing step, and a second "broadest check" on top of it ran the
-    whole suite twice and timed out against the per-check cap."""
+    whole suite twice and timed out against the per-check cap.
+
+    `review`: the recipe has a `review` role (gated-review), so a done change
+    the review has not accepted yet goes to the `review` node first
+    (alloy.recipes.review_gate); its accept comes back here and goes on."""
 
     def route(state: TddState) -> str | list[Send]:
         decision = (state.get("decision") or {}).get("decision", "retry")
         if decision == "done":
+            if review and not state.get("review_passed"):
+                return "review"
             if gated:
                 # The landing gate's own checks are the final word; a red one
                 # is an ordinary new iteration (see landing_gate.py).
@@ -1397,12 +1405,16 @@ def _make_node_finish(ctx, remember_check_hints, remember_calibration):
         ctx.set_stage("finished", iteration=state.get("iteration", 0))
         decision = JudgeDecision.model_validate(state.get("decision") or {"decision": "abort", "reason": "no decision"})
         outcome = Outcome.DONE if decision.decision == "done" else Outcome.FAILED
+        reason = decision.reason
         if outcome is Outcome.DONE:
             remember_check_hints(state)
+            follow_ups = state.get("review_follow_ups") or []
+            if follow_ups:
+                reason = f"{reason} | review follow-ups: {'; '.join(follow_ups)}"
         remember_calibration(state)
         return {
             "outcome": outcome.value,
-            "outcome_reason": decision.reason,
+            "outcome_reason": reason,
             "stage": "finished",
         }
 

@@ -77,6 +77,12 @@ class TddState(TypedDict, total=False):
     cycles, since anything a later check finds is a direct result of its own
     diff."""
     landing_gate_route: str | None  # where the landing gate sent the run (alloy.recipes.landing_gate)
+    review_passed: bool
+    review_follow_ups: list[str]
+    """gated-review only (FastTrackState): the review accepted this change,
+    and what it left for later. Declared here because `route` and `finish`
+    read them, and LangGraph hands a node or branch only the keys of its
+    annotated input schema (TddState)."""
     gate_pending: dict[str, Any] | None  # {paths, deferred, checks}: a batched landing (alloy.gate_batch)
     landing_gate_base_failures: dict[str, Any]  # gate cmd -> {files, failures} rerun on the base commit
     known_red: dict[str, str]  # failing test key -> pre-existing | flaky (alloy.recipes.known_red)
@@ -160,6 +166,11 @@ class FastTrackState(TypedDict, total=False):
     landing_gate_base_failures: dict[str, Any]
     known_red: dict[str, str]
     reroute: dict[str, Any] | None  # {recipe, reason} once `escalate:` fired; the engine reroutes
+    # gated-review (a `review` role): the static review before the landing gate.
+    review_passed: bool  # the review accepted this change; implement resets it
+    review_rounds: int  # repairs the review asked for (limits.max_review_rounds)
+    review: dict[str, Any] | None  # the last CodeReviewVerdict
+    review_follow_ups: list[str]  # what the review left for later; appended to outcome_reason
 
     stage: str
     outcome: str | None

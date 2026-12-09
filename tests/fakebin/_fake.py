@@ -21,6 +21,7 @@ DEFAULT_ESTIMATE_STRUCTURED = {
 
 ROLE_MARKERS = [
     ("timeout_resume", "Alloy stopped your previous turn"),
+    ("review", "You are statically reviewing a finished coding task"),
     ("context", "You are gathering context"),
     ("estimate", "You are estimating how hard this task is"),
     ("refine", "You are refining a task before anyone works on it"),

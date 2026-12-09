@@ -121,7 +121,15 @@ class ComplexitySpec:
         return cls(routing=routing, escalate_after_retries=retries, tiers=tiers)
 
 
-DEFAULT_CHEAP_ROLES: tuple[str, ...] = ("verifier", "acceptance", "harvest", "triage", "estimate", "judge")
+DEFAULT_CHEAP_ROLES: tuple[str, ...] = (
+    "verifier",
+    "acceptance",
+    "harvest",
+    "triage",
+    "estimate",
+    "judge",
+    "review",
+)
 """Roles whose calls spend `limits.max_cheap_agent_calls` instead of
 `limits.max_agent_calls`: short, bounded calls that a long verify loop makes
 many of, and that should not starve the implementer of budget."""
@@ -142,6 +150,10 @@ class Limits:
 
     max_iterations: int = 5
     max_consiliums: int = 1
+    max_review_rounds: int = 2
+    """gated-review only: how many times the `review` role may send a done
+    run back to implement. A repair past this is accepted and recorded as a
+    follow-up, never parked."""
     max_wall_time_minutes: float = 90.0
     max_agent_calls: int = 20
     max_agent_calls_by_tier: dict[str, int] = field(default_factory=dict)
@@ -179,6 +191,7 @@ class Limits:
         return cls(
             max_iterations=int(raw.get("max_iterations", defaults.max_iterations)),
             max_consiliums=int(raw.get("max_consiliums", defaults.max_consiliums)),
+            max_review_rounds=max(0, int(raw.get("max_review_rounds", defaults.max_review_rounds))),
             max_wall_time_minutes=float(raw.get("max_wall_time_minutes", defaults.max_wall_time_minutes)),
             max_agent_calls=int(raw.get("max_agent_calls", defaults.max_agent_calls)),
             max_agent_calls_by_tier=_tier_map(raw, "max_agent_calls_by_tier"),

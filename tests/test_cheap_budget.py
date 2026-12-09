@@ -29,7 +29,7 @@ def test_defaults_keep_existing_recipes_working():
     assert limits.max_cheap_agent_calls == 40
     assert limits.max_cheap_agent_calls_by_tier == {}
     assert limits.cheap_roles == DEFAULT_CHEAP_ROLES
-    assert set(DEFAULT_CHEAP_ROLES) == {"verifier", "acceptance", "harvest", "triage", "estimate", "judge"}
+    assert set(DEFAULT_CHEAP_ROLES) == {"verifier", "acceptance", "harvest", "triage", "estimate", "judge", "review"}
     for name in ("tdd-loop", "tdd-loop-sonnet", "fast-track", "tdd-loop-jev"):
         load_recipe(name)  # still parses
 

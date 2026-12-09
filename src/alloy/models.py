@@ -296,6 +296,39 @@ class AcceptanceVerdict(BaseModel):
         }
 
 
+CODE_REVIEW_DECISIONS: tuple[str, ...] = ("accept", "repair")
+
+
+class CodeReviewVerdict(BaseModel):
+    """The `review` role's answer (gated-review): a static read of the diff
+    and the tests against the acceptance criteria. It never asks for more
+    verification; what no command can settle goes to `follow_ups`."""
+
+    decision: Literal["accept", "repair"]
+    reason: str = ""
+    follow_ups: list[str] = Field(default_factory=list)
+    confidence: float = 0.0
+    criteria_met: bool = False
+    """The diff and its tests cover every listed acceptance criterion; a
+    repair that says so asks for something beyond the criteria."""
+
+    @classmethod
+    def schema_for_agents(cls) -> dict[str, Any]:
+        # `decision` first: Jev classifies on the first enum-valued property.
+        return {
+            "type": "object",
+            "properties": {
+                "decision": {"type": "string", "enum": list(CODE_REVIEW_DECISIONS)},
+                "reason": {"type": "string"},
+                "follow_ups": {"type": "array", "items": {"type": "string"}},
+                "confidence": {"type": "number"},
+                "criteria_met": {"type": "boolean"},
+            },
+            "required": ["decision", "reason", "follow_ups", "confidence", "criteria_met"],
+            "additionalProperties": False,
+        }
+
+
 class ProjectSnapshot(BaseModel):
     """The bead-graph half of the project context packet, already rendered
     one line per bead. Every section is empty when `bd` could not answer."""
