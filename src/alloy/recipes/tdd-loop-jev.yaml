@@ -24,11 +24,13 @@ complexity:
       - {runner: claude-write, model: haiku, effort: low}
     medium:
       - {runner: cursor, model: composer-2.5}
+      - {runner: freehand, model: gpt-6.1-sol, effort: high}
       - {runner: codex, model: gpt-6.1-sol, effort: high}
       - {runner: claude-write, model: sonnet, effort: high}
     complex:
       - {runner: cursor, model: glm-5.2-high}
       - {runner: claude-write, model: claude-sonnet-5-5}
+      - {runner: freehand, model: gpt-6.1-sol}
       - {runner: codex, model: gpt-6.1-sol}
 
 roles:

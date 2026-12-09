@@ -44,8 +44,8 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 120
-# The bench toy project (seed, oracle, reference) is not Alloy code.
-extend-exclude = ["bench/sheet"]
+# The bench toy project (seed, oracle, reference) and vendored Freehand are not Alloy code.
+extend-exclude = ["bench/sheet", "vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "C901"]

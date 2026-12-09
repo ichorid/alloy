@@ -2,7 +2,8 @@ name: tdd-loop-sol-no-context
 
 # Same as tdd-loop-sonnet-no-context, except every primary Claude model slot
 # (sonnet, claude-sonnet-5-5, haiku, fable) is replaced by codex:gpt-6.1-sol,
-# with plain Sonnet kept as the backup model everywhere. The context-gathering
+# with plain Sonnet kept as the backup model everywhere. Sol writer entries in
+# the tiers run on the Freehand harness first, then on Codex CLI. The context-gathering
 # phase before writing tests is removed entirely: the graph
 # runs estimate straight off START (see build_graph(..., skip_context=True)
 # in recipes/tdd_loop.py). There is no "context" role here on purpose --
@@ -23,12 +24,15 @@ complexity:
       - {runner: cursor, model: composer-2.5}
       - {runner: codex, model: gpt-6-luna, timeout_minutes: 15}
       - {runner: claude-write, model: haiku, effort: low}   # alternative to luna (haiku 5.5)
+      - {runner: freehand, model: gpt-6.1-sol, effort: low, timeout_minutes: 15}
       - {runner: codex, model: gpt-6.1-sol, effort: low, timeout_minutes: 15}
       - {runner: claude-write, model: sonnet, effort: low}
     medium:
+      - {runner: freehand, model: gpt-6.1-sol, effort: high, timeout_minutes: 15}
       - {runner: codex, model: gpt-6.1-sol, effort: high, timeout_minutes: 15}
       - {runner: claude-write, model: sonnet, effort: high}
     complex:
+      - {runner: freehand, model: gpt-6.1-sol, effort: max, timeout_minutes: 15}
       - {runner: codex, model: gpt-6.1-sol, effort: max, timeout_minutes: 15}
       - {runner: cursor, model: glm-5.2-high}
       - {runner: claude-write, model: sonnet}

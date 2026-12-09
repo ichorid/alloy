@@ -80,18 +80,25 @@ def test_builtin_recipe_medium_tier_chain(recipe_name):
     assert medium.model == "composer-2.5"
     assert medium.effort is None
 
+    # GPT Sol runs on Freehand first, then on Codex CLI with the same settings.
     fb1 = medium.fallback
     assert fb1 is not None
-    assert fb1.runner == "codex"
+    assert fb1.runner == "freehand"
     assert fb1.model == "gpt-6.1-sol"
     assert fb1.effort == "high"
 
     fb2 = fb1.fallback
     assert fb2 is not None
-    assert fb2.runner == "claude-write"
-    assert fb2.model == "sonnet"
+    assert fb2.runner == "codex"
+    assert fb2.model == "gpt-6.1-sol"
     assert fb2.effort == "high"
-    assert fb2.fallback is None
+
+    fb3 = fb2.fallback
+    assert fb3 is not None
+    assert fb3.runner == "claude-write"
+    assert fb3.model == "sonnet"
+    assert fb3.effort == "high"
+    assert fb3.fallback is None
 
 
 @pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])

@@ -181,8 +181,18 @@ logs to `<repo>/.alloy/scheduler.log`.
 
 Roles can name a `fallback` runner in the recipe YAML (see `alloy recipes`):
 when the primary is missing, rate-limited or times out, the same prompt goes
-to the fallback and both attempts appear in `alloy logs`. The built-in
-recipes fall back from Codex to Claude Fable for implementation.
+to the fallback and both attempts appear in `alloy logs`. In the built-in
+recipes a GPT Sol writer slot runs on the `freehand` runner first, then on
+`codex` with the same model, then on Claude or Cursor.
+
+`freehand` is the Freehand harness (vendored in `vendor/freehand-ai`; install
+with `uv tool install ./vendor/freehand-ai`). It reuses the Codex CLI sign-in,
+so its usage limits are Codex's: the breaker and `alloy limits` count it as
+`codex`. It has no read-only mode, so read-only roles stay on `codex-readonly`
+or `cursor-plan`. Its sessions live under `FREEHAND_HOME` (the `runners:`
+`home:`), and forks keep the parent's prompt-cache key: a forked implement
+call should show most of its input as `cached_input_tokens`. If it does not,
+report that rather than switching runners by hand.
 
 The recipe's `complexity:` block defines `routing: shadow` (estimate without
 changing runners) or `routing: live` (select a tier for roles with `tiered: true`),

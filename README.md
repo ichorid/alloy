@@ -106,6 +106,7 @@ is finished by `alloy reconcile --apply` or the next scheduler start.
 ```bash
 npm install -g @beads/bd            # the durable work graph
 uv venv && uv pip install -e .      # Alloy itself
+uv tool install ./vendor/freehand-ai  # Freehand, the harness for GPT Sol writers
 alloy init                          # <repo>/.alloy + Beads status registration
 ```
 
@@ -287,9 +288,10 @@ variants, which bill at several times the price (in the cloud API,
 `agent --list-models` lists the ids. Cursor's usage feed names the variant
 each call actually used.
 
-The `freehand` runner drives [Freehand](https://github.com/microsoft/FreeHand)
-(`uv tool install freehand-ai`), a minimal harness: one bash tool and a short
-prompt. With GPT-6.2 Sol on Tentura's tasks it used about a third of Codex
+The `freehand` runner drives [Freehand](https://github.com/microsoft/FreeHand),
+a minimal harness: one bash tool and a short prompt. Freehand 0.1.5 is vendored
+unmodified in `vendor/freehand-ai` (see its `VENDORED.md`); install it with
+`uv tool install ./vendor/freehand-ai`. With GPT-6.2 Sol on Tentura's tasks it used about a third of Codex
 CLI's input tokens at the same check results. Alloy runs it through
 `alloy/runners/freehand_shim.py`, which trusts the worktree so its AGENTS.md
 is loaded, makes `--resume ID --fork` fork in headless mode, and reports each
@@ -303,6 +305,20 @@ runners:
     home: ~/.alloy/freehand   # FREEHAND_HOME; its AGENTS.md is the global instructions
     codex_auth: true
 ```
+
+The built-in recipes run every GPT Sol writer slot (`tests`, `implement`, and
+tier entries) on Freehand first and on Codex CLI next, with the same model and
+effort. The limits monitor and the circuit breaker count `freehand` as the
+`codex` harness, since it spends the same plan limits.
+
+Prompt caching survives forks. Freehand sends the session's id as
+`prompt_cache_key` and as the `session_id` header, and `--fork` copies the
+session's metadata and system prompt, so an implement call forked from the
+tests session sends the same key and the same prefix. Measured live through the
+shim (gpt-6.2-sol, 16K-token prefix): the first request of a fork read 97% of
+its input from the cache, a resume 93%; only a brand-new session's first
+request is uncached. `usage_json.cached_input_tokens` in `agent_calls` shows it
+per call.
 
 Freehand has no sandbox and no read-only mode: use it for writing roles
 (`tests`, `implement`) and keep read-only roles on `codex-readonly` or

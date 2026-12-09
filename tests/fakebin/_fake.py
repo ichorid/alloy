@@ -159,6 +159,8 @@ def print_freehand(entry: dict, body: str, is_error: bool) -> None:
 def main() -> int:
     runner = Path(sys.argv[0]).name
     argv = sys.argv[1:]
+    if argv and argv[0].endswith("freehand_shim.py"):
+        runner = "freehand"  # run as Freehand's interpreter, with the shim first
     role, prompt = find_prompt(argv)
     resume = find_resume(argv)
 

@@ -117,6 +117,15 @@ def fake_harnesses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         target = bindir / name
         shutil.copy(FAKE_SOURCE, target)
         target.chmod(0o755)
+    # Alloy runs Freehand's shim under the interpreter named in the `freehand`
+    # launcher's first line, as a `uv tool` install writes it.
+    freehand_python = bindir / "freehand-python" / "python3"
+    freehand_python.parent.mkdir()
+    shutil.copy(FAKE_SOURCE, freehand_python)
+    freehand_python.chmod(0o755)
+    launcher = bindir / "freehand"
+    launcher.write_text(f"#!{freehand_python}\n" + FAKE_SOURCE.read_text(encoding="utf-8").split("\n", 1)[1])
+    launcher.chmod(0o755)
 
     workdir = tmp_path / "fake-state"
     workdir.mkdir()

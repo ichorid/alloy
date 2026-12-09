@@ -35,10 +35,12 @@ EXPECTED_PROBE_KEYS = {
     ("cursor", "composer-2.5", None),
     ("codex", "gpt-6-luna", None),
     ("claude-write", "haiku", "low"),
+    ("freehand", "gpt-6.1-sol", "high"),
     ("codex", "gpt-6.1-sol", "high"),
     ("claude-write", "sonnet", "high"),
     ("cursor", "glm-5.2-high", None),
     ("claude-write", "claude-sonnet-5-5", None),
+    ("freehand", "gpt-6.1-sol", None),
     ("codex", "gpt-6.1-sol", None),
 }
 
@@ -114,7 +116,8 @@ def test_recipes_json_exports_complexity_tiers(project, alloy_home, fake_harness
         "effort": None,
         "available": fake_harnesses.bindir.joinpath("cursor-agent").exists(),
     }
-    assert complex_tier[2]["runner"] == "codex"
+    # GPT Sol runs on Freehand first, then on Codex CLI.
+    assert [entry["runner"] for entry in complex_tier[2:4]] == ["freehand", "codex"]
 
 
 def test_recipes_table_lists_routing_tiers_models_and_effort(project, alloy_home):

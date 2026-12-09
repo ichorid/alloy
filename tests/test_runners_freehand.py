@@ -17,8 +17,8 @@ from alloy.runners.freehand import CODEX_KEY_ENV, SHIM, FreehandRunner, interpre
 
 
 def registry(tmp_path: Path, **config) -> RunnerRegistry:
-    # The fake `freehand` on PATH stands in for Freehand's interpreter.
-    return RunnerRegistry({"freehand": {"python": "freehand", **config}}, log_dir=tmp_path / "logs")
+    # The fake `freehand` launcher on PATH names a fake interpreter.
+    return RunnerRegistry({"freehand": config}, log_dir=tmp_path / "logs")
 
 
 def calls(fake_harnesses) -> list[dict]:

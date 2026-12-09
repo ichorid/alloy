@@ -4,17 +4,21 @@ name: gated-review
 # repair; it never runs tests and never asks for more verification.
 roles:
   implement:
-    runner: codex
+    runner: freehand             # Sol on the Freehand harness; Codex CLI is the fallback
     model: gpt-6.1-sol
     timeout_minutes: 25
     fallback:
-      runner: claude-write
-      model: sonnet
+      runner: codex
+      model: gpt-6.1-sol
       timeout_minutes: 25
       fallback:
-        runner: cursor
-        model: composer-2.5
+        runner: claude-write
+        model: sonnet
         timeout_minutes: 25
+        fallback:
+          runner: cursor
+          model: composer-2.5
+          timeout_minutes: 25
   review:
     # Read-only, from another model family than the implementer. A failed or
     # unavailable review is accepted without review, never parked.

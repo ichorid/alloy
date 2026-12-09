@@ -31,6 +31,9 @@ RUNNER_HARNESS: dict[str, str] = {
     "codex": "codex",
     "codex-readonly": "codex",
     "astra": "codex",
+    # Freehand signs in with the Codex CLI's credentials (codex_auth, the
+    # default) and draws on the same plan limits.
+    "freehand": "codex",
     "cursor": "cursor",
     "cursor-plan": "cursor",
 }

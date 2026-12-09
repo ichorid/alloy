@@ -139,7 +139,7 @@ async def test_live_simple_tier_fails_over_to_codex_when_cursor_missing(project,
     assert rows[1]["ok"]
 
 
-async def test_live_medium_tier_fails_over_to_codex_terra_when_cursor_missing(project, alloy_home, fake_harnesses):
+async def test_live_medium_tier_fails_over_to_sol_on_freehand_when_cursor_missing(project, alloy_home, fake_harnesses):
     fake_harnesses.remove("cursor-agent")
     fake_harnesses.configure(workflow_script())
     harness = make_harness(
@@ -157,7 +157,7 @@ async def test_live_medium_tier_fails_over_to_codex_terra_when_cursor_missing(pr
     rows = _implement_ledger_rows(harness, iteration=1)
     assert len(rows) >= 2
     second = rows[1]
-    assert second["runner"] == "codex"
+    assert second["runner"] == "freehand"
     assert second["model"] == "gpt-6.1-sol"
     assert second["ok"]
 
@@ -285,7 +285,7 @@ async def test_live_escalates_simple_to_medium_after_two_consecutive_judge_retri
     assert run["dispatch_tier"] == "medium"
 
 
-async def test_live_escalation_changes_codex_fallback_when_cursor_missing(project, alloy_home, fake_harnesses):
+async def test_live_escalation_changes_sol_fallback_when_cursor_missing(project, alloy_home, fake_harnesses):
     fake_harnesses.remove("cursor-agent")
     fake_harnesses.configure(retry_escalation_script())
     harness = make_harness(
@@ -310,7 +310,7 @@ async def test_live_escalation_changes_codex_fallback_when_cursor_missing(projec
     assert row2["model"] == "gpt-6-luna"
 
     row3 = _ok_implement_rows(harness, iteration=3)[0]
-    assert row3["runner"] == "codex"
+    assert row3["runner"] == "freehand"
     assert row3["model"] == "gpt-6.1-sol"
 
 
