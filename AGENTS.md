@@ -159,6 +159,14 @@ than M package roots, to `<recipe>` -- like `alloy reroute`, with a bead note
 and an `escalated` event. The rerouted bead dispatches next despite its own
 edits in the checkout; other beads wait behind it.
 
+Recipe `gated-review` is fast-track plus a read-only `review` role: a done
+change is reviewed statically (accept / repair against the acceptance
+criteria; it never runs tests or asks for more verification) before the
+landing gate. A repair is a new implement iteration, at most
+`limits.max_review_rounds` (default 2) times; past that, or when the review
+call fails, the change is accepted and the open point journaled as a
+follow-up (README "`gated-review`").
+
 Agents start long commands (suites, builds, anything that may queue) with
 `alloy job start -- <cmd>` and poll with `alloy job wait`, which returns
 within `limits.job_wait_minutes` (default 20) so their prompt cache stays

@@ -430,6 +430,41 @@ recipe itself (checked when the recipe loads), and a target that has its own
 `escalate:` block is refused at reroute time -- the run fails with the reason
 instead of passing the bead back and forth.
 
+### `gated-review` -- a static review before the landing gate
+
+`gated-review` is fast-track plus one read-only `review` role:
+
+```
+implement -> run_check -> ... -> guard(done) -> review -> landing_gate -> finish
+                                                  \-> implement (repair)
+```
+
+Use it where tdd-loop runs keep stopping on budget with every check green
+because acceptance or the judge asked for more verification. The review reads
+the diff, the tests the implementer changed and the headlines of the checks it
+ran (command, pass/fail, counts), and answers `accept` or `repair` against the
+acceptance criteria. It never runs a test and never asks for more
+verification: the landing gate and the implementer's own required checks stay
+the only test authority.
+
+- `accept` goes on to the landing gate (or, without one, to fast-track's
+  final broader pass). Criteria no command can settle (a device, a visual or
+  manual check) and requests beyond the criteria come back as `follow_ups`:
+  they are journaled and appended to the outcome reason, never a block.
+- `repair` is an ordinary new implement iteration with the review's reason as
+  instructions; it counts toward `max_iterations`, and the changed code is
+  reviewed again.
+- `limits.max_review_rounds` (default 2) caps the repairs. A repair past it,
+  one that says every criterion is met (`criteria_met`), or one the next
+  iteration's limits would stop is accepted instead: Alloy journals it, files
+  a P3 `alloy-bug` follow-up and finishes through the gate. A failed or
+  unavailable review call is accepted without review and journaled.
+
+`review` calls spend `max_cheap_agent_calls`, like acceptance. The built-in
+`gated-review.yaml` has no `landing_gate:`; a project override adds its own
+(the gate is what makes the recipe worth using). A fast-track recipe without
+a `review` role has no review node.
+
 ### Bead brief lint
 
 Alloy commits a finished bead itself, and a sandboxed agent's `.git` is
