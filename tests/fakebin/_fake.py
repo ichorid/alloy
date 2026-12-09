@@ -64,7 +64,7 @@ def find_resume(argv: list[str]) -> str | None:
     `exec resume <id>` (codex), if any -- not a fork."""
     if argv[:2] == ["exec", "resume"] and len(argv) > 2:
         return argv[2]
-    if "--fork-session" in argv:
+    if "--fork-session" in argv or "--fork" in argv:
         return None
     for index, arg in enumerate(argv[:-1]):
         if arg == "--resume":
@@ -74,10 +74,11 @@ def find_resume(argv: list[str]) -> str | None:
 
 def find_fork(argv: list[str]) -> str | None:
     """The session id a call branches from: `exec fork <id>` (codex) or
-    `--resume <id> --fork-session` (claude)."""
+    `--resume <id> --fork-session` (claude) or `--resume <id> --fork`
+    (freehand)."""
     if argv[:2] == ["exec", "fork"] and len(argv) > 2:
         return argv[2]
-    if "--fork-session" in argv:
+    if "--fork-session" in argv or "--fork" in argv:
         for index, arg in enumerate(argv[:-1]):
             if arg == "--resume":
                 return argv[index + 1]
@@ -119,14 +120,40 @@ def apply_side_effects(entry: dict) -> None:
 
 def announce_thread(runner: str, entry: dict) -> None:
     """Real codex announces its thread first, before doing any work -- a call
-    killed at the time limit has still printed it."""
+    killed at the time limit has still printed it. So does freehand --json."""
     if runner.startswith("codex"):
         thread_id = str(entry.get("session_id", "fake-thread"))
         print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
+    elif runner.startswith("freehand"):
+        session = str(entry.get("session_id", "fake-freehand-session"))
+        print(json.dumps({"type": "session", "id": session, "path": f"/fake/sessions/{session}"}), flush=True)
 
 
 def _is_error(entry: dict, exit_code: int) -> bool:
     return bool(entry["is_error"]) if "is_error" in entry else exit_code != 0
+
+
+def print_freehand(entry: dict, body: str, is_error: bool) -> None:
+    """`freehand -p --json`: streamed text, then the result event, with the
+    session's usage and the shim's `call_usage` for this call alone."""
+    print(json.dumps({"type": "text", "delta": body}))
+    session = str(entry.get("session_id", "fake-freehand-session"))
+    result = {
+        "type": "result",
+        "status": entry.get("status", "error" if is_error else "done"),
+        "summary": body,
+        "session": f"/fake/sessions/{session}",
+        "usage": {"input_tokens": 900, "cached_tokens": 800, "output_tokens": 90},
+        "call_usage": {
+            "input_tokens": 100,
+            "cached_tokens": 60,
+            "output_tokens": 20,
+            "reasoning_tokens": 5,
+            "model_calls": 2,
+            "tool_calls": 1,
+        },
+    }
+    print(json.dumps(result))
 
 
 def main() -> int:
@@ -226,6 +253,8 @@ def main() -> int:
                 }
             )
         )
+    elif runner.startswith("freehand"):
+        print_freehand(entry, text if structured is None else json.dumps(structured), envelope_is_error)
     else:  # pi and any generic templated runner
         body = text if structured is None else json.dumps(structured)
         print(json.dumps({"result": body, "usage": {"input_tokens": 100}}))

@@ -49,7 +49,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 FAKE_SOURCE = Path(__file__).parent / "fakebin" / "_fake.py"
 FAKE_BD_SOURCE = Path(__file__).parent / "fakebin" / "_fake_bd.py"
-FAKE_RUNNERS = ("claude", "codex", "cursor-agent", "jev", "pi")
+FAKE_RUNNERS = ("claude", "codex", "cursor-agent", "freehand", "jev", "pi")
 
 PASSING_TEST = """
 from mypkg import slugify

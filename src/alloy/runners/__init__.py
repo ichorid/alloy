@@ -14,6 +14,7 @@ from alloy.runners.base import AgentRunner, CLIRunner
 from alloy.runners.claude import ClaudeRunner, ClaudeWriteRunner
 from alloy.runners.codex import CodexReadOnlyRunner, CodexRunner
 from alloy.runners.cursor import CursorPlanRunner, CursorRunner
+from alloy.runners.freehand import FreehandRunner
 from alloy.runners.generic import GenericCLIRunner, PiRunner
 from alloy.runners.jev import JevRunner
 
@@ -24,6 +25,7 @@ BUILTIN: dict[str, Callable[..., CLIRunner]] = {
     "codex-readonly": CodexReadOnlyRunner,
     "cursor": CursorRunner,
     "cursor-plan": CursorPlanRunner,
+    "freehand": FreehandRunner,
     "pi": PiRunner,
     "generic": GenericCLIRunner,
     "jev": JevRunner,

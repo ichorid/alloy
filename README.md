@@ -287,6 +287,28 @@ variants, which bill at several times the price (in the cloud API,
 `agent --list-models` lists the ids. Cursor's usage feed names the variant
 each call actually used.
 
+The `freehand` runner drives [Freehand](https://github.com/microsoft/FreeHand)
+(`uv tool install freehand-ai`), a minimal harness: one bash tool and a short
+prompt. With GPT-6.2 Sol on Tentura's tasks it used about a third of Codex
+CLI's input tokens at the same check results. Alloy runs it through
+`alloy/runners/freehand_shim.py`, which trusts the worktree so its AGENTS.md
+is loaded, makes `--resume ID --fork` fork in headless mode, and reports each
+call's own tokens. With `codex_auth: true` (the default) it signs in with the
+Codex CLI's `~/.codex/auth.json` and calls the Codex backend, so no separate
+Freehand sign-in is needed:
+
+```yaml
+runners:
+  freehand:
+    home: ~/.alloy/freehand   # FREEHAND_HOME; its AGENTS.md is the global instructions
+    codex_auth: true
+```
+
+Freehand has no sandbox and no read-only mode: use it for writing roles
+(`tests`, `implement`) and keep read-only roles on `codex-readonly` or
+`cursor-plan`. A read-only role that branches off a Freehand tests session
+runs cold instead.
+
 Drop a file in `~/.alloy/recipes/` or `<repo>/.alloy/recipes/` to override the
 built-in of the same file name. The graph is looked up by the recipe's name, so
 a recipe under a new name says which registered graph it runs:
