@@ -71,6 +71,14 @@ REGISTRY: dict[str, Recipe] = {
         "own real verification commands, and self-judges done/retry -- for simple beads or "
         "beads TDD fits poorly",
     ),
+    "gated-review": Recipe(
+        name="gated-review",
+        build_graph=fast_track.build_graph,
+        initial_state=fast_track.initial_state,
+        description="fast-track plus a read-only `review` role: a done change is reviewed statically "
+        "(accept/repair against the acceptance criteria, never more verification) before the "
+        "landing gate, which stays the only test authority",
+    ),
     "script": Recipe(
         name="script",
         build_graph=script.build_graph,

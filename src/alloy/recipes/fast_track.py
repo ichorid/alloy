@@ -10,6 +10,11 @@ a `done` claim is rejected unless at least one real check ran this iteration
 (see `_make_node_fast_implement`); this is the whole of "minimal, not zero,
 verification".
 
+With a `review` role (the gated-review recipe) a done change goes through a
+static review first: guard(done) -> review -> landing_gate (or the final
+pass) -> finish, and a review repair is a new implement iteration (see
+alloy.recipes.review_gate). Without the role the graph has no review node.
+
 `guard`, `start_final_pass`, `human_gate`, `finish` and `harvest` are the exact
 same closures tdd_loop.py uses -- reused verbatim because this graph's nodes
 are named the same way (`implement`) and the state shape is a deliberate
@@ -35,6 +40,7 @@ from alloy.models import (
 )
 from alloy.recipes.known_red import excused_note, review_red_check
 from alloy.recipes.landing_gate import _make_node_landing_gate, path_matches, route_after_landing_gate
+from alloy.recipes.review_gate import _make_node_review, has_review, review_reset
 from alloy.recipes.role_prompts import extract_summary, fast_track_prompt, log
 from alloy.recipes.shared_verification import (
     _checks_of,
@@ -225,6 +231,7 @@ def _make_node_fast_implement(ctx: RunContext, _capture_bugs):
             "stage": "implement",
             "instructions": verdict.next_instructions,
         }
+        update.update(review_reset(ctx, state))
         if verdict.action == "run_check":
             update.update(pending_checks=[c.model_dump() for c in verdict.checks], verify_route="run_check")
         else:
@@ -327,7 +334,8 @@ def build_graph(ctx: RunContext):
     guard = _make_node_guard(ctx)
     _dispatch_critics = _make_node__dispatch_critics(ctx)
     gated = bool(ctx.recipe.landing_gate)
-    route = _make_node_route(_dispatch_critics, gated=gated)
+    reviewed = has_review(ctx)
+    route = _make_node_route(_dispatch_critics, gated=gated, review=reviewed)
     human_gate = _make_node_human_gate(ctx)
     route_after_human = _make_node_route_after_human()
     remember_check_hints = _make_node_remember_check_hints(ctx)
@@ -349,6 +357,12 @@ def build_graph(ctx: RunContext):
         # new iteration; see alloy.recipes.landing_gate.
         graph.add_node("landing_gate", _make_node_landing_gate(ctx))
         graph.add_conditional_edges("landing_gate", route_after_landing_gate, ["finish", "implement", "human_gate"])
+    after_guard = ["implement", "human_gate", "finish", "start_final_pass", *(["landing_gate"] if gated else [])]
+    if reviewed:
+        # The review's accept leaves the decision `done` with `review_passed`
+        # set, so `route` sends it on; a repair is a retry, back to implement.
+        graph.add_node("review", _make_node_review(ctx))
+        graph.add_conditional_edges("review", route, after_guard)
 
     graph.add_edge(START, "implement")
     graph.add_conditional_edges(
@@ -364,11 +378,7 @@ def build_graph(ctx: RunContext):
     graph.add_edge("start_final_pass", "implement")
     # `route`'s "critic"/"consilium" branch is unreachable here: this recipe
     # has no consilium.critics, so _dispatch_critics always returns "implement".
-    graph.add_conditional_edges(
-        "guard",
-        route,
-        ["implement", "human_gate", "finish", "start_final_pass", *(["landing_gate"] if gated else [])],
-    )
+    graph.add_conditional_edges("guard", route, [*after_guard, *(["review"] if reviewed else [])])
     graph.add_conditional_edges("human_gate", route_after_human, ["implement"])
     graph.add_edge("finish", "harvest")
     graph.add_edge("harvest", END)
@@ -387,7 +397,9 @@ def _fast_track_initial_state(
 ) -> FastTrackState:
     """``prompt`` (``arm_memory``) feeds what the worker prompts render;
     ``memory`` what harvest reads."""
+    review = dict(review_passed=False, review_rounds=0, review=None, review_follow_ups=[]) if has_review(ctx) else {}
     return FastTrackState(
+        **review,
         bead_id=ctx.bead.id,
         run_id=ctx.run_id,
         title=ctx.bead.title,

@@ -1,0 +1,38 @@
+name: gated-review
+# fast-track plus a static `review` before the landing gate (README
+# "gated-review"): the review reads the diff and the tests and says accept or
+# repair; it never runs tests and never asks for more verification.
+roles:
+  implement:
+    runner: codex
+    model: gpt-6.1-sol
+    timeout_minutes: 25
+    fallback:
+      runner: claude-write
+      model: sonnet
+      timeout_minutes: 25
+      fallback:
+        runner: cursor
+        model: composer-2.5
+        timeout_minutes: 25
+  review:
+    # Read-only, from another model family than the implementer. A failed or
+    # unavailable review is accepted without review, never parked.
+    runner: claude
+    model: sonnet
+    timeout_minutes: 10
+    fallback:
+      runner: cursor-plan
+      model: composer-2.5
+      timeout_minutes: 10
+  harvest: {runner: claude, model: sonnet}
+verification:
+  max_checks_per_iteration: 5
+  max_total_checks: 15
+  max_command_timeout_minutes: 15
+limits:
+  max_iterations: 5
+  max_consiliums: 0
+  max_review_rounds: 2
+  max_wall_time_minutes: 45
+  max_agent_calls: 10

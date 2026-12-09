@@ -763,7 +763,7 @@ _COMPLEXITY_BARS = {
 # Recipes that never run an `estimate` stage, so `complexity` is always None
 # by design rather than not-yet-known -- showing "-" there reads as missing
 # data. Each maps to the sentinel label shown in its place.
-_NO_ESTIMATE_RECIPES = {"fast-track": "fast"}
+_NO_ESTIMATE_RECIPES = {"fast-track": "fast", "gated-review": "fast"}
 
 
 def _complexity(value: Any, mode: str | None = None, recipe: str | None = None) -> str:
