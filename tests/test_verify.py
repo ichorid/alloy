@@ -254,3 +254,13 @@ async def test_run_check_streams_output_to_a_partial_log_then_replaces_it(tmp_pa
     assert list(tmp_path.glob("check-*.log.partial")) == []
     (final,) = tmp_path.glob("check-0-regression-*.log")
     assert "first" in final.read_text() and "second" in final.read_text()
+
+
+async def test_run_check_keeps_output_printed_before_a_timeout(project, tmp_path):
+    """A timed-out check still logs what it printed (alloy: tentura-1l60)."""
+    log_dir = tmp_path / "logs"
+    command = f"{sys.executable} -u -c 'import time; print(\"stalled-\" + \"test-name\", flush=True); time.sleep(30)'"
+    result = await run_check(CheckRequest(command=command, kind="regression"), project, timeout_s=2.0, log_dir=log_dir)
+
+    assert result.timed_out
+    assert "stalled-test-name" in Path(result.log_path).read_text()

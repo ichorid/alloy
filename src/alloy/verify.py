@@ -231,6 +231,21 @@ def unwrap_job(command: str) -> tuple[str, str]:
     return command, "Alloy runs each check to the end itself; give the command, not `alloy job`"
 
 
+_TIMEOUT_OUTPUT_TAIL = 2 * 1024 * 1024
+
+
+def _partial_tail(partial: Path | None) -> bytes:
+    """The last bytes the check streamed before a timeout, or b"" when unreadable."""
+    if partial is None:
+        return b""
+    try:
+        data = partial.read_bytes()
+    except OSError:
+        return b""
+    return data[-_TIMEOUT_OUTPUT_TAIL:]
+
+
+
 async def _read_streaming(process: asyncio.subprocess.Process, partial: Path | None) -> bytes:
     """Read the command's combined output to EOF, appending each chunk to
     `partial` as it arrives (a log write failure never fails the check), then
@@ -332,8 +347,10 @@ async def run_check(
         raw = await asyncio.wait_for(_read_streaming(process, partial), timeout=timeout_s)
     except asyncio.TimeoutError:
         timed_out = True
-        raw = b""
         await terminate_process_tree(process)
+        # Keep what the check printed before the timeout (the streamed
+        # `.partial` file), so a stalled suite can be triaged from its log.
+        raw = _partial_tail(partial)
     except BaseException:
         await terminate_process_tree(process)
         _drop_partial(partial)
