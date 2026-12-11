@@ -188,6 +188,11 @@ class Scheduler:
         self.lane = lanes.normalize(self.lane)
         if self.recipe_filter is not None:
             self.engine.validate_recipe(self.recipe_filter)
+        if self.pipeline.enabled:
+            # Every check this process runs holds the suite lock, which a
+            # speculative run's agents wait for (docs/pipeline.md, rule 3).
+            # Depth 1 takes no lock at all.
+            self.engine.suite_lock = pl.suite_lock_path(self.engine.paths.root)
 
     # -- lifecycle --------------------------------------------------------
 
@@ -1599,22 +1604,30 @@ class Scheduler:
         try:
             return await self.engine.run_speculative(handle)
         finally:
-            handle.locks.close()
-            if handle.slot is not None and handle.promoted is None:
-                try:
-                    patch = self._pool().release(handle.slot)
+            try:
+                handle.locks.close()
+                if handle.slot is not None and handle.promoted is None:
+                    patch = await self._release_buffer(handle.slot)
                     if patch:
                         log.info("pipeline: %s's speculative work saved to %s", handle.bead_id, patch)
-                except Exception:
-                    log.exception("pipeline: could not release buffer slot-%s", handle.slot)
-            if handle.run_id:
-                record = self.engine.store.get_run(handle.run_id) or {}
-                if record.get("status") in (RUN_DONE, RUN_FAILED, RUN_CANCELLED):
-                    pl.Registry(self.engine.store).finish_run(
-                        handle.run_id, outcome=record["status"], reason=record.get("outcome_reason") or ""
-                    )
-            if self._spec is handle:
-                self._spec = None
+                if handle.run_id:
+                    record = self.engine.store.get_run(handle.run_id) or {}
+                    if record.get("status") in (RUN_DONE, RUN_FAILED, RUN_CANCELLED):
+                        pl.Registry(self.engine.store).finish_run(
+                            handle.run_id, outcome=record["status"], reason=record.get("outcome_reason") or ""
+                        )
+            finally:
+                if self._spec is handle:
+                    self._spec = None
+
+    async def _release_buffer(self, slot: int, *, save: bool = True) -> str | None:
+        """`Buffers.release` off the event loop (git resets and a `du` of a
+        possibly large warm buffer): never fatal."""
+        try:
+            return await asyncio.to_thread(self._pool().release, slot, save=save)
+        except Exception:
+            log.exception("pipeline: could not release buffer slot-%s", slot)
+            return None
 
     def _speculation_done(self, task: asyncio.Future) -> None:
         if task.cancelled():
@@ -1759,64 +1772,160 @@ class Scheduler:
         """Transplant the buffer's work into the primary checkout and point
         the run there (the run row's CAS'd update is the commit point). False
         when it did not happen: refused (the run is aborted) or the checkout
-        is busy (it waits)."""
+        is busy (it waits).
+
+        From the transplant until the commit point the handle is
+        `transplanting`: an abort (operator cancel, stop) only records its
+        reason, so the run's task keeps the checkout lock and its buffer
+        until the apply is over; then the apply is undone and the run is
+        aborted. Right after the commit point the handle is promoted, before
+        any other bookkeeping: a failure there is logged and never makes the
+        run look unpromoted (it owns the checkout now)."""
         engine, store, repo = self.engine, self.engine.store, self.engine.repo
         branch = await self._promotion_branch(handle)
         if branch is None:
             return False
         pool = self._pool()
         patch = pl.transplant_patch(engine.paths.root, handle.run_id or "unknown")
+        try:
+            note = engine.in_place_note()  # before the commit point: nothing after it may fail into a demotion
+        except Exception as exc:
+            await self._transplant_refused(handle, patch, f"could not read the checkout: {exc}")
+            return False
 
         def mark() -> None:
             pool.registry.update_slot(handle.slot, state=pl.SLOT_TRANSPLANTING)
 
-        result = await asyncio.to_thread(
-            pl.transplant, repo, handle.path, handle.base, patch, before_apply=mark, exclude=engine._own_dirs_in_repo()
-        )
-        if result.ok:
-            worktree = Worktree(handle.bead_id, repo, branch, result.base)
-            moved = store.update_run(
-                handle.run_id,
-                bead_id=handle.bead_id,
-                outbox=[("metadata", {"values": {bd.META_WORKTREE: str(repo), bd.META_BRANCH: branch}})],
-                worktree=str(repo),
-                branch=branch,
-                base_commit=result.base,
-                expect={"status": RUN_RUNNING, "pid": os.getpid()},
-            )
-            if not moved:
-                if result.files and not pl.undo_transplant(repo, patch):
-                    log.error("pipeline: could not undo the transplant of %s in %s", handle.bead_id, repo)
-                result = pl.TransplantResult(False, "its run row moved on (cancelled or taken over)")
+        handle.transplanting = True
+        applied: "pl.TransplantResult | None" = None
+        try:
+            result = await self._apply_transplant(handle, patch, mark)
+            applied = result if result.ok else None
+            if result.ok and handle.abort_reason is not None:
+                # Aborted while the patch was being applied.
+                applied = None
+                self._undo_applied(handle, result, patch)
+                result = pl.TransplantResult(False, handle.abort_reason)
+            if result.ok:
+                moved = store.update_run(
+                    handle.run_id,
+                    bead_id=handle.bead_id,
+                    outbox=[("metadata", {"values": {bd.META_WORKTREE: str(repo), bd.META_BRANCH: branch}})],
+                    worktree=str(repo),
+                    branch=branch,
+                    base_commit=result.base,
+                    expect={"status": RUN_RUNNING, "pid": os.getpid()},
+                )
+                applied = None
+                if not moved:
+                    self._undo_applied(handle, result, patch)
+                    result = pl.TransplantResult(False, "its run row moved on (cancelled or taken over)")
+        except BaseException as exc:
+            # Interrupted (a cancelled scheduler) or failed before the commit
+            # point: the run never moved; take back what was applied.
+            handle.transplanting = False
+            if applied is not None:
+                self._undo_applied(handle, applied, patch)
+            await self._transplant_refused(handle, patch, f"moving it into the checkout failed: {exc!r}")
+            raise
+        handle.transplanting = False
         if not result.ok:
             await self._transplant_refused(handle, patch, result.reason)
             return False
         # Committed: the run belongs to the checkout now.
-        pool.registry.update_run(handle.run_id, promoted_at=utcnow().isoformat(), promoted_base=result.base)
-        patch.unlink(missing_ok=True)
+        handle.promote(Worktree(handle.bead_id, repo, branch, result.base), note)
         try:
-            pool.release(handle.slot, save=False)
+            await self._after_promotion(handle, result, patch)
+        finally:
+            if self._spec is handle:
+                self._spec = None
+        return True
+
+    async def _apply_transplant(
+        self, handle: "pl.SpeculativeHandle", patch: Path, mark: Callable[[], None]
+    ) -> "pl.TransplantResult":
+        """`pl.transplant` in a thread that nothing interrupts: a cancelled
+        scheduler waits for the apply to end and undoes it before giving up."""
+        engine = self.engine
+        job = asyncio.ensure_future(
+            asyncio.to_thread(
+                pl.transplant, engine.repo, handle.path, handle.base, patch, before_apply=mark,
+                exclude=engine._own_dirs_in_repo(),
+            )
+        )
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            while not job.done():
+                try:
+                    await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not job.cancelled() and job.exception() is None:
+                self._undo_applied(handle, job.result(), patch)
+            raise
+
+    def _undo_applied(self, handle: "pl.SpeculativeHandle", result: "pl.TransplantResult", patch: Path) -> None:
+        """Reverse an applied transplant; a checkout left with changes nobody
+        owns is reported (the dirty checkout then holds dispatch)."""
+        repo = self.engine.repo
+        if not result.ok or not result.files or pl.undo_transplant(repo, patch):
+            return
+        why = (
+            f"pipeline: the transplant of {handle.bead_id} (run {handle.run_id}) could not be undone; the "
+            f"primary checkout {repo} has changes nobody owns -- inspect, then commit, stash or remove them"
+        )
+        log.error("%s", why)
+        try:
+            self.engine.store.events.emit(
+                EVENT_STALLED, bead=handle.bead_id, run=handle.run_id, reason=why, stage="pipeline"
+            )
         except Exception:
-            log.exception("pipeline: could not release buffer slot-%s after the transplant", handle.slot)
-        deliver_pending(store, engine.beads, bead_id=handle.bead_id)
-        handle.promote(worktree, engine.in_place_note())
-        if self._spec is handle:
-            self._spec = None
+            log.warning("could not record the stalled transplant", exc_info=True)
+
+    async def _after_promotion(self, handle: "pl.SpeculativeHandle", result: "pl.TransplantResult", patch: Path) -> None:
+        """Bookkeeping after the commit point. Each step on its own: none of
+        them can undo the promotion."""
+        engine, store = self.engine, self.engine.store
+        pool = self._pool()
+        steps: list[tuple[str, Callable[[], object]]] = [
+            (
+                "record the promotion",
+                lambda: pool.registry.update_run(
+                    handle.run_id, promoted_at=utcnow().isoformat(), promoted_base=result.base
+                ),
+            ),
+            ("delete the transplant patch", lambda: patch.unlink(missing_ok=True)),
+        ]
+        for what, step in steps:
+            try:
+                step()
+            except Exception:
+                log.exception("pipeline: %s: could not %s (the run stays in the checkout)", handle.bead_id, what)
+        await self._release_buffer(handle.slot, save=False)
+        try:
+            deliver_pending(store, engine.beads, bead_id=handle.bead_id)
+        except Exception:
+            log.warning("%s: bd delivery after the promotion failed; the outbox retries", handle.bead_id, exc_info=True)
         log.info(
             "pipeline: %s moved into the checkout on %s (%d file(s)); it continues in place",
             handle.bead_id,
             result.base[:12],
             len(result.files),
         )
-        store.events.emit(
-            pl.EVENT_PIPELINE,
-            bead=handle.bead_id,
-            run=handle.run_id,
-            reason=f"moved into the checkout on {result.base[:12]} ({len(result.files)} file(s))",
-            action="promoted",
-            files=result.files[:50],
-        )
-        return True
+        try:
+            store.events.emit(
+                pl.EVENT_PIPELINE,
+                bead=handle.bead_id,
+                run=handle.run_id,
+                reason=f"moved into the checkout on {result.base[:12]} ({len(result.files)} file(s))",
+                action="promoted",
+                files=result.files[:50],
+            )
+        except Exception:
+            log.warning("could not record the promotion event", exc_info=True)
 
     # -- process control --------------------------------------------------
 
@@ -1843,6 +1952,13 @@ class Scheduler:
         bead goes back to ready, its work saved under `<root>/parked/`)."""
         spec = self._spec
         if spec is not None and spec.bead_id == bead_id and spec.task is not None and not spec.task.done():
+            if spec.promoted is not None:
+                # Moved into the checkout, not yet awaited as the current run:
+                # an ordinary in-place cancel (`_run_current` books it).
+                log.info("%s: cancel requested; stopping this run only", bead_id)
+                self._cancel_bead = bead_id
+                spec.task.cancel()
+                return True
             log.info("%s: cancel requested; aborting the speculative run only", bead_id)
             spec.operator_cancel = True
             spec.abort("cancelled by operator (`alloy cancel`)")

@@ -775,3 +775,271 @@ async def test_a_fast_track_bead_implements_in_the_buffer_and_checks_in_the_chec
     later = [c for c in fake_harnesses.calls_for("implement") if c["runner"] == "freehand"][1:]
     assert later and all(call["cwd"] == str(beads_project) for call in later)
     assert not any(call.get("resume") or call.get("fork") for call in later), "no buffer session continued"
+
+
+# -- review fixes (pipeline-review-astra) ----------------------------------------------------
+
+
+async def _speculative_b_waits_after_a_landed(engine, scheduler, sentinel, bead_a) -> "pl.SpeculativeHandle":
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its landing gate")
+    handle = await scheduler.maybe_speculate()
+    assert handle is not None
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    return handle
+
+
+async def test_a_cancel_during_the_transplant_never_resets_the_buffer_mid_apply(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    import threading
+
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script(
+            [writes_tests("a"), writes_tests("b"), writes_tests("b")], [implement_entry("a"), implement_entry("b")]
+        )
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    handle = await _speculative_b_waits_after_a_landed(engine, scheduler, sentinel, bead_a)
+    entered, go = threading.Event(), threading.Event()
+    seen: dict = {}
+    real = pl.transplant
+
+    def paused_transplant(repo, buffer, base, patch, *, before_apply=None, exclude=()):
+        def hook():
+            if before_apply is not None:
+                before_apply()
+            entered.set()
+            go.wait(30)
+
+        result = real(repo, buffer, base, patch, before_apply=hook, exclude=exclude)
+        seen["slot"] = pl.Registry(engine.store).slot(handle.slot)["state"]
+        seen["status"] = engine.store.get_run(handle.run_id)["status"]
+        seen["buffer work"] = (Path(buffer) / "tests" / "test_b.py").exists()
+        return result
+
+    monkeypatch.setattr(pl, "transplant", paused_transplant)
+    tick = asyncio.create_task(scheduler.tick())
+    await until(entered.is_set, what="the transplant to start applying")
+
+    assert scheduler.request_cancel(bead_b) is True
+    await asyncio.sleep(0.5)
+    assert not handle.task.done(), "the run was torn down while its work was being applied"
+    go.set()
+    await asyncio.wait_for(tick, 120)
+
+    assert seen == {"slot": pl.SLOT_TRANSPLANTING, "status": RUN_RUNNING, "buffer work": True}
+    run = engine.store.get_run(handle.run_id)
+    assert run["status"] == RUN_CANCELLED and "cancelled by operator" in run["outcome_reason"]
+    parked = list((engine.paths.root / "parked").glob(f"{bead_b}-pipeline-*.patch"))
+    assert parked and "test_b" in parked[0].read_text(encoding="utf-8")
+    assert git(handle.path, "status", "--porcelain") == ""
+    assert not pl.transplant_patch(engine.paths.root, handle.run_id).exists()
+    assert git(beads_project, "status", "--porcelain") == ""
+
+
+class _Killed(BaseException):
+    """Stands in for a SIGKILL: no handler of the code under test runs."""
+
+
+@pytest.mark.parametrize("kill_at", ["after-the-claim", "before-the-claim-is-promoted"])
+async def test_a_speculative_run_killed_inside_its_claim_is_never_adopted_in_place(
+    setup, beads_project, fake_harnesses, monkeypatch, kill_at
+):
+    from alloy.store import Store
+
+    engine, scheduler, sentinel = setup
+    sentinel.touch()  # an (unwanted) in-place adoption runs to its end instead of hanging in the gate
+    fake_harnesses.configure(two_bead_script([writes_tests("b")], [implement_entry("b")]))
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    base = git(beads_project, "rev-parse", "HEAD")
+    index, path = scheduler._pool().acquire(bead_b, base)
+    handle = pl.SpeculativeHandle(bead_id=bead_b, recipe="pipe", store=engine.store, slot=index, path=path, base=base)
+
+    def die(*args, **kwargs):
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        if kill_at == "after-the-claim":
+            patch.setattr(pl.Registry, "start_run", die)
+        else:
+            patch.setattr(Store, "promote_claiming_run", die)
+        with pytest.raises(_Killed):
+            await engine.run_speculative(handle)
+    orphan = engine.store.latest_run_for_bead(bead_b)
+    engine.store.update_run(orphan["run_id"], pid=_dead_pid())
+    # The head's unfinished edits, which an in-place adoption would absorb.
+    (beads_project / "head_wip.py").write_text("half done\n", encoding="utf-8")
+    head_before = git(beads_project, "rev-parse", "HEAD")
+
+    with pytest.raises(EngineError, match="pipeline buffer"):
+        await asyncio.wait_for(engine.run(bead_b), 120)
+    recovered = await scheduler.recover()
+
+    assert bead_b not in recovered
+    orphan = engine.store.get_run(orphan["run_id"])
+    assert orphan["status"] == RUN_CANCELLED and orphan["outcome_reason"].startswith(pl.REASON_PREFIX)
+    assert engine.beads.show(bead_b).status == bd.STATUS_READY
+    assert not [c for c in fake_harnesses.calls if c["cwd"] == str(beads_project)]
+    assert git(beads_project, "rev-parse", "HEAD") == head_before, "B landed from the checkout"
+    assert "?? head_wip.py" in git(beads_project, "status", "--porcelain").splitlines()
+
+
+async def test_a_bookkeeping_error_after_the_promotion_never_demotes_the_run(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    import sqlite3
+
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    handle = await _speculative_b_waits_after_a_landed(engine, scheduler, sentinel, bead_a)
+    real = pl.Registry.update_run
+
+    def locked(self, run_id, **fields):
+        if "promoted_at" in fields:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, run_id, **fields)
+
+    monkeypatch.setattr(pl.Registry, "update_run", locked)
+
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+
+    run = engine.store.get_run(handle.run_id)
+    assert run["status"] == RUN_DONE, run.get("outcome_reason")
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+    assert git(beads_project, "status", "--porcelain") == ""
+    assert scheduler.speculative is None
+
+
+class _Heartbeat:
+    """The longest stretch the event loop went without running a task."""
+
+    def __init__(self) -> None:
+        self.longest = 0.0
+        self._task = asyncio.ensure_future(self._beat())
+
+    async def _beat(self) -> None:
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.05)
+            now = time.monotonic()
+            self.longest = max(self.longest, now - last)
+            last = now
+
+    async def stop(self) -> float:
+        await asyncio.sleep(0.3)  # let it notice a stall that just ended
+        self._task.cancel()
+        return self.longest
+
+
+def _slow_release(monkeypatch, seconds: float = 3.0) -> None:
+    real = pl.Buffers.release
+
+    def slow(self, index, **kwargs):
+        time.sleep(seconds)  # a `du` of a large warm buffer
+        return real(self, index, **kwargs)
+
+    monkeypatch.setattr(pl.Buffers, "release", slow)
+
+
+async def test_the_buffer_release_after_a_promotion_runs_off_the_event_loop(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    await _speculative_b_waits_after_a_landed(engine, scheduler, sentinel, bead_a)
+    _slow_release(monkeypatch)
+
+    beat = _Heartbeat()
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+
+    assert await beat.stop() < 2.5, "the event loop stalled while the buffer was released"
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+
+
+async def test_the_buffer_release_after_an_abort_runs_off_the_event_loop(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), {**writes_tests("b"), "sleep": 30}], [implement_entry("a")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: len(fake_harnesses.calls_for("tests")) == 2, what="B's tests call running")
+    _slow_release(monkeypatch)
+
+    beat = _Heartbeat()
+    assert scheduler.request_cancel(bead_b) is True
+    await asyncio.wait_for(asyncio.shield(handle.task), 30)
+
+    assert await beat.stop() < 2.5, "the event loop stalled while the aborted run's buffer was released"
+    assert engine.store.get_run(handle.run_id)["status"] == RUN_CANCELLED
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+
+async def test_an_agent_suite_in_the_buffer_waits_for_the_heads_gate_check(
+    setup, beads_project, fake_harnesses, monkeypatch, tmp_path
+):
+    """Enforced, not only asked for in the prompt: a raw `flutter test` the
+    speculative run's agent starts in its buffer waits while the head's
+    landing-gate check holds the suite lock."""
+    engine, scheduler, sentinel = setup
+    assert engine.suite_lock is not None
+    log = tmp_path / "flutter.log"
+    tools = tmp_path / "realbin"
+    tools.mkdir()
+    (tools / "flutter").write_text(
+        f"#!{PY}\nimport sys, time\nopen({str(log)!r}, 'a').write(f'{{time.time()}} ' + ' '.join(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    (tools / "flutter").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")  # ahead of any real flutter
+    fake_harnesses.configure(
+        two_bead_script(
+            [writes_tests("a"), {**writes_tests("b"), "sh": "flutter test"}], [implement_entry("a"), implement_entry("b")]
+        )
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its landing gate")
+    handle = await scheduler.maybe_speculate()
+    assert handle is not None and handle.bead_id == bead_b
+    await until(lambda: len(fake_harnesses.calls_for("tests")) == 2, what="B's tests call running")
+    await asyncio.sleep(1.5)
+    assert not log.exists(), "B's agent ran a suite while A's landing-gate check held the lock"
+
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    await until(log.exists, what="B's suite to run once the gate let go")
+    gate_ended = max(c["ended_at"] for c in _checks_of(engine, engine.store.latest_run_for_bead(bead_a)["run_id"]))
+    from datetime import datetime
+
+    started = float(log.read_text(encoding="utf-8").split()[0])
+    assert started >= datetime.fromisoformat(gate_ended).timestamp() - 0.5
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+
+
+def test_depth_one_takes_no_suite_lock(beads_project, alloy_home):
+    engine = Engine.open(beads_project, alloy_home)
+    Scheduler(engine=engine, poll_seconds=0.05)
+    assert engine.suite_lock is None

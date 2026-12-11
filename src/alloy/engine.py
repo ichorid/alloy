@@ -86,6 +86,11 @@ class Engine:
     paths: AlloyPaths
     store: Store
     beads: BeadsClient
+    suite_lock: Path | None = None
+    """Set by a pipelining scheduler (depth 2): every check this process runs
+    holds this lock, which a speculative run's agents wait for before their
+    own suites (`alloy.pipeline.holding_suite_lock`, docs/pipeline.md). None
+    at depth 1: no lock is taken."""
 
     @classmethod
     def open(cls, repo: Path | str, root: Path | str | None = None) -> "Engine":
@@ -176,10 +181,12 @@ class Engine:
                 deliver_pending(self.store, self.beads, bead_id=bead_id)
             raise
 
-    def _claim(self, bead: Bead, name: str) -> tuple[str, str, Bead]:
+    def _claim(self, bead: Bead, name: str, *, worktree: str | None = None) -> tuple[str, str, Bead]:
         """Create this run's `claiming` row and claim the bead in bd: the new
         run_id, the status to revert bd to on an early failure, and the bead
-        as bd says it is now."""
+        as bd says it is now. `worktree` (a speculative run's pipeline
+        buffer) is on the row from its very first write: a crash at any point
+        of the claim leaves a row recovery knows is speculative."""
         bead_id = bead.id
         run_id = uuid.uuid4().hex
         # The row is created before bd is ever touched: a crash between this
@@ -195,7 +202,7 @@ class Engine:
                 thread_id=run_id,
                 recipe=name,
                 repo=self.repo,
-                worktree=None,
+                worktree=worktree,
                 branch=None,
                 log_dir=None,
                 exclusive=True,
@@ -294,12 +301,15 @@ class Engine:
             self.store.discard_claiming_run(run_id)  # a no-op unless the row is still `claiming`
             return self.store.get_run(run_id)
         worktrees = WorktreeManager(repo=self.repo, root=self.paths.worktrees)
+        # A speculative claim keeps its buffer: recovery books it cancelled
+        # and `_execute` refuses to continue it in the checkout.
+        buffer = record.get("worktree") if pl.is_buffer_path(self.paths.root, record.get("worktree")) else None
         # The same CAS as the claim-time promotion: a concurrent cancel (or
         # another resolver) that already moved the row on wins, rather than
         # being silently overwritten back to `running`.
         self.store.promote_claiming_run(
             run_id,
-            worktree=str(self.repo),
+            worktree=buffer or str(self.repo),
             branch=worktrees.current_branch() or "HEAD",
             log_dir=str(self.paths.run_logs(run_id)),
             # `_execute`'s own later repair (see its non-fresh branch) only
@@ -681,6 +691,7 @@ class Engine:
             recovering=not fresh,
             limit_state=self.limit_state_reader(),
         )
+        ctx.suite_lock = self.suite_lock
         return ctx
 
     def in_place_note(self) -> str:
@@ -918,7 +929,7 @@ class Engine:
         self.validate_recipe(name)
         if bead.status != bd.STATUS_READY:
             raise EngineError(f"{bead_id} is '{bead.status}'; only '{bd.STATUS_READY}' beads start speculatively")
-        run_id, _reverts_to, bead = self._claim(bead, name)
+        run_id, _reverts_to, bead = self._claim(bead, name, worktree=str(handle.path))
         handle.run_id = run_id
         registry = pl.Registry(self.store)
         registry.start_run(

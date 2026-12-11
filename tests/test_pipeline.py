@@ -352,3 +352,216 @@ def test_checkout_changes_is_read_only(project):
     assert sorted(pl.checkout_changes(project)) == ["README.md", "brand_new.py"]
     assert index.stat().st_mtime_ns == before
     assert os.path.exists(index)
+
+
+# -- review fixes (pipeline-review-astra) -----------------------------------------------
+
+
+def test_transplant_moves_non_ascii_file_names(project, root, store):
+    """Git quotes such names in its default output; the changed-set check
+    compared them with the literal names and refused a clean transplant."""
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    _index, path = pool.acquire("t-1", base)
+    (path / "tests").mkdir(exist_ok=True)
+    (path / "tests" / "test_é.py").write_text("def test_e():\n    assert True\n", encoding="utf-8")
+    (path / "docs ü").mkdir()
+    (path / "docs ü" / "nöte.md").write_text("x\n", encoding="utf-8")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert result.ok, result.reason
+    assert sorted(result.files) == ["docs ü/nöte.md", "tests/test_é.py"]
+    assert (project / "tests" / "test_é.py").exists()
+    assert sorted(pl.checkout_changes(project)) == ["docs ü/nöte.md", "tests/test_é.py"]
+
+
+def test_a_buffer_whose_work_cannot_be_saved_is_quarantined_not_reset(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    pool.bind(index, "run-1")
+    (path / "README.md").write_text("precious\n", encoding="utf-8")
+    (path / "new_file.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "parked").write_text("not a directory: every save fails\n", encoding="utf-8")
+
+    assert pool.release(index) is None
+
+    assert (path / "README.md").read_text(encoding="utf-8") == "precious\n", "the work was reset away"
+    assert (path / "new_file.py").exists()
+    slot = pl.Registry(store).slot(index)
+    assert slot["state"] == pl.SLOT_QUARANTINED and slot["bead_id"] == "t-1"
+    stalled = [e for e in store.events.read() if e.get("event") == "stalled" and e.get("stage") == "pipeline"]
+    assert stalled and str(path) in stalled[-1]["reason"]
+    with pytest.raises(pl.BufferBusy):
+        pool.acquire("t-2", base)
+
+    # Neither the sweep nor a depth-1 restart removes a quarantined buffer.
+    pool.sweep(live_run_ids=set())
+    pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=1)).sweep(live_run_ids=set())
+    assert (path / "new_file.py").exists()
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+
+    # Once the work can be saved, the next sweep saves it and frees the buffer.
+    (root / "parked").unlink()
+    pool.sweep(live_run_ids=set())
+    saved = list((root / "parked").glob("t-1-pipeline-*.patch"))
+    assert saved and "precious" in saved[0].read_text(encoding="utf-8")
+    assert git(path, "status", "--porcelain") == ""
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_IDLE
+
+
+def test_a_failed_diff_never_passes_for_an_empty_backup(project, root, store, monkeypatch):
+    """`save_patch` ignores git's exit codes; an empty patch of a buffer that
+    has changes must not be taken for 'nothing to save'."""
+    from alloy.worktree import WorktreeManager
+
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("precious\n", encoding="utf-8")
+
+    def empty_patch(self, where, target, **kwargs):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(WorktreeManager, "save_patch", empty_patch)
+
+    assert pool.release(index) is None
+    assert (path / "README.md").read_text(encoding="utf-8") == "precious\n"
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+
+
+def test_release_does_not_wait_for_a_slow_du(project, root, store, tmp_path, monkeypatch):
+    import time
+
+    slow = tmp_path / "slowbin"
+    slow.mkdir()
+    (slow / "du").write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    (slow / "du").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{slow}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(pl, "DU_TIMEOUT_S", 0.5)
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+
+    started = time.monotonic()
+    pool.release(index)
+
+    assert time.monotonic() - started < 10
+    assert path.exists(), "an unknown size keeps the buffer"
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_IDLE
+
+
+# -- the suite guard: agents in a buffer cannot overlap the head's checks -----------------
+
+
+def _fake_tool(bindir: Path, name: str, log: Path, *, hold_s: float = 0.0) -> None:
+    import sys
+
+    bindir.mkdir(parents=True, exist_ok=True)
+    script = bindir / name
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        f"with open({str(log)!r}, 'a') as f: f.write(f'start {{time.time()}} {name} ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        f"time.sleep({hold_s})\n"
+        f"with open({str(log)!r}, 'a') as f: f.write(f'end {{time.time()}} {name}\\n')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+
+def _starts(log: Path) -> list[tuple[float, str]]:
+    if not log.exists():
+        return []
+    rows = [line.split(" ", 3) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("start ")]
+    return [(float(row[1]), " ".join(row[2:])) for row in rows]
+
+
+async def test_a_raw_suite_in_the_buffer_waits_for_the_held_gate_lock(tmp_path):
+    import asyncio
+    import sys
+    import time
+
+    lock = tmp_path / "suite.lock"
+    log = tmp_path / "ran.log"
+    tools = tmp_path / "realbin"
+    for name in ("flutter", "dart"):
+        _fake_tool(tools, name, log)
+    tests = tmp_path / "buffer"
+    tests.mkdir()
+    (tests / "test_probe.py").write_text(
+        "import time\n\n\ndef test_probe():\n"
+        f"    open({str(log)!r}, 'a').write(f'start {{time.time()}} pytest\\n')\n",
+        encoding="utf-8",
+    )
+    base = {**os.environ, "PATH": f"{tools}{os.pathsep}{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
+    env = pl.guard_env(pl.write_guard(tmp_path / "guard"), lock, base_env=base)
+    (tests / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    pytest_argv = ["-q", "-p", "no:cacheprovider", str(tests / "test_probe.py")]
+    commands = [
+        ["flutter", "test"],
+        ["flutter", "--suppress-analytics", "test", "test/a_test.dart"],
+        ["dart", "test"],
+        ["pytest", *pytest_argv],
+        [sys.executable, "-m", "pytest", *pytest_argv],
+    ]
+
+    async with pl.holding_suite_lock(lock):
+        procs = [subprocess.Popen(argv, cwd=str(tests), env=env) for argv in commands]
+        quick = subprocess.run(["flutter", "--version"], cwd=str(tests), env=env, timeout=30)
+        assert quick.returncode == 0, "commands that are not suites are not held"
+        await asyncio.sleep(2.0)
+        assert [what for _, what in _starts(log)] == ["flutter --version"], "a suite ran beside the held gate lock"
+        released = time.time()
+    for proc in procs:
+        assert proc.wait(timeout=60) == 0
+    suites = [(at, what) for at, what in _starts(log) if what != "flutter --version"]
+    assert len(suites) == len(commands)
+    assert all(at >= released for at, _ in suites)
+
+
+async def test_the_gate_lock_waits_for_an_agent_suite_that_holds_it(tmp_path):
+    import asyncio
+    import time
+
+    lock = tmp_path / "suite.lock"
+    log = tmp_path / "ran.log"
+    tools = tmp_path / "realbin"
+    _fake_tool(tools, "flutter", log, hold_s=1.5)
+    env = pl.guard_env(
+        pl.write_guard(tmp_path / "guard"),
+        lock,
+        base_env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+    )
+    proc = subprocess.Popen(["flutter", "test"], cwd=str(tmp_path), env=env)
+    deadline = time.monotonic() + 30
+    while not _starts(log):
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+
+    async with pl.holding_suite_lock(lock):
+        assert "end" in log.read_text(encoding="utf-8"), "the gate check started while the agent's suite ran"
+    assert proc.wait(timeout=30) == 0
+
+
+async def test_xdist_workers_of_a_guarded_pytest_do_not_wait_for_their_own_lock(tmp_path):
+    import sys
+
+    tests = tmp_path / "buffer"
+    tests.mkdir()
+    for n in range(3):
+        (tests / f"test_{n}.py").write_text(f"def test_{n}():\n    assert True\n", encoding="utf-8")
+    (tests / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    env = pl.guard_env(pl.write_guard(tmp_path / "guard"), tmp_path / "suite.lock", base_env=dict(os.environ))
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "no:cacheprovider", str(tests)],
+        cwd=str(tests),
+        env=env,
+        timeout=120,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

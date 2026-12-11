@@ -63,6 +63,9 @@ ROLE_SPECULATIVE = "speculative"
 SLOT_IDLE = "idle"
 SLOT_SPECULATIVE = "speculative"
 SLOT_TRANSPLANTING = "transplanting"
+SLOT_QUARANTINED = "quarantined"
+"""A released buffer whose work could not be saved: never reset, reused or
+removed until a later sweep saves it (an attention event says so)."""
 
 STATE_STARTING = "starting"
 STATE_RUNNING = "running"
@@ -75,10 +78,17 @@ EVENT_PIPELINE = "pipeline"
 speculate, promoted, aborted, buffer-created, buffer-removed, recovered)."""
 
 GIT_TIMEOUT_S = 300
+DU_TIMEOUT_S = 20
+"""Measuring a buffer for the size cap: past this the size is unknown and the
+buffer is kept (the next release measures again)."""
 
 
 class BufferBusy(RuntimeError):
     """Every buffer the depth allows is in use."""
+
+
+class BackupFailed(RuntimeError):
+    """A buffer's work could not be saved; it must not be reset."""
 
 
 @dataclass(frozen=True)
@@ -151,14 +161,22 @@ def _lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.strip()]
 
 
+def _changed_names(args: list[str], cwd: Path, *, read_only: bool = False) -> list[str]:
+    """`git diff --name-only -z <args>`: literal paths, never Git's quoted
+    form (`"tests/test_\\303\\251.py"`), so every changed-set comparison
+    sees one spelling of a name."""
+    proc = _git(["diff", "--name-only", "-z", "--no-renames", *args], cwd, read_only=read_only)
+    return [name for name in proc.stdout.split("\0") if name]
+
+
 def checkout_changes(repo: Path, *, exclude: Iterable[str] = ()) -> list[str]:
     """Every path changed in `repo` against HEAD: tracked edits and deletions
     plus untracked, not-ignored files, Alloy's own state left out. Read-only:
     it never writes the index (the head run may be using it)."""
     excludes = _own_excludes(exclude)
-    tracked = _git(["diff", "--name-only", "--no-renames", "HEAD", "--", ".", *excludes], repo, read_only=True)
+    tracked = _changed_names(["HEAD", "--", ".", *excludes], repo, read_only=True)
     untracked = _git(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], repo, read_only=True)
-    names = set(_lines(tracked.stdout)) | {name for name in untracked.stdout.split("\0") if name}
+    names = set(tracked) | {name for name in untracked.stdout.split("\0") if name}
     return sorted(names)
 
 
@@ -175,7 +193,7 @@ def _is_ancestor(repo: Path, commit: str, of: str) -> bool:
 
 def _dir_mib(path: Path) -> int | None:
     try:
-        proc = subprocess.run(["du", "-sm", str(path)], capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+        proc = subprocess.run(["du", "-sm", str(path)], capture_output=True, text=True, timeout=DU_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -184,6 +202,186 @@ def _dir_mib(path: Path) -> int | None:
         return int(proc.stdout.split()[0])
     except (IndexError, ValueError):
         return None
+
+
+# -- the suite guard -----------------------------------------------------------------
+#
+# The scheduler never runs a check of a speculative run in its buffer. Its
+# agents' own tool calls are another matter: a tests writer may run its test
+# file, an implementer may build. While pipelining is on, every check the
+# scheduler process runs holds the *suite lock* (`holding_suite_lock`), and
+# the harness of a speculative run gets an environment (`guard_env`) in which
+# the usual suite runners wait for that same lock before they start. So an
+# agent's raw `flutter test` in the buffer never runs beside the head's
+# landing gate. docs/pipeline.md (rule 3) lists what this does not cover.
+
+SUITE_LOCK_ENV = "ALLOY_PIPELINE_SUITE_LOCK"
+"""The lock file the guarded commands wait for (also an override of the
+default `<alloy root>/pipeline-suites.lock`, e.g. one machine-wide file)."""
+SUITE_LOCK_HELD_ENV = "ALLOY_PIPELINE_SUITE_LOCK_HELD"
+"""Set in a process that holds the suite lock: its children (xdist workers, a
+wrapper script's own `flutter`) run without waiting for their own parent."""
+GUARD_PLUGIN = "alloy_pipeline_guard"
+GUARDED_COMMANDS: dict[str, frozenset[str] | None] = {
+    "flutter": frozenset({"test", "drive", "build", "analyze", "run"}),
+    "dart": frozenset({"test", "analyze", "run", "compile"}),
+    "pytest": None,
+    "py.test": None,
+}
+"""Command -> the subcommands that wait for the suite lock (None: every
+invocation). Anything else (`flutter --version`, `dart format`) runs at once."""
+
+_SHIM = """#!{python} -I
+# Alloy pipeline guard (docs/pipeline.md, rule 3): {name} in a speculative
+# run's buffer waits for the suite lock before a suite or build starts.
+import fcntl, os, sys
+NAME = {name!r}
+SUBCOMMANDS = {subcommands!r}
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+def real():
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or os.path.abspath(entry) == HERE:
+            continue
+        candidate = os.path.join(entry, NAME)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    sys.exit("alloy pipeline guard: no " + NAME + " on PATH")
+
+args = sys.argv[1:]
+first = next((arg for arg in args if not arg.startswith("-")), None)
+lock = os.environ.get({lock_env!r})
+if lock and not os.environ.get({held_env!r}) and (SUBCOMMANDS is None or first in SUBCOMMANDS):
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        sys.exit("alloy pipeline guard: cannot open the suite lock " + lock + ": " + str(exc))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.stderr.write("alloy: this run works in a pipeline buffer; " + NAME + " waits until the "
+                         "landing gate of the run in the primary checkout frees the test lock\\n")
+        sys.stderr.flush()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    os.set_inheritable(fd, True)
+    os.environ[{held_env!r}] = lock
+path = real()
+os.execv(path, [path, *args])
+"""
+
+_PLUGIN = """# Alloy pipeline guard (docs/pipeline.md, rule 3): pytest in a speculative
+# run's buffer -- however started: pytest, python -m pytest, uv run, a venv's
+# bin/pytest -- waits for the suite lock before it collects anything.
+import fcntl, os, sys
+
+_held = None
+
+
+def _acquire():
+    global _held
+    lock = os.environ.get({lock_env!r})
+    if not lock or os.environ.get({held_env!r}):
+        return
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.stderr.write("alloy: this run works in a pipeline buffer; pytest waits until the landing "
+                         "gate of the run in the primary checkout frees the test lock\\n")
+        sys.stderr.flush()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    os.set_inheritable(fd, True)
+    os.environ[{held_env!r}] = lock
+    _held = fd
+
+
+_acquire()
+"""
+
+
+def suite_lock_path(root: Path) -> Path:
+    """The suite lock of a pipelined Alloy root (`ALLOY_PIPELINE_SUITE_LOCK`
+    overrides it, e.g. with one machine-wide file for several roots)."""
+    override = os.environ.get(SUITE_LOCK_ENV, "").strip()
+    return Path(override).expanduser() if override else Path(root) / "pipeline-suites.lock"
+
+
+def write_guard(directory: Path) -> Path:
+    """Write the guard (command shims and the pytest plugin) into
+    `directory`, idempotently; returns it."""
+    import sys
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {
+        name: _SHIM.format(
+            python=sys.executable,
+            name=name,
+            subcommands=None if subs is None else sorted(subs),
+            lock_env=SUITE_LOCK_ENV,
+            held_env=SUITE_LOCK_HELD_ENV,
+        )
+        for name, subs in GUARDED_COMMANDS.items()
+    }
+    files[f"{GUARD_PLUGIN}.py"] = _PLUGIN.format(lock_env=SUITE_LOCK_ENV, held_env=SUITE_LOCK_HELD_ENV)
+    for name, text in files.items():
+        target = directory / name
+        try:
+            if target.read_text(encoding="utf-8") == text:
+                continue
+        except OSError:
+            pass
+        tmp = directory / f".{name}.{os.getpid()}.tmp"
+        tmp.write_text(text, encoding="utf-8")
+        tmp.chmod(0o755 if not name.endswith(".py") else 0o644)
+        tmp.replace(target)
+    return directory
+
+
+def guard_env(directory: Path, lock: Path, *, base_env: dict[str, str] | Any) -> dict[str, str]:
+    """The variables a speculative run's harness gets over `base_env`: the
+    shims first on PATH, the plugin on PYTHONPATH and in PYTEST_ADDOPTS, and
+    the lock to wait for."""
+    directory = str(directory)
+
+    def prepend(name: str) -> str:
+        current = base_env.get(name, "")
+        return f"{directory}{os.pathsep}{current}" if current else directory
+
+    addopts = base_env.get("PYTEST_ADDOPTS", "")
+    return {
+        "PATH": prepend("PATH"),
+        "PYTHONPATH": prepend("PYTHONPATH"),
+        "PYTEST_ADDOPTS": f"-p {GUARD_PLUGIN} {addopts}".strip(),
+        SUITE_LOCK_ENV: str(lock),
+    }
+
+
+@contextlib.asynccontextmanager
+async def holding_suite_lock(lock: Path | None, *, poll_s: float = 0.2):
+    """Hold the suite lock around one check the scheduler process runs; a
+    no-op without a lock (depth 1) or inside a process that holds it."""
+    import fcntl
+
+    if lock is None or os.environ.get(SUITE_LOCK_HELD_ENV):
+        yield
+        return
+    Path(lock).parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        waited = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not waited:
+                    log.info("pipeline: a check waits for the suite lock %s (an agent's suite in a buffer holds it)", lock)
+                    waited = True
+                await asyncio.sleep(poll_s)
+        yield
+    finally:
+        os.close(fd)
 
 
 # -- the durable record -----------------------------------------------------------
@@ -458,13 +656,22 @@ class Buffers:
         """Save the buffer's uncommitted work as a patch under `<root>/parked/`
         (None when there was none, or `save` is off because the work already
         moved into the checkout), reset it clean and mark it idle -- or
-        remove it when it outgrew `slot_max_mib`."""
+        remove it when it outgrew `slot_max_mib`.
+
+        Work that cannot be saved is never reset away: the buffer is
+        quarantined instead (`SLOT_QUARANTINED`, a `stalled` attention event)
+        and every later sweep tries again. Slow (git, `du`): call it off the
+        event loop."""
         row = self.registry.slot(index)
         path = Path(row["path"]) if row else self.path_for(index)
         patch: str | None = None
         if self._valid(path):
             if save:
-                patch = self._save(path, (row or {}).get("bead_id") or "unknown")
+                try:
+                    patch = self._save(path, (row or {}).get("bead_id") or "unknown")
+                except BackupFailed as exc:
+                    self._quarantine(index, row or {}, path, str(exc))
+                    return None
             head = _git(["rev-parse", "HEAD"], path).stdout.strip()
             if not head or not self._reset(path, head):
                 self.remove(index, "did not reset cleanly")
@@ -480,17 +687,51 @@ class Buffers:
         return patch
 
     def _save(self, path: Path, bead_id: str) -> str | None:
+        """The patch of the buffer's work under `<root>/parked/`; None when it
+        has none. BackupFailed unless the saved patch provably holds all of
+        it: it reverse-applies cleanly to the buffer as it is."""
+        changed = checkout_changes(path)
         target = self.root / "parked" / f"{bead_id}-pipeline-{time.strftime('%Y%m%dT%H%M%S')}.patch"
         try:
             size = WorktreeManager(repo=path, root=self.root).save_patch(path, target)
-        except Exception:
-            log.warning("could not save the work in %s", path, exc_info=True)
-            return None
-        if size == 0:
+        except Exception as exc:
+            raise BackupFailed(f"could not write {target}: {exc}") from exc
+        if not changed:
+            if size == 0:
+                target.unlink(missing_ok=True)
+                return None
+        elif size == 0:
             target.unlink(missing_ok=True)
-            return None
+            raise BackupFailed(f"the patch of {len(changed)} changed file(s) came out empty")
+        else:
+            check = _git(["apply", "-R", "--check", "--binary", str(target)], path)
+            if check.returncode != 0:
+                raise BackupFailed(f"the saved patch {target} does not match the buffer: {check.stderr.strip()[:200]}")
         log.info("pipeline: saved the work of %s in %s to %s (%d bytes)", bead_id, path, target, size)
         return str(target)
+
+    def _quarantine(self, index: int, row: dict[str, Any], path: Path, why: str) -> None:
+        """Keep a buffer whose work could not be saved exactly as it is."""
+        from alloy.events import EVENT_STALLED
+
+        bead = row.get("bead_id") or "-"
+        first = row.get("state") != SLOT_QUARANTINED
+        if self.registry.slot(index) is not None:
+            self.registry.update_slot(index, state=SLOT_QUARANTINED)
+        reason = (
+            f"pipeline: the work of {bead} in buffer {path} could not be saved ({why}); the buffer is kept "
+            "untouched and no speculative run starts until it is freed. Free space under "
+            f"{self.root / 'parked'} (the sweep retries every few minutes) or copy the work out and "
+            "remove the buffer by hand"
+        )
+        log.error("%s", reason)
+        if first:
+            try:
+                self.store.events.emit(
+                    EVENT_STALLED, bead=bead, run=row.get("run_id"), reason=reason, stage="pipeline", slot=index
+                )
+            except Exception:
+                log.warning("could not record the quarantine of %s", path, exc_info=True)
 
     # -- removal
 
@@ -547,10 +788,13 @@ class Buffers:
         if row["state"] != SLOT_IDLE:
             # A run that ended without releasing its buffer: keep its work.
             patch = self.release(index)
+            row = self.registry.slot(index)
+            if row is None:
+                return actions + [f"released slot-{index}"]
+            if row["state"] == SLOT_QUARANTINED:
+                # Its work could not be saved: never removed, whatever the depth.
+                return actions + [f"kept quarantined slot-{index} of {row.get('bead_id')}"]
             actions.append(f"released slot-{index} of {row.get('bead_id')}" + (f" (work in {patch})" if patch else ""))
-            if self.registry.slot(index) is None:
-                return actions
-            row = self.registry.slot(index) or row
         why = None
         if index > self.settings.slots:
             why = f"beyond pipeline depth {self.settings.depth}"
@@ -641,9 +885,7 @@ def transplant(
     tree_id, mine = snapshot
     if not mine:
         return TransplantResult(True, "nothing to transplant", base=head)
-    moved = (
-        set(_lines(_git(["diff", "--name-only", "--no-renames", base, head], repo).stdout)) if base != head else set()
-    )
+    moved = set(_changed_names([base, head], repo)) if base != head else set()
     overlap = sorted(set(mine) & moved)
     if overlap:
         why = f"commits since its base {base[:12]} changed files this bead also changed: {', '.join(overlap[:10])}"
@@ -674,7 +916,7 @@ def _snapshot(buffer: Path, base: str, exclude: tuple[str, ...]) -> tuple[str, l
     if tree.returncode != 0:
         return TransplantResult(False, f"could not snapshot the buffer: {tree.stderr.strip()[:200]}")
     tree_id = tree.stdout.strip()
-    return tree_id, _lines(_git(["diff", "--name-only", "--no-renames", base, tree_id], buffer).stdout)
+    return tree_id, _changed_names([base, tree_id], buffer)
 
 
 def _write_patch(repo: Path, buffer: Path, base: str, tree_id: str, patch_path: Path) -> str | None:
@@ -928,6 +1170,9 @@ class SpeculativeHandle:
     operator_cancel: bool = False
     promoted: Worktree | None = None
     checkout_note: str = ""
+    transplanting: bool = False
+    """The scheduler is moving the work into the checkout (a thread is
+    applying the patch): an abort is recorded but waits for it (`abort`)."""
     started_at: datetime = field(default_factory=utcnow)
     locks: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
 
@@ -1001,12 +1246,19 @@ class SpeculativeHandle:
     def abort(self, reason: str) -> None:
         """Give the bead back: cancel the run's task wherever it is (its
         harness dies with it); `Engine.run_speculative` books the run
-        cancelled and the bead ready, and the buffer is released."""
+        cancelled and the bead ready, and the buffer is released.
+
+        During a transplant only the reason is recorded: tearing the run
+        down would drop the checkout lock and reset the buffer while the
+        patch is being applied. The scheduler's `_promote` sees the reason
+        once the apply is over, undoes it and aborts the run then."""
         if self.promoted is not None:
             return
         if self.abort_reason is None:
             self.abort_reason = reason if reason.startswith(REASON_PREFIX) else REASON_PREFIX + reason
             self.state = STATE_ABORTED
+        if self.transplanting:
+            return
         if self.task is not None and not self.task.done():
             self.task.cancel()
 

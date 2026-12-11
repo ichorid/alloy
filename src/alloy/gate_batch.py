@@ -1195,9 +1195,12 @@ async def _run(
     timeout_s = (spec.timeout_minutes or config.verification.max_command_timeout_minutes) * 60
     env = {config.gate_batching.base_env: base, "ALLOY_GATE_HEAD": head, "GIT_NO_REPLACE_OBJECTS": "1"}
     started = utcnow()
-    result = await run_check(
-        request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
-    )
+    from alloy.pipeline import holding_suite_lock
+
+    async with holding_suite_lock(getattr(engine, "suite_lock", None)):
+        result = await run_check(
+            request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
+        )
     _require_test_tree(tree, head, tree_hash, stamp)
     if result.ok and not _executed_checks(result, runner):
         result.refused = "the command supplied no positive evidence of executed checks"

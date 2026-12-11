@@ -49,7 +49,28 @@ scheduler *promotes* the run:
    "Correctness" below decide whether it may.
 4. Points the run row at the checkout with a CAS update: worktree, branch,
    and `base_commit` = the new HEAD. This update is the commit point.
-5. Resets the buffer clean (it stays registered, idle).
+5. Marks the run promoted in memory at once, so nothing that follows can
+   make it look unpromoted.
+6. Bookkeeping, each step on its own: the registry's `promoted_at`, the
+   transplant patch deleted, the buffer reset clean (it stays registered,
+   idle), bd delivery, the event. A failure of any of these is logged and
+   never demotes the run: it owns the checkout from step 4 on.
+
+Steps 2 to 4 are one critical section. A cancel or stop that arrives
+meanwhile (`alloy cancel`, `alloy stop`) only records its reason. The run
+keeps the checkout lock and its buffer until the apply is over. The apply
+is then undone and the run is given back with that reason. If the
+scheduler task itself is cancelled, it waits for the apply thread, undoes
+the apply and lets the cancellation through. A checkout that cannot be put
+back raises a `stalled` event (stage `pipeline`) and the dirty-checkout
+hold stops dispatch.
+
+Every changed-set comparison reads NUL-separated (`-z`) file names, so a
+file named `tests/test_é.py` has one spelling throughout.
+
+Buffer resets and the size check (`du`, at most 20 s; on timeout the size
+is unknown and the buffer is kept) run in a thread, never on the event
+loop.
 
 The run then continues in place, exactly like a run that started there.
 Its own checks, verifier loop, judge and its own landing gate all run in
@@ -91,6 +112,14 @@ A refused transplant *gives the bead back*:
 - The run is booked cancelled, with a reason starting with `pipeline: `.
 - The bead goes back to `ready`.
 - The buffer's work is saved to `<root>/parked/<bead>-pipeline-<stamp>.patch`.
+  The save is verified: the patch must be non-empty when the buffer has
+  changes, and must reverse-apply to the buffer as it is. If the save
+  fails (full disk, unwritable `parked/`, a failed diff), the buffer is
+  *quarantined* instead of reset. Its slot state is `quarantined`, a
+  `stalled` attention event (stage `pipeline`) names the buffer, and no
+  speculative run starts while it holds the only slot. The sweep retries
+  the save every 10 min and frees the buffer once it succeeds. Neither the
+  sweep nor a depth-1 restart removes a quarantined buffer.
 - The bead then runs again in place, from scratch, on the new tree. Selection never speculates on a bead whose latest run was given back this way.
 
 A promoted run passes its own landing gate on the rebased tree before it
@@ -116,17 +145,56 @@ runs never even queue for one. Tests:
 `check_runs` timestamps in
 `test_a_speculative_run_overlaps_the_landing_gate_and_lands_after_the_head`.
 
-**Agent-side (not enforced by Alloy):** agents can still run commands
-from their own tool calls. The tests writer sometimes runs a test file,
-and the fast-track implementer may build. The buffer's `## Checkout` note
-tells them not to run suites or builds. In Tentura, every suite goes
-through `scripts/run_with_test_cleanup.sh`, which takes the machine-wide
-`flock` queue per lane (`~/.cache/tentura-tests-<lane>.lock`, lanes `cpu`
-and `shared-instance`; unclassified commands take both). So an agent's
-suite in the buffer queues behind the gate instead of overlapping it.
-That lock is per machine, not per worktree, so it covers the buffer
-without change. A raw `flutter test` that bypasses the wrapper is not
-serialized. Today the same is true of a raw command in the checkout.
+**Agent-side (enforced by a guard, with the gaps below):** agents can
+still run commands from their own tool calls. The tests writer sometimes
+runs a test file, and the fast-track implementer may build. The buffer's
+`## Checkout` note tells them not to. Alloy also enforces it:
+
+- **The suite lock.** At depth 2, every check the scheduler process runs
+  holds an exclusive `flock` on the *suite lock*
+  (`<alloy root>/pipeline-suites.lock`; `ALLOY_PIPELINE_SUITE_LOCK` points
+  it elsewhere, for example at one machine-wide file). This covers
+  `RunContext.run_check`, known-red's `_timed_check` and the batch gate.
+  At depth 1 no lock is taken.
+- **The guard.** Every harness call of an unpromoted speculative run gets
+  an environment that makes the usual suite runners wait for that lock
+  before they start:
+  - shims first on `PATH` for `flutter` (`test`, `drive`, `build`,
+    `analyze`, `run`), `dart` (`test`, `analyze`, `run`, `compile`),
+    `pytest` and `py.test`. Other subcommands (`flutter --version`,
+    `dart format`) run at once.
+  - a pytest plugin (`-p alloy_pipeline_guard` in `PYTEST_ADDOPTS`, the
+    module on `PYTHONPATH`). It covers pytest however it is started:
+    `python -m pytest`, `uv run pytest`, a venv's `bin/pytest`.
+  - A process that holds the lock marks its environment
+    (`ALLOY_PIPELINE_SUITE_LOCK_HELD`), so its children (xdist workers, a
+    wrapper script's own `flutter`) do not wait for their own parent.
+  - Anything those commands start inherits the environment. So
+    `scripts/run_tests.sh` and Tentura's `run_with_test_cleanup.sh` are
+    covered through the `flutter`, `dart` or `pytest` they run.
+- Waiting works both ways. An agent's suite waits while a gate check runs.
+  A gate check waits while an agent's suite runs. The two never overlap.
+  An agent whose call times out while waiting is killed with its harness,
+  and its wait ends with it.
+- After promotion the run's harnesses get the ordinary environment.
+
+Tests: `test_a_raw_suite_in_the_buffer_waits_for_the_held_gate_lock`,
+`test_the_gate_lock_waits_for_an_agent_suite_that_holds_it`,
+`test_xdist_workers_of_a_guarded_pytest_do_not_wait_for_their_own_lock`
+and, end to end, `test_an_agent_suite_in_the_buffer_waits_for_the_heads_gate_check`.
+
+**Residual gaps.** A full guarantee would need a sandbox that hides the
+real binaries. These still run at once:
+
+- a suite runner called by absolute path (`/opt/flutter/bin/flutter test`);
+- a runner that has no shim (`npm test`, `cargo test`, `go test`, `gradle`);
+- an agent that strips the environment on purpose (`env -i`,
+  `-p no:alloy_pipeline_guard`, its own `PATH`).
+
+`python -I`/`-E` ignore `PYTHONPATH`. pytest then fails to load the guard
+plugin and refuses to start, so that case fails closed. In Tentura, every
+suite also goes through `scripts/run_with_test_cleanup.sh`, which takes
+the machine-wide `flock` queue per lane (`~/.cache/tentura-tests-<lane>.lock`).
 
 ### 4. Choosing the speculative bead
 
@@ -164,6 +232,7 @@ line and emits an attention-feed event `pipeline` with an `action` field:
 at every start, whatever the depth. It handles these cases:
 
 - A run tied to a buffer whose process is gone and that never moved into the checkout is booked cancelled (`pipeline: ... interrupted ...`), and its bead goes back to ready.
+- The tie exists from the run's first row write: the speculative claim creates its `claiming` row with the buffer as its worktree, before bd is touched. A crash at any point of the claim leaves a row recovery knows is speculative. `_resolve_stuck_claiming` keeps that buffer path when it promotes such a row, so it is never adopted into the checkout (`test_a_speculative_run_killed_inside_its_claim_is_never_adopted_in_place`).
 - Its buffer work is saved to `parked/`, and the buffer is reset.
 - Such a run is never adopted in place: `Engine._execute` refuses to continue any run whose recorded worktree is a buffer (`EngineError`), so `alloy run`/`alloy resume` cannot either.
 - A promoted run's row names the checkout, so it is adopted like any orphan. Its buffer sessions stay refused.
@@ -240,7 +309,7 @@ a running speculative run is not killed for memory.
 Why an optional floor is enough:
 
 - The speculative run's own processes are agent harnesses: node or python CLIs of a few hundred MB each, one at a time per run.
-- The heavy consumers, test suites and builds, are exactly what the speculative run never starts. Agent-run suites queue on the Tentura flock.
+- The heavy consumers, test suites and builds, are exactly what the speculative run never starts. Agent-run suites wait for the suite lock (rule 3).
 - The worst case is the gate's suite plus two harnesses, about +0.5–1 GB over today.
 
 Recommended floor on the Tentura host: about 6144 MiB.
@@ -284,6 +353,10 @@ shows only the (empty) pipeline line. To drop them:
 | failure | result |
 | --- | --- |
 | buffer cannot be created (disk, git) | Logged; no speculation this time; the slot is removed. |
+| buffer work cannot be saved (disk full, `parked/` unwritable) | Buffer quarantined, not reset; `stalled` event; no speculation until a sweep saves it. |
+| `alloy cancel` / `alloy stop` during the transplant | Waits for the apply, undoes it, then gives the bead back. |
+| SIGKILL during the speculative claim | The row already names the buffer; recovery books it cancelled. |
+| bookkeeping error after the commit point | Logged; the run stays promoted and continues in place. |
 | claim of the speculative bead refused (bd race) | Run booked cancelled (`pipeline: could not start`), buffer released. |
 | head lands a change to a file the speculative run touched | Transplant refused; bead given back; work in `parked/`. |
 | crash between `git apply` and the run-row update | Recovery reverses the patch; bead given back. |
@@ -296,5 +369,5 @@ shows only the (empty) pipeline line. To drop them:
 
 - Depth is capped at 2.
 - The speculative run is chosen once, when the head enters its landing gate. A higher-priority bead that becomes ready later waits behind it, for one bead.
-- Agent-run commands in the buffer are only serialized by the project's own lock (Tentura's flock), not by Alloy.
+- Agent-run suites in the buffer are serialized by the suite guard (rule 3) for `flutter`, `dart`, `pytest` and whatever runs them. Other runners, absolute paths and a deliberately stripped environment are not covered.
 - The overlap guard predicts files from text only. The transplant's base-moved rule is the real protection.

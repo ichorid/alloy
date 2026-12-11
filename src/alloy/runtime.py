@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from alloy import check_stats, jobs
+from alloy import pipeline as pl
 from alloy.beads import META_COMPLEXITY_ESTIMATED, META_STAGE, Bead, BeadsClient
 from alloy.config import Limits, RecipeConfig, RoleSpec, resolve_max_agent_calls, resolve_max_cheap_agent_calls
 from alloy.limits import breaker, harness_for_runner, parse_retry_at
@@ -102,6 +103,9 @@ class RunContext:
     pipeline: Any = None
     """A speculative run's `alloy.pipeline.SpeculativeHandle` (None for every
     ordinary run): `run_check` waits at its transplant point first."""
+    suite_lock: Path | None = None
+    """The pipeline's suite lock (`Engine.suite_lock`; None at depth 1): every
+    check holds it, and a speculative run's agents wait for it."""
     foreign_sessions: frozenset[str] = frozenset()
     """Harness sessions this run opened in a pipeline buffer. They are never
     resumed or forked after the run moved into the primary checkout (their
@@ -668,6 +672,11 @@ class RunContext:
             extra["fork_session"] = fork_session
         if _accepts_kwarg(runner, "env"):
             extra["env"] = {**self._jobs_env(runner, jobs_dir), AGENT_ENV: role}
+            if self.pipeline is not None and self.pipeline.promoted is None and self.suite_lock is not None:
+                # In a pipeline buffer: the agent's own suites wait for the
+                # suite lock the head's checks hold (docs/pipeline.md, rule 3).
+                guard = pl.write_guard(self.log_dir / "pipeline-guard")
+                extra["env"].update(pl.guard_env(guard, self.suite_lock, base_env={**os.environ, **extra["env"]}))
         return extra
 
     def _jobs_env(self, runner: Any, jobs_dir: Path) -> dict[str, str]:
@@ -778,13 +787,16 @@ class RunContext:
                 await self._record_check(cached, origin, started_at, before)
                 return cached
         try:
-            result = await run_check(
-                request,
-                self.worktree.path,
-                timeout_s=self.recipe.verification.max_command_timeout_minutes * 60 if timeout_s is None else timeout_s,
-                log_dir=self.log_dir,
-                index=index,
-            )
+            async with pl.holding_suite_lock(self.suite_lock):
+                result = await run_check(
+                    request,
+                    self.worktree.path,
+                    timeout_s=(
+                        self.recipe.verification.max_command_timeout_minutes * 60 if timeout_s is None else timeout_s
+                    ),
+                    log_dir=self.log_dir,
+                    index=index,
+                )
         except BaseException:
             # Cancelled (operator stop/cancel) or crashed mid-check: the time
             # it took is still spent, so it is recorded before re-raising.

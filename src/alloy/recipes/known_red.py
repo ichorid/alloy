@@ -38,6 +38,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterable
 
+from alloy import pipeline as pl
 from alloy import verify
 from alloy.check_stats import STAGE_KNOWN_RED
 from alloy.lanes import with_lane
@@ -271,7 +272,8 @@ async def _timed_check(ctx, request: CheckRequest, cwd: Path, **kwargs) -> Check
         if Path(cwd) == buffer:
             cwd = Path(ctx.worktree.path)
     started_at = utcnow()
-    result = await verify.run_check(request, cwd, **kwargs)
+    async with pl.holding_suite_lock(getattr(ctx, "suite_lock", None)):
+        result = await verify.run_check(request, cwd, **kwargs)
     record = getattr(ctx, "record_direct_check", None)
     if callable(record):
         try:

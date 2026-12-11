@@ -114,6 +114,12 @@ def apply_side_effects(entry: dict) -> None:
         path.write_text(spec["content"], encoding="utf-8")
     for path in entry.get("delete", []):
         Path(path).unlink(missing_ok=True)
+    if entry.get("sh"):
+        # An agent's own shell command (a raw test run, a build), with the
+        # environment Alloy gave the harness.
+        import subprocess
+
+        subprocess.run(entry["sh"], shell=True, check=False)
     if entry.get("sleep"):
         time.sleep(float(entry["sleep"]))
 
