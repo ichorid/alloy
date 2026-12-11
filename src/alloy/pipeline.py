@@ -274,17 +274,52 @@ def _backup_patch(path: Path) -> bytes:
 
 
 def _write_once(target: Path, content: bytes) -> None:
-    """Write `content` to `target` unless it already holds exactly that."""
+    """Make `target` hold exactly `content`. A complete file already there
+    (same content-hash name) is kept as it is; anything else there (a
+    truncated leftover of a crash) is replaced. The bytes go to a temporary
+    file beside `target` first, which is synced and renamed over `target`
+    only after the full write; a failure removes it, so a failed write
+    (ENOSPC halfway through) never leaves a partial file using the disk."""
     try:
-        if target.read_bytes() == content:
+        if target.stat().st_size == len(content) and target.read_bytes() == content:
             return
     except OSError:
         pass
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    _remove_dead_temporaries(target)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+        temporary.write_bytes(content)
+        descriptor = os.open(temporary, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, target)
     except OSError as exc:
         raise BackupFailed(f"could not write {target}: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+
+
+def _remove_dead_temporaries(target: Path) -> None:
+    """Remove temporaries of `target` left by a process killed between its
+    write and its rename (the pid in the name is no longer alive)."""
+    with contextlib.suppress(OSError):
+        for leftover in target.parent.glob(f".{target.name}.*.tmp"):
+            try:
+                pid = int(leftover.name[len(target.name) + 2 :].split(".")[0])
+            except ValueError:
+                continue
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _tree_changes(path: Path) -> list[str]:

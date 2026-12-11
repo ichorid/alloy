@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -891,3 +892,69 @@ def test_retries_of_a_failing_backup_never_pile_up_patch_copies(project, root, s
     assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
     assert len(list((root / "parked").glob("t-1-pipeline-*"))) <= 1
     assert (path / "README.md").read_text(encoding="utf-8") == "precious\n"
+
+
+# -- review round 5 -----------------------------------------------------------------------
+
+
+def _short_disk(monkeypatch):
+    """Every Path.write_bytes writes half its data, then fails like a full disk."""
+    import errno
+
+    def partial(self, data):
+        with open(self, "wb") as handle:
+            handle.write(data[: max(1, len(data) // 2)])
+        raise OSError(errno.ENOSPC, "No space left on device", str(self))
+
+    monkeypatch.setattr(Path, "write_bytes", partial)
+
+
+def test_a_backup_that_runs_out_of_disk_leaves_no_file_behind(project, root, store, monkeypatch):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("precious\n" * 200, encoding="utf-8")
+    _short_disk(monkeypatch)
+
+    assert pool.release(index) is None
+
+    monkeypatch.undo()
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+    assert list((root / "parked").glob("*")) == []
+    assert (path / "README.md").read_text(encoding="utf-8") == "precious\n" * 200
+
+
+def test_a_truncated_patch_left_by_a_crash_is_rewritten(tmp_path):
+    target = tmp_path / "parked" / "t-1-pipeline-abc.patch"
+    target.parent.mkdir()
+    content = b"diff --git a/x b/x\n" * 50
+    target.write_bytes(content[:17])
+
+    pl._write_once(target, content)
+
+    assert target.read_bytes() == content
+    assert [p.name for p in target.parent.iterdir()] == [target.name]
+
+
+def test_a_complete_patch_with_the_same_hash_is_reused_without_writing(tmp_path, monkeypatch):
+    target = tmp_path / "t-1-pipeline-abc.patch"
+    content = b"diff --git a/x b/x\n"
+    target.write_bytes(content)
+    _short_disk(monkeypatch)
+
+    pl._write_once(target, content)  # no write, so the full disk does not matter
+
+    monkeypatch.undo()
+    assert target.read_bytes() == content
+    assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+def test_a_temporary_left_by_a_killed_writer_is_removed(tmp_path):
+    target = tmp_path / "t-1-pipeline-abc.patch"
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True, check=True)
+    leftover = tmp_path / f".{target.name}.{int(dead.stdout)}.1.tmp"
+    leftover.write_bytes(b"half")
+
+    pl._write_once(target, b"whole\n")
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [target.name]
