@@ -77,6 +77,19 @@ also makes the sweep skip a buffer whose release is still at work
 (`test_the_sweep_skips_a_buffer_whose_release_is_in_progress`,
 `test_a_second_cancel_during_the_buffer_release_keeps_the_buffer_owned`).
 
+Shutdown waits as well. Release and transplant threads run as plain
+executor futures, not tasks, so the cancel-all of `asyncio.run` at exit
+cannot make them look finished. `_stop_pipeline` waits for each of them
+without a timeout; every git step has its own timeout.
+(`test_shutdown_style_cancellation_never_abandons_a_buffer_release`).
+
+Across processes, each buffer has an exclusive `flock`
+(`<root>/pipeline-locks/slot-N.lock`). Whoever releases, sweeps or prepares
+the buffer holds it. A restarted scheduler's recovery and sweep skip a
+buffer another process still holds and try again on a later sweep. A
+process that dies drops its lock, so a stale holder never blocks recovery
+(`test_a_second_process_never_touches_a_buffer_another_process_is_releasing`).
+
 The run then continues in place, exactly like a run that started there.
 Its own checks, verifier loop, judge and its own landing gate all run in
 the primary checkout on the new base. Nothing about landing changes:
@@ -121,7 +134,14 @@ A refused transplant *gives the bead back*:
   - every git command that builds the patch must succeed (an unreadable
     file makes its diff fail);
   - the files the patch covers (`git apply --numstat`) must be exactly the
-    buffer's changed files, so a partial patch is never accepted;
+    buffer's changed files as `git status --porcelain=v2
+    --ignore-submodules=none` lists them, so a partial patch is never
+    accepted;
+  - no submodule may have changed. A patch holds only a submodule's
+    gitlink, never the edits made inside it, so a modified or dirty
+    submodule always quarantines the buffer. The transplant refuses such a
+    buffer for the same reason, and the refused work goes to quarantine
+    instead of being reset;
   - the patch must reverse-apply to the buffer as it is.
 
   If the save fails (full disk, unwritable `parked/`, a failed diff, a
@@ -366,7 +386,8 @@ Restart without the flag (`alloy stop`, then `alloy start`). At depth 1:
 - the sweep removes every buffer and `git worktree prune`s;
 - the `pipeline/` directory is removed.
 
-The two registry tables stay, which is harmless. `alloy status` then
+The two registry tables stay, and so do the empty lock files under
+`<root>/pipeline-locks/`. Both are harmless. `alloy status` then
 shows only the (empty) pipeline line. To drop them:
 `sqlite3 alloy.db 'DROP TABLE pipeline_slots; DROP TABLE pipeline_runs'`.
 
@@ -379,6 +400,8 @@ shows only the (empty) pipeline line. To drop them:
 | `alloy cancel` / `alloy stop` during the transplant | Waits for the apply, undoes it, then gives the bead back. |
 | agent's wrapped suite while the head's check runs | The guard refuses it after 2 s (exit 75) instead of waiting; no deadlock with the wrapper's lane lock. |
 | a second cancel during a buffer release | The release finishes first; the buffer stays owned until then. |
+| scheduler exits while a release runs | The exit waits for it; a restarted scheduler skips the buffer while the old process still holds its lock. |
+| agent changed a submodule | Transplant refused; buffer quarantined, never reset. |
 | SIGKILL during the speculative claim | The row already names the buffer; recovery books it cancelled. |
 | bookkeeping error after the commit point | Logged; the run stays promoted and continues in place. |
 | claim of the speculative bead refused (bd race) | Run booked cancelled (`pipeline: could not start`), buffer released. |

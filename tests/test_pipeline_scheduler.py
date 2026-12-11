@@ -1121,3 +1121,36 @@ async def test_stop_now_cancels_a_promoted_run_during_its_buffer_release(
     run = engine.store.get_run(handle.run_id)
     assert run["status"] != RUN_DONE, "stop --now let the promoted run carry on to the end"
     assert engine.beads.show(bead_b).status != bd.STATUS_DONE
+
+
+# -- review round 3 ---------------------------------------------------------------------------
+
+
+async def test_shutdown_style_cancellation_never_abandons_a_buffer_release(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    """`asyncio.run` cancels every task when the scheduler exits: the release
+    must not look finished while its thread still works on the buffer, and
+    stopping the pipeline waits for it."""
+    import threading
+
+    engine, scheduler, _sentinel = setup
+    bead = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    index, path = scheduler._pool().acquire(bead, git(beads_project, "rev-parse", "HEAD"))
+    (path / "wip.py").write_text("work\n", encoding="utf-8")
+    started = threading.Event()
+    finished = _signalling_slow_release(monkeypatch, started, seconds=1.5)
+    current = asyncio.current_task()
+    before = asyncio.all_tasks()
+
+    caller = asyncio.ensure_future(scheduler._release_buffer(index))
+    await until(started.is_set, what="the release thread to start")
+    for _ in range(3):  # what asyncio.run does on exit, more than once for good measure
+        for task in asyncio.all_tasks() - before - {current}:
+            task.cancel()
+        await asyncio.sleep(0.05)
+    await asyncio.wait({caller}, timeout=30)
+
+    assert finished, "the release looked finished while its thread still worked on the buffer"
+    await asyncio.wait_for(scheduler._stop_pipeline(None), 30)
+    assert pl.Registry(engine.store).slot(index)["state"] == pl.SLOT_IDLE

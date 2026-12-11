@@ -92,6 +92,11 @@ class BackupFailed(RuntimeError):
     """A buffer's work could not be saved; it must not be reset."""
 
 
+class BufferInUse(RuntimeError):
+    """Another process (an old scheduler finishing its shutdown) is still
+    releasing or preparing this buffer; leave it for a later sweep."""
+
+
 @dataclass(frozen=True)
 class PipelineSettings:
     depth: int = 1
@@ -199,12 +204,59 @@ def _nul_names(data: bytes) -> list[str]:
     return [name for name in data.decode("utf-8", errors="surrogateescape").split("\0") if name]
 
 
+def _status_changes(path: Path, exclude: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+    """(every changed path, the submodules among them) from
+    `git status --porcelain=v2 --ignore-submodules=none`, Alloy's own state
+    left out: tracked edits, staged changes, renames (both names), unmerged
+    and untracked files, and modified or dirty submodules. BackupFailed when
+    git fails."""
+    out = _checked(
+        [
+            "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none",
+            "--", ".", *_own_excludes(exclude),
+        ],
+        path,
+    )
+    fields = _nul_names(out)
+    names: set[str] = set()
+    submodules: set[str] = set()
+    i = 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        kind = entry[:1]
+        if kind == "1":
+            parts = entry.split(" ", 8)
+        elif kind == "2":
+            parts = entry.split(" ", 9)
+            if i < len(fields):
+                names.add(fields[i])  # the rename's original path
+                i += 1
+        elif kind == "u":
+            parts = entry.split(" ", 10)
+        elif kind == "?":
+            names.add(entry[2:])
+            continue
+        else:
+            continue  # "!" ignored, "#" headers
+        name = parts[-1]
+        names.add(name)
+        if parts[2].startswith("S"):
+            submodules.add(name)
+    return sorted(names), sorted(submodules)
+
+
 def _checked_changes(path: Path) -> list[str]:
-    """`checkout_changes`, but every git command must succeed (BackupFailed)."""
-    excludes = _own_excludes()
-    tracked = _checked(["diff", "--name-only", "-z", "--no-renames", "HEAD", "--", ".", *excludes], path)
-    untracked = _checked(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], path)
-    return sorted(set(_nul_names(tracked)) | set(_nul_names(untracked)))
+    """Every changed path in `path`; BackupFailed when git fails or a
+    submodule changed (a patch holds only its gitlink, never the edits made
+    inside it)."""
+    names, submodules = _status_changes(path)
+    if submodules:
+        raise BackupFailed(
+            f"submodule(s) {', '.join(submodules[:5])} changed; a patch holds only the gitlink, "
+            "not the edits inside"
+        )
+    return names
 
 
 def _backup_patch(path: Path) -> bytes:
@@ -705,18 +757,63 @@ class Registry:
 
 # -- buffers --------------------------------------------------------------------
 
-_SLOT_LOCKS: dict[tuple[str, int], threading.RLock] = {}
-_SLOT_LOCKS_GUARD = threading.Lock()
+LOCK_DIR = "pipeline-locks"
+"""`<root>/pipeline-locks/slot-N.lock`: one `flock` per buffer, outside the
+buffer directory (which a release may remove) and outside `pipeline/` (which
+the sweep keeps free of anything unregistered)."""
 
 
-def _slot_lock(root: Path, index: int) -> threading.RLock:
-    """One lock per buffer and process, whatever `Buffers` object asks: a
-    release (save, reset, mark idle) and the sweep never work on the same
-    buffer at once."""
+@dataclass
+class _Guard:
+    rlock: threading.RLock = field(default_factory=threading.RLock)
+    depth: int = 0
+    fd: int | None = None
+
+
+_GUARDS: dict[tuple[str, int], _Guard] = {}
+_GUARDS_LOCK = threading.Lock()
+
+
+def buffer_lock_path(root: Path, index: int) -> Path:
+    return Path(root) / LOCK_DIR / f"slot-{index}.lock"
+
+
+@contextlib.contextmanager
+def _buffer_guard(root: Path, index: int, *, wait: bool = True) -> Iterator[None]:
+    """Exclusive use of one buffer, across threads and processes: a release
+    (save, reset, mark idle), a sweep and a preparation never work on the same
+    buffer at once. Within this process the guard is reentrant and `wait`
+    decides whether to wait for another thread; another process's holder is
+    never waited for (BufferInUse). A process that dies drops its `flock`, so
+    a stale holder never blocks recovery."""
+    import fcntl
+
     key = (str(Path(root).resolve()), index)
-    with _SLOT_LOCKS_GUARD:
-        return _SLOT_LOCKS.setdefault(key, threading.RLock())
-
+    with _GUARDS_LOCK:
+        guard = _GUARDS.setdefault(key, _Guard())
+    if not guard.rlock.acquire(blocking=wait):
+        raise BufferInUse(f"slot-{index}: another thread of this process is working on it")
+    try:
+        if guard.depth == 0:
+            path = buffer_lock_path(root, index)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise BufferInUse(f"slot-{index}: another process is still releasing or preparing it") from None
+            guard.fd = fd
+        guard.depth += 1
+        try:
+            yield
+        finally:
+            guard.depth -= 1
+            if guard.depth == 0 and guard.fd is not None:
+                os.close(guard.fd)
+                guard.fd = None
+    finally:
+        guard.rlock.release()
 
 
 @dataclass
@@ -753,11 +850,16 @@ class Buffers:
         index = self.registry.reserve(slots=self.settings.slots, bead_id=bead_id, path_for=self.path_for)
         path = self.path_for(index)
         try:
-            created = self._prepare(path, base)
-        except Exception:
-            log.exception("pipeline buffer %s could not be prepared; removing it", path)
-            self.remove(index, "could not be prepared")
-            raise
+            with _buffer_guard(self.root, index, wait=False):
+                try:
+                    created = self._prepare(path, base)
+                except Exception:
+                    log.exception("pipeline buffer %s could not be prepared; removing it", path)
+                    self.remove(index, "could not be prepared")
+                    raise
+        except BufferInUse as exc:
+            self.registry.update_slot(index, state=SLOT_IDLE, bead_id=None, run_id=None)
+            raise BufferBusy(str(exc)) from exc
         now = utcnow().isoformat()
         self.registry.update_slot(index, base_commit=base, last_used_at=now)
         if created:
@@ -807,8 +909,8 @@ class Buffers:
         Work that cannot be saved is never reset away: the buffer is
         quarantined instead (`SLOT_QUARANTINED`, a `stalled` attention event)
         and every later sweep tries again. Slow (git, `du`): call it off the
-        event loop."""
-        with _slot_lock(self.root, index):
+        event loop. BufferInUse while another process holds the buffer."""
+        with _buffer_guard(self.root, index):
             return self._release(index, save=save)
 
     def _release(self, index: int, *, save: bool) -> str | None:
@@ -936,13 +1038,13 @@ class Buffers:
     def _sweep_slot(self, row: dict[str, Any], now: datetime) -> list[str]:
         """One registered buffer whose run is not live; skipped while a
         release of it is still at work."""
-        lock = _slot_lock(self.root, row["slot"])
-        if not lock.acquire(blocking=False):
-            return [f"skipped slot-{row['slot']}: its release is still at work"]
         try:
-            return self._sweep_idle_or_ended(dict(self.registry.slot(row["slot"]) or row), now)
-        finally:
-            lock.release()
+            with _buffer_guard(self.root, row["slot"], wait=False):
+                current = self.registry.slot(row["slot"])
+                return self._sweep_idle_or_ended(dict(current), now) if current else []
+        except BufferInUse as exc:
+            log.info("pipeline: sweep skips %s", exc)
+            return [f"skipped slot-{row['slot']}: its release is still at work"]
 
     def _sweep_idle_or_ended(self, row: dict[str, Any], now: datetime) -> list[str]:
         index, path = row["slot"], Path(row["path"])
@@ -1041,6 +1143,16 @@ def transplant(
     head = _git(["rev-parse", "HEAD"], repo).stdout.strip()
     if base != head and not _is_ancestor(repo, base, head):
         return TransplantResult(False, f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}")
+    try:
+        _changed, submodules = _status_changes(buffer, exclude)
+    except BackupFailed as exc:
+        return TransplantResult(False, f"could not read the buffer's changes: {exc}")
+    if submodules:
+        return TransplantResult(
+            False,
+            f"the buffer changed submodule(s) {', '.join(submodules[:5])}; a transplant carries only the "
+            "gitlink, never the edits inside",
+        )
     snapshot = _snapshot(buffer, base, exclude)
     if isinstance(snapshot, TransplantResult):
         return snapshot
@@ -1198,6 +1310,8 @@ def _recover_run(engine: Any, buffers: Buffers, run_id: str) -> list[str]:
     if slot is not None:
         try:
             patch_file = buffers.release(slot["slot"], save=not promoted)
+        except BufferInUse as exc:
+            log.warning("pipeline: recovery leaves slot-%s for a later sweep: %s", slot["slot"], exc)
         except Exception:
             log.exception("pipeline: could not release slot-%s", slot["slot"])
     status = (record or {}).get("status")

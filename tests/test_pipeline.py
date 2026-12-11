@@ -718,3 +718,118 @@ async def test_the_guard_never_deadlocks_with_a_project_wrapper_lock_head_first(
     assert agent.wait(timeout=20) == 0
     starts = _starts(log)
     assert starts and all(at >= head_done for at, _ in starts)
+
+
+# -- review round 3 -----------------------------------------------------------------------
+
+
+def _with_submodule(project: Path, tmp_path: Path) -> None:
+    lib = tmp_path / "sublib"
+    lib.mkdir()
+    git(lib, "init", "-q")
+    git(lib, "config", "user.email", "t@example.com")
+    git(lib, "config", "user.name", "t")
+    (lib / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    git(lib, "add", "-A")
+    git(lib, "commit", "-qm", "lib")
+    git(project, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "sub")
+    git(project, "commit", "-qm", "add submodule")
+
+
+def _init_submodule(path: Path) -> None:
+    git(path, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
+
+
+def test_a_buffer_with_a_dirty_submodule_is_quarantined_not_reset(project, root, store, tmp_path):
+    """A patch holds only the submodule's gitlink, never the edits inside it."""
+    _with_submodule(project, tmp_path)
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    _init_submodule(path)
+    (path / "README.md").write_text("tracked edit\n", encoding="utf-8")
+    (path / "sub" / "lib.py").write_text("x = 2  # the agent's edit inside the submodule\n", encoding="utf-8")
+
+    assert pool.release(index) is None
+
+    assert (path / "sub" / "lib.py").read_text(encoding="utf-8").startswith("x = 2"), "the submodule edit was lost"
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+
+
+def test_a_transplant_refuses_a_buffer_with_a_dirty_submodule(project, root, store, tmp_path):
+    _with_submodule(project, tmp_path)
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    _index, path = pool.acquire("t-1", base)
+    _init_submodule(path)
+    (path / "sub" / "lib.py").write_text("x = 2\n", encoding="utf-8")
+    (path / "tests").mkdir(exist_ok=True)
+    (path / "tests" / "test_x.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert not result.ok and "sub" in result.reason
+    assert git(project, "status", "--porcelain") == "", "a refused transplant leaves the checkout alone"
+
+
+_SLOW_RELEASE = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {src!r})
+from alloy import pipeline as pl
+from alloy.store import Store
+
+real = pl.Buffers._reset
+def slow(self, path, base):
+    Path({started!r}).touch()
+    time.sleep({seconds})
+    return real(self, path, base)
+pl.Buffers._reset = slow
+pool = pl.Buffers(repo=Path({repo!r}), root=Path({root!r}), store=Store(Path({db!r})),
+                  settings=pl.PipelineSettings(depth=2))
+pool.release(1)
+Path({done!r}).touch()
+"""
+
+
+def test_a_second_process_never_touches_a_buffer_another_process_is_releasing(project, root, store, tmp_path):
+    """The old scheduler's release thread outlives its event loop (shutdown);
+    the restarted scheduler's recovery and sweep must leave that buffer alone
+    until it is done, and may clean it up once that process is gone."""
+    import sys
+    import time
+
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    pool.bind(index, "run-1")
+    (path / "wip.py").write_text("work\n", encoding="utf-8")
+    started, done = tmp_path / "release-started", tmp_path / "release-done"
+    script = _SLOW_RELEASE.format(
+        src=str(Path(pl.__file__).parents[1]),
+        started=str(started),
+        done=str(done),
+        seconds=3,
+        repo=str(project),
+        root=str(root),
+        db=str(root / "alloy.db"),
+    )
+    old = subprocess.Popen([sys.executable, "-c", script])
+    deadline = time.monotonic() + 30
+    while not started.exists():
+        assert time.monotonic() < deadline and old.poll() is None
+        time.sleep(0.05)
+
+    actions = pool.sweep(live_run_ids=set())
+    actions += pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=1)).sweep(
+        live_run_ids=set()
+    )
+
+    assert old.poll() is None, "the first process should still be releasing"
+    assert (path / "wip.py").exists() and path.exists(), f"a second process cleaned the buffer meanwhile: {actions}"
+    assert old.wait(timeout=60) == 0 and done.exists()
+    assert len(list((root / "parked").glob("t-1-pipeline-*.patch"))) == 1
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_IDLE
+    # That process is gone now: the next depth-1 sweep may remove the buffer.
+    pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=1)).sweep(live_run_ids=set())
+    assert not path.exists()

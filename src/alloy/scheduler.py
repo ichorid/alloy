@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -176,6 +177,11 @@ class Scheduler:
     _spec: "pl.SpeculativeHandle | None" = field(default=None, init=False)
     """The speculative run not yet moved into the checkout, if any."""
     _buffers: "pl.Buffers | None" = field(default=None, init=False)
+    _buffer_jobs: "set[asyncio.Future]" = field(default_factory=set, init=False)
+    """Worker-thread futures that touch a buffer or the checkout (release,
+    transplant). Not tasks: the cancel-all of `asyncio.run` cannot make them
+    look finished while their thread still works; `_stop_pipeline` waits for
+    each to end."""
     _last_sweep: float = field(default=0.0, init=False)
     _spec_skip_logged: str | None = field(default=None, init=False)
     _lifecycle: LifecycleRecorder | None = field(default=None, init=False)
@@ -1427,7 +1433,10 @@ class Scheduler:
     async def _stop_pipeline(self, watcher: "asyncio.Task | None") -> None:
         if watcher is not None:
             watcher.cancel()
-        await self._shutdown_speculative()
+        try:
+            await self._shutdown_speculative()
+        finally:
+            await self._drain_buffer_jobs()
 
     async def _pipeline_watch(self) -> None:
         """Beside `tick`, which blocks for the whole of the run in the
@@ -1625,10 +1634,13 @@ class Scheduler:
         possibly large warm buffer): never fatal, and never abandoned. A
         cancellation waits for the release to end before it goes through, so
         the caller keeps owning the buffer (`_spec`) until it is free."""
-        job = asyncio.ensure_future(asyncio.to_thread(self._pool().release, slot, save=save))
+        job = self._buffer_job(functools.partial(self._pool().release, slot, save=save))
         interrupted = await _finish_uninterrupted(job)
         try:
             patch = job.result()
+        except pl.BufferInUse as exc:
+            log.warning("pipeline: buffer slot-%s left for a later sweep: %s", slot, exc)
+            patch = None
         except Exception:
             log.exception("pipeline: could not release buffer slot-%s", slot)
             patch = None
@@ -1854,8 +1866,8 @@ class Scheduler:
         """`pl.transplant` in a thread that nothing interrupts: a cancelled
         scheduler waits for the apply to end and undoes it before giving up."""
         engine = self.engine
-        job = asyncio.ensure_future(
-            asyncio.to_thread(
+        job = self._buffer_job(
+            functools.partial(
                 pl.transplant, engine.repo, handle.path, handle.base, patch, before_apply=mark,
                 exclude=engine._own_dirs_in_repo(),
             )
@@ -1865,6 +1877,24 @@ class Scheduler:
                 self._undo_applied(handle, job.result(), patch)
             raise asyncio.CancelledError()
         return job.result()
+
+    def _buffer_job(self, work: Callable[[], object]) -> "asyncio.Future":
+        """Run `work` in a worker thread as a plain future (never a task), and
+        keep it until it is done (`_stop_pipeline` waits for it)."""
+        job = asyncio.get_running_loop().run_in_executor(None, work)
+        self._buffer_jobs.add(job)
+        job.add_done_callback(self._buffer_jobs.discard)
+        return job
+
+    async def _drain_buffer_jobs(self) -> None:
+        """Wait, without a timeout, for every worker thread still touching a
+        buffer or the checkout: the process must not hand them over to a
+        restarted scheduler half done (each git step has its own timeout)."""
+        while self._buffer_jobs:
+            pending = set(self._buffer_jobs)
+            log.info("pipeline: waiting for %d buffer operation(s) to finish before exiting", len(pending))
+            for job in pending:
+                await _finish_uninterrupted(job)
 
     def _undo_applied(self, handle: "pl.SpeculativeHandle", result: "pl.TransplantResult", patch: Path) -> None:
         """Reverse an applied transplant; a checkout left with changes nobody
