@@ -287,11 +287,14 @@ async def test_a_filed_bug_whose_tests_still_fail_runs_as_usual(project, alloy_h
 # -- known flaky tests (bench full-13 at 5a20630) -------------------------------
 
 
-async def test_known_flaky_tests_need_no_rerun_and_others_get_two(monkeypatch):
+async def test_an_open_flaky_bug_is_not_trusted_without_a_fresh_rerun(monkeypatch):
+    """A "Flaky test" bead is a label, not evidence: it was filed by a verdict that may have been wrong
+    (the one-file rerun bug of 2026-12-11), so its tests still get the reruns. Only a verdict found in
+    this run (`known`) is reused."""
     from alloy.recipes import known_red
 
     reruns: list[list[str]] = []
-    outcomes = iter([set(), {"t_c.py::c"}])
+    outcomes = iter([{"t_b.py::b"}, {"t_c.py::c"}])
 
     async def fake_rerun(ctx, template, tests):
         reruns.append(sorted(known_red.failure_key(t) for t in tests))
@@ -308,8 +311,8 @@ async def test_known_flaky_tests_need_no_rerun_and_others_get_two(monkeypatch):
     tests = [("t_a.py", "a"), ("t_b.py", "b"), ("t_c.py", "c"), ("t_d.py", "d"), ("t_e.py", "e")]
     flaky = await known_red.find_flaky(_bug_ctx(beads), "pytest -q {files}", tests, {"t_a.py::a": known_red.FLAKY})
 
-    assert flaky == {"t_a.py::a", "t_b.py::b", "t_c.py::c", "t_d.py::d"}
-    assert reruns == [["t_c.py::c", "t_e.py::e"], ["t_c.py::c", "t_e.py::e"]]
+    assert flaky == {"t_a.py::a", "t_b.py::b", "t_c.py::c"}
+    assert reruns == [["t_b.py::b", "t_c.py::c", "t_d.py::d", "t_e.py::e"], ["t_c.py::c", "t_d.py::d", "t_e.py::e"]]
 
 
 def test_a_flaky_bug_records_its_tests_in_metadata():

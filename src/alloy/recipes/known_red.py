@@ -258,11 +258,11 @@ whole-suite gate held toy-5 for three rounds on it (bench full-13 at 5a20630).""
 
 async def find_flaky(ctx, template: str, tests: list[tuple[str | None, str]], known: dict[str, str]) -> set[str]:
     """The keys of `tests` that are flaky: already found flaky in this run
-    (`known`), named by an open flaky alloy-bug, or passing in one of up to
-    `FLAKY_RERUNS` reruns. The caller passes only tests outside the bead's
-    changed files."""
+    (`known`), or passing in one of up to
+    `FLAKY_RERUNS` reruns. An open flaky bug is NOT evidence: it was filed
+    by a verdict that may have been wrong, so its tests are rerun like the
+    rest. The caller passes only tests outside the bead's changed files."""
     flaky = {failure_key(t) for t in tests if known.get(failure_key(t)) == FLAKY}
-    flaky |= {failure_key(t) for t in tests} & open_flaky_keys(ctx)
     remaining = [t for t in tests if failure_key(t) not in flaky]
     for _ in range(FLAKY_RERUNS):
         if not remaining:
@@ -320,13 +320,16 @@ async def passing_on_rerun(ctx, template: str, tests: list[tuple[str | None, str
         return set()
     # Dart omits the file when one file ran: key those failures to it, or they never match the
     # originals and a real regression is excused as "passed on rerun".
-    again = {
-        failure_key(t)
-        for t in failing_tests(
-            read_log(rerun), roots=(ctx.worktree.path,), single_file=files[0] if len(files) == 1 else None
-        )
-    }
-    return {failure_key(t) for t in tests} - again
+    single = files[0] if len(files) == 1 else None
+    again_tests = failing_tests(read_log(rerun), roots=(ctx.worktree.path,), single_file=single)
+    again = {failure_key(t) for t in again_tests}
+    if rerun.ok:
+        return {failure_key(t) for t in tests} - again
+    # A red rerun clears only a test in a file whose failures the parser could read: a crash, a missing
+    # database or a timeout prints nothing it understands, and "no failure seen" would then excuse
+    # every test as passed on rerun.
+    parsed_files = {file for file, _ in again_tests if file}
+    return {failure_key(t) for t in tests if t[0] in parsed_files} - again
 
 
 async def _red_on_base(ctx, template: str, keys: set[str], result: CheckResult) -> set[str]:

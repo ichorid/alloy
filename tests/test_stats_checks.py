@@ -232,6 +232,35 @@ async def test_a_single_file_rerun_that_fails_again_is_not_called_flaky(ctx, sto
     assert failure_key(failing) not in passed
 
 
+async def test_a_rerun_that_failed_without_parsable_output_excuses_nothing(ctx, store, project):
+    """A nonzero rerun the parser cannot read (crash, missing database, timeout) proves nothing, so no
+    test may count as having passed on it."""
+    from alloy.recipes.known_red import failure_key, passing_on_rerun
+
+    ctx.recipe = replace(ctx.recipe, verification=replace(ctx.recipe.verification, max_command_timeout_minutes=1))
+    failing = ("test/a_test.dart", "some test")
+
+    passed = await passing_on_rerun(ctx, "echo {files} >/dev/null; echo 'Postgres not reachable'; false", [failing])
+
+    assert failure_key(failing) not in passed
+
+
+async def test_a_failed_rerun_still_clears_a_test_that_ran_green_in_a_file_it_could_parse(ctx, store, project):
+    """The file's other test failed in the rerun and was parsed, so the parser works for that file and the
+    test missing from the failures did pass."""
+    from alloy.recipes.known_red import failure_key, passing_on_rerun
+
+    ctx.recipe = replace(ctx.recipe, verification=replace(ctx.recipe.verification, max_command_timeout_minutes=1))
+    flaky, real = ("test/a_test.dart", "flaky one"), ("test/a_test.dart", "real one")
+    output = "00:01 +1 -1: test/a_test.dart: real one [E]\\n00:01 +1 -1: Some tests failed.\\n"
+    template = "echo {files} >/dev/null; printf '" + output + "'; false"
+
+    passed = await passing_on_rerun(ctx, template, [flaky, real])
+
+    assert failure_key(flaky) in passed
+    assert failure_key(real) not in passed
+
+
 # -- landing gate ------------------------------------------------------------------
 
 GATE_FILE = "mypkg/gate.txt"
