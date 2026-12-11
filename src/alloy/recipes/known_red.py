@@ -124,6 +124,7 @@ def _rerun_command(template: str, files: list[str]) -> str:
 
 def _added_files(tree: Path, base_commit: str) -> set[str]:
     """Paths the bead added since `base_commit`: committed, staged or untracked."""
+
     def lines(*args: str) -> set[str]:
         proc = subprocess.run(["git", *args], cwd=str(tree), capture_output=True, text=True, timeout=120)
         return {line for line in proc.stdout.splitlines() if line} if proc.returncode == 0 else set()
@@ -317,7 +318,14 @@ async def passing_on_rerun(ctx, template: str, tests: list[tuple[str | None, str
     )
     if not rerun.runnable:
         return set()
-    again = {failure_key(t) for t in failing_tests(read_log(rerun), roots=(ctx.worktree.path,))}
+    # Dart omits the file when one file ran: key those failures to it, or they never match the
+    # originals and a real regression is excused as "passed on rerun".
+    again = {
+        failure_key(t)
+        for t in failing_tests(
+            read_log(rerun), roots=(ctx.worktree.path,), single_file=files[0] if len(files) == 1 else None
+        )
+    }
     return {failure_key(t) for t in tests} - again
 
 

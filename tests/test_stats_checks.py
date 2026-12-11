@@ -216,6 +216,22 @@ async def test_known_red_reruns_are_recorded_as_known_red(ctx, store, project):
     assert row["stage"] == "known-red" and row["outcome"] == "pass"
 
 
+async def test_a_single_file_rerun_that_fails_again_is_not_called_flaky(ctx, store, project):
+    """Dart omits the file path when one file runs. The rerun's failure must be
+    keyed to that file, or it never matches the original failure and a real
+    regression is excused as passing on rerun (tentura-gate analysis, 2026-12-11)."""
+    from alloy.recipes.known_red import failure_key, passing_on_rerun
+
+    ctx.recipe = replace(ctx.recipe, verification=replace(ctx.recipe.verification, max_command_timeout_minutes=1))
+    failing = ("test/architecture/a_test.dart", "pg test bodies leave provisioning to suite setup")
+    output = "00:07 +9 -1: " + failing[1] + " [E]\\n00:07 +9 -1: Some tests failed.\\n"
+    template = "echo {files} >/dev/null; printf '" + output + "'; false"
+
+    passed = await passing_on_rerun(ctx, template, [failing])
+
+    assert failure_key(failing) not in passed
+
+
 # -- landing gate ------------------------------------------------------------------
 
 GATE_FILE = "mypkg/gate.txt"
