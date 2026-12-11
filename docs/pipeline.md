@@ -140,11 +140,17 @@ A refused transplant *gives the bead back*:
   to `<bead>-pipeline-<hash>.staged.patch` (`git diff --cached --binary`).
   `<hash>` is the content hash of both, so retrying the save of an unchanged
   buffer rewrites nothing and never piles up copies.
-  Each patch is written to a temporary file beside it, synced, and renamed
-  into place only after the full write. A failed write (a full disk halfway
-  through) removes the temporary, so it never leaves a partial file taking
-  space. A complete file with the same name is reused; a truncated one left
-  by a crash is rewritten; a temporary left by a killed process is removed.
+  Each patch is written to a temporary file beside it (mode 0600, or the
+  mode of the file it replaces; never wider through the umask), synced, and
+  renamed into place only after the full write; then `parked/` itself is
+  synced, so the name survives a machine crash. Only then may the buffer be
+  reset: a failed directory sync is a failed save and quarantines the
+  buffer. A failed write (a full disk halfway through) removes the
+  temporary, so it never leaves a partial file taking space. A complete
+  file with the same name is reused (its directory is synced again); a
+  truncated one left by a crash is rewritten. Every write first removes the
+  patch's temporaries older than 1 hour whatever pid their name holds (a
+  pid can be reused), and sooner those whose pid is gone.
   The save is verified before anything is reset:
   - every git command that builds the patches must succeed (an unreadable
     file makes its diff fail);

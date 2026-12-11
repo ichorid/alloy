@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -273,51 +274,85 @@ def _backup_patch(path: Path) -> bytes:
     return b"".join(parts)
 
 
+TEMPORARY_STALE_S = 3600  # a patch temporary older than this is a dead writer's, whatever its pid
+
+
 def _write_once(target: Path, content: bytes) -> None:
-    """Make `target` hold exactly `content`. A complete file already there
-    (same content-hash name) is kept as it is; anything else there (a
-    truncated leftover of a crash) is replaced. The bytes go to a temporary
-    file beside `target` first, which is synced and renamed over `target`
-    only after the full write; a failure removes it, so a failed write
-    (ENOSPC halfway through) never leaves a partial file using the disk."""
+    """Make `target` hold exactly `content`, durably, before anyone resets the
+    work it saves. A complete file already there (same content-hash name) is
+    kept; anything else there (a truncated leftover of a crash) is replaced.
+
+    The bytes go to a temporary beside `target`, created 0600 (or with the
+    mode of the file it replaces, never wider through the umask), written in
+    full, synced, renamed over `target`; then the directory is synced so the
+    rename survives a machine crash. Any failure is BackupFailed and removes
+    the temporary. Stale temporaries of `target` go first, on every call."""
+    _remove_stale_temporaries(target)
     try:
-        if target.stat().st_size == len(content) and target.read_bytes() == content:
-            return
-    except OSError:
-        pass
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    _remove_dead_temporaries(target)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_bytes(content)
-        descriptor = os.open(temporary, os.O_RDONLY)
         try:
-            os.fsync(descriptor)
+            if target.stat().st_size == len(content) and target.read_bytes() == content:
+                _sync_directory(target.parent)  # its rename may never have been synced
+                return
+        except FileNotFoundError:
+            pass
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o600
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(descriptor, mode)
+                _write_all(descriptor, content)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, target)
         finally:
-            os.close(descriptor)
-        os.replace(temporary, target)
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        _sync_directory(target.parent)
     except OSError as exc:
-        raise BackupFailed(f"could not write {target}: {exc}") from exc
+        raise BackupFailed(f"could not write {target} durably: {exc}") from exc
+
+
+def _write_all(descriptor: int, content: bytes) -> None:
+    view = memoryview(content)
+    while view:
+        view = view[os.write(descriptor, view) :]
+
+
+def _sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
     finally:
-        with contextlib.suppress(OSError):
-            temporary.unlink(missing_ok=True)
+        os.close(descriptor)
 
 
-def _remove_dead_temporaries(target: Path) -> None:
-    """Remove temporaries of `target` left by a process killed between its
-    write and its rename (the pid in the name is no longer alive)."""
+def _remove_stale_temporaries(target: Path) -> None:
+    """Remove temporaries of `target` left by a writer killed between its
+    write and its rename: any older than TEMPORARY_STALE_S, whatever pid its
+    name holds (a pid can be reused), and sooner when that pid is gone."""
+    now = time.time()
     with contextlib.suppress(OSError):
         for leftover in target.parent.glob(f".{target.name}.*.tmp"):
             try:
+                if now - leftover.stat().st_mtime > TEMPORARY_STALE_S:
+                    leftover.unlink(missing_ok=True)
+                    continue
                 pid = int(leftover.name[len(target.name) + 2 :].split(".")[0])
-            except ValueError:
+            except (OSError, ValueError):
                 continue
             if pid == os.getpid():
                 continue
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                leftover.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
             except OSError:
                 pass
 

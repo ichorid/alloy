@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -898,15 +899,14 @@ def test_retries_of_a_failing_backup_never_pile_up_patch_copies(project, root, s
 
 
 def _short_disk(monkeypatch):
-    """Every Path.write_bytes writes half its data, then fails like a full disk."""
+    """Every patch write writes half its data, then fails like a full disk."""
     import errno
 
-    def partial(self, data):
-        with open(self, "wb") as handle:
-            handle.write(data[: max(1, len(data) // 2)])
-        raise OSError(errno.ENOSPC, "No space left on device", str(self))
+    def partial(descriptor, data):
+        os.write(descriptor, bytes(data[: max(1, len(data) // 2)]))
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(Path, "write_bytes", partial)
+    monkeypatch.setattr(pl, "_write_all", partial)
 
 
 def test_a_backup_that_runs_out_of_disk_leaves_no_file_behind(project, root, store, monkeypatch):
@@ -958,3 +958,61 @@ def test_a_temporary_left_by_a_killed_writer_is_removed(tmp_path):
     pl._write_once(target, b"whole\n")
 
     assert sorted(p.name for p in tmp_path.iterdir()) == [target.name]
+
+
+# -- review round 6 -----------------------------------------------------------------------
+
+
+def test_a_backup_whose_directory_cannot_be_synced_quarantines_the_buffer(project, root, store, monkeypatch):
+    """The rename is durable only once `parked/` itself is synced: a failed
+    directory fsync must stop the reset."""
+    import stat as st
+
+    real_fsync = os.fsync
+
+    def failing_on_directories(fd):
+        if st.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        return real_fsync(fd)
+
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("precious\n", encoding="utf-8")
+    monkeypatch.setattr(os, "fsync", failing_on_directories)
+
+    assert pool.release(index) is None
+
+    monkeypatch.undo()
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+    assert (path / "README.md").read_text(encoding="utf-8") == "precious\n"
+
+
+def test_a_stale_temporary_is_removed_even_when_its_pid_is_alive_and_the_patch_is_reused(tmp_path):
+    target = tmp_path / "t-1-pipeline-abc.patch"
+    target.write_bytes(b"whole\n")
+    leftover = tmp_path / f".{target.name}.1.1.tmp"  # pid 1 is always alive, never the writer
+    leftover.write_bytes(b"half")
+    old = time.time() - 2 * 3600
+    os.utime(leftover, (old, old))
+
+    pl._write_once(target, b"whole\n")  # the reuse path
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [target.name]
+
+
+def test_repairing_a_truncated_patch_never_widens_its_mode(tmp_path):
+    target = tmp_path / "t-1-pipeline-abc.patch"
+    target.write_bytes(b"wh")
+    target.chmod(0o600)
+    fresh = tmp_path / "t-2-pipeline-def.patch"
+    previous = os.umask(0o022)
+    try:
+        pl._write_once(target, b"whole\n")
+        pl._write_once(fresh, b"whole\n")
+    finally:
+        os.umask(previous)
+
+    assert target.read_bytes() == b"whole\n"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert fresh.stat().st_mode & 0o777 == 0o600
