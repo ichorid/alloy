@@ -1891,10 +1891,15 @@ class Scheduler:
         buffer or the checkout: the process must not hand them over to a
         restarted scheduler half done (each git step has its own timeout)."""
         while self._buffer_jobs:
+            # Done jobs leave here at once, not only through their (queued)
+            # done-callback: a loop that never yields would never see it run.
+            self._buffer_jobs.difference_update({job for job in self._buffer_jobs if job.done()})
             pending = set(self._buffer_jobs)
-            log.info("pipeline: waiting for %d buffer operation(s) to finish before exiting", len(pending))
+            if pending:
+                log.info("pipeline: waiting for %d buffer operation(s) to finish before exiting", len(pending))
             for job in pending:
                 await _finish_uninterrupted(job)
+            await asyncio.sleep(0)
 
     def _undo_applied(self, handle: "pl.SpeculativeHandle", result: "pl.TransplantResult", patch: Path) -> None:
         """Reverse an applied transplant; a checkout left with changes nobody

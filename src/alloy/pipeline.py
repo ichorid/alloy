@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -270,6 +271,42 @@ def _backup_patch(path: Path) -> bytes:
         # `--no-index` exits 1 when the files differ, which they always do here.
         parts.append(_checked(["diff", "--no-index", "--binary", "--full-index", "--", "/dev/null", name], path, ok=(1,)))
     return b"".join(parts)
+
+
+def _write_once(target: Path, content: bytes) -> None:
+    """Write `content` to `target` unless it already holds exactly that."""
+    try:
+        if target.read_bytes() == content:
+            return
+    except OSError:
+        pass
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    except OSError as exc:
+        raise BackupFailed(f"could not write {target}: {exc}") from exc
+
+
+def _tree_changes(path: Path) -> list[str]:
+    """What a reset destroys in the working tree: paths whose content differs
+    from HEAD, and untracked files (BackupFailed when git fails)."""
+    excludes = _own_excludes()
+    tracked = _checked(["diff", "--name-only", "-z", "--no-renames", "HEAD", "--", ".", *excludes], path)
+    untracked = _checked(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], path)
+    return sorted(set(_nul_names(tracked)) | set(_nul_names(untracked)))
+
+
+def _staged_patch(path: Path) -> bytes:
+    """The staged state (index against HEAD) when it holds work the working
+    tree does not show -- a staged edit the agent then changed or restored in
+    the tree. Empty when every staged change is also in the tree (the main
+    patch already has it)."""
+    excludes = _own_excludes()
+    staged = set(_nul_names(_checked(["diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--", ".", *excludes], path)))
+    unstaged = set(_nul_names(_checked(["diff", "--name-only", "-z", "--no-renames", "--", ".", *excludes], path)))
+    if not staged & unstaged:
+        return b""
+    return _checked(["diff", "--cached", "--binary", "--full-index", "--no-renames", "HEAD", "--", ".", *excludes], path)
 
 
 def _patch_files(path: Path, patch: Path) -> set[str]:
@@ -939,30 +976,64 @@ class Buffers:
         return patch
 
     def _save(self, path: Path, bead_id: str) -> str | None:
-        """The patch of the buffer's work under `<root>/parked/`; None when it
-        has none. BackupFailed unless the saved patch provably holds all of
-        it: every git command it took succeeded, the files it covers are
-        exactly the buffer's changed files, and it reverse-applies to the
-        buffer as it is."""
-        changed = _checked_changes(path)
-        if not changed:
+        """Save the buffer's work under `<root>/parked/`: the working tree
+        against HEAD (`<bead>-pipeline-<hash>.patch`) and, when the index
+        holds work the tree does not show, the staged state as well
+        (`<bead>-pipeline-<hash>.staged.patch`). None when there is no work.
+
+        BackupFailed (nothing written is kept) unless the backup provably
+        holds all of it: every git command succeeded; the tree patch covers
+        exactly the paths whose content differs from HEAD plus the untracked
+        files, and reverse-applies to the tree; the staged patch
+        reverse-applies to the index; and every path `git status` lists is in
+        one of the two. Files are named by content: retrying the same state
+        never writes another copy."""
+        listed = _checked_changes(path)  # also refuses changed submodules
+        if not listed:
             return None
-        target = self.root / "parked" / f"{bead_id}-pipeline-{time.strftime('%Y%m%dT%H%M%S')}.patch"
-        data = _backup_patch(path)
+        tree = _tree_changes(path)
+        data = _backup_patch(path) if tree else b""
+        staged = _staged_patch(path)
+        digest = hashlib.sha256(data + b"\0" + staged).hexdigest()[:12]
+        parked = self.root / "parked"
+        main = parked / f"{bead_id}-pipeline-{digest}.patch"
+        cached = parked / f"{bead_id}-pipeline-{digest}.staged.patch"
+        written: list[Path] = []
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        except OSError as exc:
-            raise BackupFailed(f"could not write {target}: {exc}") from exc
-        covered = _patch_files(path, target)
-        if covered != set(changed):
-            missing = sorted(set(changed) - covered)[:5]
-            raise BackupFailed(f"the saved patch {target} leaves out {missing or sorted(covered ^ set(changed))[:5]}")
-        check = _git(["apply", "-R", "--check", "--binary", str(target)], path)
-        if check.returncode != 0:
-            raise BackupFailed(f"the saved patch {target} does not match the buffer: {check.stderr.strip()[:200]}")
-        log.info("pipeline: saved the work of %s in %s to %s (%d bytes)", bead_id, path, target, len(data))
-        return str(target)
+            for target, content in ((main, data), (cached, staged)):
+                if content:
+                    _write_once(target, content)
+                    written.append(target)
+            covered = _patch_files(path, main) if data else set()
+            if covered != set(tree):
+                raise BackupFailed(f"the saved patch {main} leaves out {sorted(set(tree) ^ covered)[:5]}")
+            if data:
+                check = _git(["apply", "-R", "--check", "--binary", str(main)], path)
+                if check.returncode != 0:
+                    raise BackupFailed(f"the saved patch {main} does not match the tree: {check.stderr.strip()[:200]}")
+            staged_files: set[str] = set()
+            if staged:
+                staged_files = _patch_files(path, cached)
+                check = _git(["apply", "--cached", "-R", "--check", "--binary", str(cached)], path)
+                if check.returncode != 0:
+                    raise BackupFailed(f"the staged patch {cached} does not match the index: {check.stderr.strip()[:200]}")
+            missing = sorted(set(listed) - covered - staged_files)
+            if missing:
+                raise BackupFailed(f"changed paths in no saved patch: {missing[:5]}")
+        except BaseException:
+            for target in written:
+                target.unlink(missing_ok=True)
+            raise
+        saved = main if data else cached
+        log.info(
+            "pipeline: saved the work of %s in %s to %s (%d bytes%s)",
+            bead_id,
+            path,
+            saved,
+            len(data) or len(staged),
+            f", staged state in {cached}" if staged and data else "",
+        )
+        return str(saved)
 
     def _quarantine(self, index: int, row: dict[str, Any], path: Path, why: str) -> None:
         """Keep a buffer whose work could not be saved exactly as it is."""

@@ -1154,3 +1154,35 @@ async def test_shutdown_style_cancellation_never_abandons_a_buffer_release(
     assert finished, "the release looked finished while its thread still worked on the buffer"
     await asyncio.wait_for(scheduler._stop_pipeline(None), 30)
     assert pl.Registry(engine.store).slot(index)["state"] == pl.SLOT_IDLE
+
+
+# -- review round 4 ---------------------------------------------------------------------------
+
+
+def test_draining_a_finished_buffer_job_never_spins(beads_project, alloy_home):
+    """A job whose worker finished but whose done-callback has not run yet
+    must not keep the shutdown drain spinning (it never yields, so the
+    callback never runs). Run in its own thread so a regression fails here
+    instead of hanging the suite."""
+    import threading
+
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    seen: dict = {}
+
+    async def scenario() -> None:
+        gate = threading.Event()
+        job = scheduler._buffer_job(gate.wait)
+        gate.set()
+        time.sleep(0.3)  # the worker is done; its result reaches the loop as a callback
+        await asyncio.sleep(0)  # that callback runs; the job's own done-callbacks are only queued
+        seen["done, callback pending"] = job.done() and job in scheduler._buffer_jobs
+        await scheduler._drain_buffer_jobs()
+        seen["drained"] = True
+
+    thread = threading.Thread(target=asyncio.run, args=(scenario(),), daemon=True)
+    thread.start()
+    thread.join(10)
+
+    assert seen.get("done, callback pending"), f"the scenario did not set up the race: {seen}"
+    assert not thread.is_alive() and seen.get("drained"), "the shutdown drain spins on a finished job"

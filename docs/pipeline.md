@@ -82,6 +82,10 @@ executor futures, not tasks, so the cancel-all of `asyncio.run` at exit
 cannot make them look finished. `_stop_pipeline` waits for each of them
 without a timeout; every git step has its own timeout.
 (`test_shutdown_style_cancellation_never_abandons_a_buffer_release`).
+The wait drops a finished future from its set itself, and yields on every
+pass. It never relies on the future's queued done-callback, which a loop
+that does not yield would never run
+(`test_draining_a_finished_buffer_job_never_spins`).
 
 Across processes, each buffer has an exclusive `flock`
 (`<root>/pipeline-locks/slot-N.lock`). Whoever releases, sweeps or prepares
@@ -129,23 +133,34 @@ A refused transplant *gives the bead back*:
 
 - The run is booked cancelled, with a reason starting with `pipeline: `.
 - The bead goes back to `ready`.
-- The buffer's work is saved to `<root>/parked/<bead>-pipeline-<stamp>.patch`.
+- The buffer's work is saved to `<root>/parked/<bead>-pipeline-<hash>.patch`
+  (the working tree against HEAD, untracked files as additions). When the
+  index holds work the tree does not show (a staged edit the agent then
+  changed again or restored in the tree), the staged state is saved as well,
+  to `<bead>-pipeline-<hash>.staged.patch` (`git diff --cached --binary`).
+  `<hash>` is the content hash of both, so retrying the save of an unchanged
+  buffer rewrites nothing and never piles up copies.
   The save is verified before anything is reset:
-  - every git command that builds the patch must succeed (an unreadable
+  - every git command that builds the patches must succeed (an unreadable
     file makes its diff fail);
-  - the files the patch covers (`git apply --numstat`) must be exactly the
-    buffer's changed files as `git status --porcelain=v2
-    --ignore-submodules=none` lists them, so a partial patch is never
-    accepted;
+  - the files the tree patch covers (`git apply --numstat`) must be exactly
+    the paths whose content differs from HEAD plus the untracked files: the
+    same snapshot the patch is built from;
+  - every path `git status --porcelain=v2 --ignore-submodules=none` lists
+    must be in one of the two patches. A path listed only because its
+    staged edit was restored in the tree is in the staged patch, so it
+    never quarantines the buffer, and its staged state is still kept;
+  - the staged patch must reverse-apply to the index (`git apply --cached -R
+    --check`);
   - no submodule may have changed. A patch holds only a submodule's
     gitlink, never the edits made inside it, so a modified or dirty
     submodule always quarantines the buffer. The transplant refuses such a
     buffer for the same reason, and the refused work goes to quarantine
     instead of being reset;
-  - the patch must reverse-apply to the buffer as it is.
+  - the tree patch must reverse-apply to the buffer as it is.
 
   If the save fails (full disk, unwritable `parked/`, a failed diff, a
-  file left out), the buffer is *quarantined* instead of reset. Its slot state is `quarantined`, a
+  file left out), nothing it wrote is kept and the buffer is *quarantined* instead of reset. Its slot state is `quarantined`, a
   `stalled` attention event (stage `pipeline`) names the buffer, and no
   speculative run starts while it holds the only slot. The sweep retries
   the save every 10 min and frees the buffer once it succeeds. Neither the
@@ -402,6 +417,8 @@ shows only the (empty) pipeline line. To drop them:
 | a second cancel during a buffer release | The release finishes first; the buffer stays owned until then. |
 | scheduler exits while a release runs | The exit waits for it; a restarted scheduler skips the buffer while the old process still holds its lock. |
 | agent changed a submodule | Transplant refused; buffer quarantined, never reset. |
+| agent staged an edit, then restored the file in the tree | The staged state is saved in its own `.staged.patch`; the buffer is released, not quarantined. |
+| a quarantined buffer is retried every 10 min | Patches are named by content hash, and a failed save keeps nothing it wrote: no copies pile up. |
 | SIGKILL during the speculative claim | The row already names the buffer; recovery books it cancelled. |
 | bookkeeping error after the commit point | Logged; the run stays promoted and continues in place. |
 | claim of the speculative bead refused (bd race) | Run booked cancelled (`pipeline: could not start`), buffer released. |

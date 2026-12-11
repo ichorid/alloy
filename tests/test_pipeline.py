@@ -833,3 +833,61 @@ def test_a_second_process_never_touches_a_buffer_another_process_is_releasing(pr
     # That process is gone now: the next depth-1 sweep may remove the buffer.
     pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=1)).sweep(live_run_ids=set())
     assert not path.exists()
+
+
+# -- review round 4 -----------------------------------------------------------------------
+
+
+def test_a_staged_edit_restored_in_the_tree_is_saved_not_quarantined(project, root, store):
+    """`git status` lists a path whose staged edit was restored in the tree,
+    a HEAD-to-tree diff does not: the staged state is saved on its own and
+    the buffer is released, not quarantined forever."""
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    original = (path / "README.md").read_text(encoding="utf-8")
+    (path / "README.md").write_text("staged only\n", encoding="utf-8")
+    git(path, "add", "README.md")
+    (path / "README.md").write_text(original, encoding="utf-8")
+    (path / "other.py").write_text("tree edit\n", encoding="utf-8")
+
+    patch = pool.release(index)
+
+    assert patch is not None and "other.py" in Path(patch).read_text(encoding="utf-8")
+    staged = list((root / "parked").glob("t-1-pipeline-*.staged.patch"))
+    assert staged and "staged only" in staged[0].read_text(encoding="utf-8")
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_IDLE
+    assert git(path, "status", "--porcelain") == ""
+
+
+def test_staged_only_work_is_saved_too(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("staged and in the tree\n", encoding="utf-8")
+    git(path, "add", "README.md")
+    (path / "README.md").write_text("tree differs again\n", encoding="utf-8")
+
+    patch = pool.release(index)
+
+    assert patch is not None and "tree differs again" in Path(patch).read_text(encoding="utf-8")
+    staged = list((root / "parked").glob("t-1-pipeline-*.staged.patch"))
+    assert staged and "staged and in the tree" in staged[0].read_text(encoding="utf-8")
+
+
+def test_retries_of_a_failing_backup_never_pile_up_patch_copies(project, root, store, monkeypatch):
+    import time
+
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("precious\n", encoding="utf-8")
+    monkeypatch.setattr(pl, "_patch_files", lambda where, patch: set())  # validation fails after the write
+
+    for _ in range(3):
+        assert pool.release(index) is None
+        time.sleep(1.1)  # a new timestamp each time
+
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+    assert len(list((root / "parked").glob("t-1-pipeline-*"))) <= 1
+    assert (path / "README.md").read_text(encoding="utf-8") == "precious\n"
