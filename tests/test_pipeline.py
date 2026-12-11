@@ -412,21 +412,13 @@ def test_a_buffer_whose_work_cannot_be_saved_is_quarantined_not_reset(project, r
 
 
 def test_a_failed_diff_never_passes_for_an_empty_backup(project, root, store, monkeypatch):
-    """`save_patch` ignores git's exit codes; an empty patch of a buffer that
-    has changes must not be taken for 'nothing to save'."""
-    from alloy.worktree import WorktreeManager
-
+    """An empty patch of a buffer that has changes must not be taken for
+    'nothing to save'."""
     base = git(project, "rev-parse", "HEAD")
     pool = buffers(project, root, store)
     index, path = pool.acquire("t-1", base)
     (path / "README.md").write_text("precious\n", encoding="utf-8")
-
-    def empty_patch(self, where, target, **kwargs):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-        return 0
-
-    monkeypatch.setattr(WorktreeManager, "save_patch", empty_patch)
+    monkeypatch.setattr(pl, "_backup_patch", lambda where: b"")
 
     assert pool.release(index) is None
     assert (path / "README.md").read_text(encoding="utf-8") == "precious\n"
@@ -565,3 +557,164 @@ async def test_xdist_workers_of_a_guarded_pytest_do_not_wait_for_their_own_lock(
         text=True,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# -- review round 2 -----------------------------------------------------------------------
+
+
+def test_a_backup_missing_an_unreadable_file_quarantines_the_buffer(project, root, store):
+    """A partial patch reverse-applies too; only full coverage counts."""
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "README.md").write_text("tracked edit\n", encoding="utf-8")
+    secret = path / "unreadable.py"
+    secret.write_text("work git cannot read\n", encoding="utf-8")
+    secret.chmod(0)
+    try:
+        assert pool.release(index) is None
+        assert secret.exists(), "the omitted file was cleaned away"
+        assert (path / "README.md").read_text(encoding="utf-8") == "tracked edit\n"
+        assert pl.Registry(store).slot(index)["state"] == pl.SLOT_QUARANTINED
+    finally:
+        secret.chmod(0o644)
+
+
+def test_the_sweep_skips_a_buffer_whose_release_is_in_progress(project, root, store, monkeypatch):
+    import threading
+
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    pool.bind(index, "run-1")
+    (path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    entered, go = threading.Event(), threading.Event()
+    resets: list[str] = []
+    real_reset = pl.Buffers._reset
+
+    def slow_reset(self, where, at):
+        resets.append(threading.current_thread().name)
+        if len(resets) == 1:
+            entered.set()
+            go.wait(30)
+        return real_reset(self, where, at)
+
+    monkeypatch.setattr(pl.Buffers, "_reset", slow_reset)
+    first = threading.Thread(target=pool.release, args=(index,), name="first")
+    first.start()
+    assert entered.wait(30)
+    try:
+        actions = pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=2)).sweep(
+            live_run_ids=set()
+        )
+    finally:
+        go.set()
+        first.join(30)
+
+    assert resets == ["first"], f"a second cleanup ran on the same buffer: {actions}"
+    assert pl.Registry(store).slot(index)["state"] == pl.SLOT_IDLE
+    assert len(list((root / "parked").glob("t-1-pipeline-*.patch"))) == 1
+
+
+def _fake_wrapper(directory: Path, lane_lock: Path) -> Path:
+    """A project test wrapper like Tentura's run_with_test_cleanup.sh: takes
+    its own lane lock, marks it held (TENTURA_TEST_LOCK_HELD), then runs the
+    command. With $HOLD_FILE set it signals that it holds the lock and waits
+    for $GO_FILE before running the command."""
+    import sys
+
+    directory.mkdir(parents=True, exist_ok=True)
+    wrapper = directory / "run_with_test_cleanup.sh"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, os, subprocess, sys, time\n"
+        f"fd = os.open({str(lane_lock)!r}, os.O_RDWR | os.O_CREAT)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "os.environ['TENTURA_TEST_LOCK_HELD'] = 'both'\n"
+        "if os.environ.get('HOLD_FILE'):\n"
+        "    open(os.environ['HOLD_FILE'], 'w').close()\n"
+        "    while not os.path.exists(os.environ['GO_FILE']):\n"
+        "        time.sleep(0.05)\n"
+        "sys.exit(subprocess.call(sys.argv[2:]))\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+async def _wait_file(path: Path, timeout: float = 30) -> None:
+    import asyncio
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        await asyncio.sleep(0.05)
+
+
+async def test_the_guard_never_deadlocks_with_a_project_wrapper_lock_agent_first(tmp_path):
+    """Order 1: the agent's wrapper holds its lane lock first; the head then
+    takes the suite lock and its own wrapper waits for the lane lock. The
+    agent's guarded flutter must not wait for the suite lock (a cycle): it
+    refuses at once, the agent's wrapper lets go and the head's check runs."""
+    import asyncio
+
+    suite_lock, lane_lock, log = tmp_path / "suite.lock", tmp_path / "lane.lock", tmp_path / "ran.log"
+    tools = tmp_path / "realbin"
+    _fake_tool(tools, "flutter", log)
+    wrapper = _fake_wrapper(tmp_path / "scripts", lane_lock)
+    env = pl.guard_env(
+        pl.write_guard(tmp_path / "guard"),
+        suite_lock,
+        base_env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+    )
+    hold, go = tmp_path / "agent-holds-lane", tmp_path / "agent-go"
+    agent = subprocess.Popen(
+        [str(wrapper), "--", "flutter", "test"], env={**env, "HOLD_FILE": str(hold), "GO_FILE": str(go)}
+    )
+    await _wait_file(hold)
+    async with pl.holding_suite_lock(suite_lock):
+        head = await asyncio.create_subprocess_exec(str(wrapper), "--", "true", env=dict(os.environ))
+        await asyncio.sleep(0.3)
+        go.touch()
+        try:
+            assert await asyncio.wait_for(head.wait(), 20) == 0, "the head's check never got the lane lock"
+        finally:
+            if head.returncode is None:
+                head.kill()
+            if agent.poll() is None:
+                agent.kill()
+    assert agent.wait(timeout=20) != 0, "the agent's suite cannot run while the head's check holds the suite lock"
+    assert "flutter" not in (log.read_text(encoding="utf-8") if log.exists() else "")
+
+
+async def test_the_guard_never_deadlocks_with_a_project_wrapper_lock_head_first(tmp_path):
+    """Order 2: the head holds the suite lock and its wrapper the lane lock;
+    the agent's wrapper queues for the lane lock, and its guarded flutter
+    runs once the head's check is over."""
+    import asyncio
+    import time
+
+    suite_lock, lane_lock, log = tmp_path / "suite.lock", tmp_path / "lane.lock", tmp_path / "ran.log"
+    tools = tmp_path / "realbin"
+    _fake_tool(tools, "flutter", log)
+    wrapper = _fake_wrapper(tmp_path / "scripts", lane_lock)
+    env = pl.guard_env(
+        pl.write_guard(tmp_path / "guard"),
+        suite_lock,
+        base_env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+    )
+    hold, go = tmp_path / "head-holds-lane", tmp_path / "head-go"
+    async with pl.holding_suite_lock(suite_lock):
+        head = await asyncio.create_subprocess_exec(
+            str(wrapper), "--", "true", env={**os.environ, "HOLD_FILE": str(hold), "GO_FILE": str(go)}
+        )
+        await _wait_file(hold)
+        agent = subprocess.Popen([str(wrapper), "--", "flutter", "test"], env=env)
+        await asyncio.sleep(0.5)
+        go.touch()
+        assert await asyncio.wait_for(head.wait(), 20) == 0
+        head_done = time.time()
+    assert agent.wait(timeout=20) == 0
+    starts = _starts(log)
+    assert starts and all(at >= head_done for at, _ in starts)

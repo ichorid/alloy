@@ -1622,12 +1622,19 @@ class Scheduler:
 
     async def _release_buffer(self, slot: int, *, save: bool = True) -> str | None:
         """`Buffers.release` off the event loop (git resets and a `du` of a
-        possibly large warm buffer): never fatal."""
+        possibly large warm buffer): never fatal, and never abandoned. A
+        cancellation waits for the release to end before it goes through, so
+        the caller keeps owning the buffer (`_spec`) until it is free."""
+        job = asyncio.ensure_future(asyncio.to_thread(self._pool().release, slot, save=save))
+        interrupted = await _finish_uninterrupted(job)
         try:
-            return await asyncio.to_thread(self._pool().release, slot, save=save)
+            patch = job.result()
         except Exception:
             log.exception("pipeline: could not release buffer slot-%s", slot)
-            return None
+            patch = None
+        if interrupted:
+            raise asyncio.CancelledError()
+        return patch
 
     def _speculation_done(self, task: asyncio.Future) -> None:
         if task.cancelled():
@@ -1853,19 +1860,11 @@ class Scheduler:
                 exclude=engine._own_dirs_in_repo(),
             )
         )
-        try:
-            return await asyncio.shield(job)
-        except asyncio.CancelledError:
-            while not job.done():
-                try:
-                    await asyncio.shield(job)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            if not job.cancelled() and job.exception() is None:
+        if await _finish_uninterrupted(job):
+            if job.exception() is None:
                 self._undo_applied(handle, job.result(), patch)
-            raise
+            raise asyncio.CancelledError()
+        return job.result()
 
     def _undo_applied(self, handle: "pl.SpeculativeHandle", result: "pl.TransplantResult", patch: Path) -> None:
         """Reverse an applied transplant; a checkout left with changes nobody
@@ -1933,8 +1932,22 @@ class Scheduler:
         """First call: finish the current task, then exit. Second call (or
         `now`): cancel the current task -- its harness dies with it and the
         run stays resumable -- and exit."""
-        if self._spec is not None:
-            self._spec.abort("scheduler stopping; its work is saved and the bead runs again after the restart")
+        spec = self._spec
+        if spec is not None:
+            spec.abort("scheduler stopping; its work is saved and the bead runs again after the restart")
+            if (
+                spec.promoted is not None
+                and (self._stopping or now)
+                and spec.task is not None
+                and not spec.task.done()
+                and spec.task is not self._current
+            ):
+                # Promoted, not yet awaited as the current run (its buffer is
+                # still being released): cancelled now like the current run;
+                # it stays resumable.
+                log.info("stop requested twice; cancelling the promoted run of %s", spec.bead_id)
+                self._cancel_requested = True
+                spec.task.cancel()
         if (self._stopping or now) and self._current is not None and not self._current.done():
             log.info("stop requested twice; cancelling the current run")
             self._cancel_requested = True
@@ -2099,6 +2112,22 @@ class Scheduler:
 
 
 SESSION_KEYS = ("pid", "started_at", "ended_at")
+
+
+async def _finish_uninterrupted(job: "asyncio.Future") -> bool:
+    """Await `job` (a thread's future) to its end, whatever cancels the
+    caller meanwhile: a worker thread cannot be stopped, so whoever started it
+    keeps owning what it touches until it is done. True when the caller was
+    cancelled meanwhile (it must re-raise CancelledError)."""
+    interrupted = False
+    while not job.done():
+        try:
+            await asyncio.shield(job)
+        except asyncio.CancelledError:
+            interrupted = True  # the job itself is never cancelled: this was the caller
+        except Exception:
+            break
+    return interrupted
 
 
 def read_session(paths: AlloyPaths) -> dict | None:

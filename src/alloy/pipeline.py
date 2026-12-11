@@ -37,6 +37,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -44,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from alloy.models import utcnow
-from alloy.worktree import FINGERPRINT_EXCLUDES, Worktree, WorktreeManager, junk_pathspecs
+from alloy.worktree import FINGERPRINT_EXCLUDES, Worktree, junk_pathspecs
 
 log = logging.getLogger("alloy.pipeline")
 
@@ -180,6 +181,56 @@ def checkout_changes(repo: Path, *, exclude: Iterable[str] = ()) -> list[str]:
     return sorted(names)
 
 
+def _checked(args: list[str], cwd: Path, *, ok: tuple[int, ...] = (0,)) -> bytes:
+    """A git command's raw stdout; BackupFailed unless its exit code is in `ok`."""
+    try:
+        proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BackupFailed(f"git {args[0]} failed in {cwd}: {exc}") from exc
+    if proc.returncode not in ok:
+        raise BackupFailed(
+            f"git {' '.join(args[:3])} failed in {cwd} (exit {proc.returncode}): "
+            f"{proc.stderr.decode(errors='replace').strip()[:200]}"
+        )
+    return proc.stdout
+
+
+def _nul_names(data: bytes) -> list[str]:
+    return [name for name in data.decode("utf-8", errors="surrogateescape").split("\0") if name]
+
+
+def _checked_changes(path: Path) -> list[str]:
+    """`checkout_changes`, but every git command must succeed (BackupFailed)."""
+    excludes = _own_excludes()
+    tracked = _checked(["diff", "--name-only", "-z", "--no-renames", "HEAD", "--", ".", *excludes], path)
+    untracked = _checked(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], path)
+    return sorted(set(_nul_names(tracked)) | set(_nul_names(untracked)))
+
+
+def _backup_patch(path: Path) -> bytes:
+    """Every uncommitted change in `path` (tracked edits against HEAD,
+    untracked files as additions) as one binary patch; BackupFailed when any
+    git command fails (an unreadable file, a full disk, a broken index)."""
+    excludes = _own_excludes()
+    parts = [_checked(["diff", "--binary", "--full-index", "--no-renames", "HEAD", "--", ".", *excludes], path)]
+    untracked = _checked(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], path)
+    for name in _nul_names(untracked):
+        # `--no-index` exits 1 when the files differ, which they always do here.
+        parts.append(_checked(["diff", "--no-index", "--binary", "--full-index", "--", "/dev/null", name], path, ok=(1,)))
+    return b"".join(parts)
+
+
+def _patch_files(path: Path, patch: Path) -> set[str]:
+    """The files a patch touches (`git apply --numstat -z`)."""
+    out = _checked(["apply", "--numstat", "-z", str(patch)], path)
+    files: set[str] = set()
+    for entry in _nul_names(out):
+        fields = entry.split("\t", 2)
+        if len(fields) == 3:
+            files.add(fields[2])
+    return files
+
+
 def _common_dir(path: Path) -> Path | None:
     proc = _git(["rev-parse", "--path-format=absolute", "--git-common-dir"], path, read_only=True)
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -222,6 +273,14 @@ SUITE_LOCK_HELD_ENV = "ALLOY_PIPELINE_SUITE_LOCK_HELD"
 """Set in a process that holds the suite lock: its children (xdist workers, a
 wrapper script's own `flutter`) run without waiting for their own parent."""
 GUARD_PLUGIN = "alloy_pipeline_guard"
+NESTED_WAIT_ENV = "ALLOY_PIPELINE_NESTED_WAIT_S"
+NESTED_WAIT_S = 2.0
+"""Inside a project test wrapper that holds its own test lock (an environment
+variable `*_TEST_LOCK_HELD`, e.g. Tentura's `TENTURA_TEST_LOCK_HELD`), a
+guarded command waits at most this long for the suite lock and then refuses
+(exit 75). Waiting longer could close a cycle: the head holds the suite lock
+while its own wrapper waits for the lock this wrapper holds."""
+REFUSED_EXIT = 75
 GUARDED_COMMANDS: dict[str, frozenset[str] | None] = {
     "flutter": frozenset({"test", "drive", "build", "analyze", "run"}),
     "dart": frozenset({"test", "analyze", "run", "compile"}),
@@ -248,6 +307,44 @@ def real():
             return candidate
     sys.exit("alloy pipeline guard: no " + NAME + " on PATH")
 
+def take(fd, name):
+    # The suite lock, exclusively. Inside a project wrapper that holds its
+    # own test lock, wait only briefly, then refuse: a longer wait could close
+    # a cycle with the head, whose check holds the suite lock while its own
+    # wrapper waits for the lock this wrapper holds.
+    import time
+    nested = sorted(k for k, v in os.environ.items() if k.endswith("_TEST_LOCK_HELD") and v)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+    if not nested:
+        sys.stderr.write("alloy: this run works in a pipeline buffer; " + name + " waits until the "
+                         "landing gate of the run in the primary checkout frees the test lock\\n")
+        sys.stderr.flush()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    try:
+        grace = float(os.environ.get({nested_env!r}) or {nested_wait!r})
+    except ValueError:
+        grace = {nested_wait!r}
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+    sys.stderr.write("alloy: this run works in a pipeline buffer and the landing gate of the run in "
+                     "the primary checkout is running a check; " + name + " is refused here (it runs "
+                     "inside a test wrapper that holds " + ", ".join(nested) + ", and waiting could "
+                     "deadlock with the gate). Do not retry: Alloy runs the checks itself once this "
+                     "work has moved into the primary checkout.\\n")
+    sys.stderr.flush()
+    os._exit({refused})
+
 args = sys.argv[1:]
 first = next((arg for arg in args if not arg.startswith("-")), None)
 lock = os.environ.get({lock_env!r})
@@ -256,13 +353,7 @@ if lock and not os.environ.get({held_env!r}) and (SUBCOMMANDS is None or first i
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
         sys.exit("alloy pipeline guard: cannot open the suite lock " + lock + ": " + str(exc))
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.stderr.write("alloy: this run works in a pipeline buffer; " + NAME + " waits until the "
-                         "landing gate of the run in the primary checkout frees the test lock\\n")
-        sys.stderr.flush()
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    take(fd, NAME)
     os.set_inheritable(fd, True)
     os.environ[{held_env!r}] = lock
 path = real()
@@ -277,19 +368,52 @@ import fcntl, os, sys
 _held = None
 
 
+def take(fd, name):
+    # The suite lock, exclusively. Inside a project wrapper that holds its
+    # own test lock, wait only briefly, then refuse: a longer wait could close
+    # a cycle with the head, whose check holds the suite lock while its own
+    # wrapper waits for the lock this wrapper holds.
+    import time
+    nested = sorted(k for k, v in os.environ.items() if k.endswith("_TEST_LOCK_HELD") and v)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+    if not nested:
+        sys.stderr.write("alloy: this run works in a pipeline buffer; " + name + " waits until the "
+                         "landing gate of the run in the primary checkout frees the test lock\\n")
+        sys.stderr.flush()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    try:
+        grace = float(os.environ.get({nested_env!r}) or {nested_wait!r})
+    except ValueError:
+        grace = {nested_wait!r}
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+    sys.stderr.write("alloy: this run works in a pipeline buffer and the landing gate of the run in "
+                     "the primary checkout is running a check; " + name + " is refused here (it runs "
+                     "inside a test wrapper that holds " + ", ".join(nested) + ", and waiting could "
+                     "deadlock with the gate). Do not retry: Alloy runs the checks itself once this "
+                     "work has moved into the primary checkout.\\n")
+    sys.stderr.flush()
+    os._exit({refused})
+
+
 def _acquire():
     global _held
     lock = os.environ.get({lock_env!r})
     if not lock or os.environ.get({held_env!r}):
         return
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.stderr.write("alloy: this run works in a pipeline buffer; pytest waits until the landing "
-                         "gate of the run in the primary checkout frees the test lock\\n")
-        sys.stderr.flush()
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    take(fd, "pytest")
     os.set_inheritable(fd, True)
     os.environ[{held_env!r}] = lock
     _held = fd
@@ -320,10 +444,19 @@ def write_guard(directory: Path) -> Path:
             subcommands=None if subs is None else sorted(subs),
             lock_env=SUITE_LOCK_ENV,
             held_env=SUITE_LOCK_HELD_ENV,
+            nested_env=NESTED_WAIT_ENV,
+            nested_wait=NESTED_WAIT_S,
+            refused=REFUSED_EXIT,
         )
         for name, subs in GUARDED_COMMANDS.items()
     }
-    files[f"{GUARD_PLUGIN}.py"] = _PLUGIN.format(lock_env=SUITE_LOCK_ENV, held_env=SUITE_LOCK_HELD_ENV)
+    files[f"{GUARD_PLUGIN}.py"] = _PLUGIN.format(
+        lock_env=SUITE_LOCK_ENV,
+        held_env=SUITE_LOCK_HELD_ENV,
+        nested_env=NESTED_WAIT_ENV,
+        nested_wait=NESTED_WAIT_S,
+        refused=REFUSED_EXIT,
+    )
     for name, text in files.items():
         target = directory / name
         try:
@@ -572,6 +705,19 @@ class Registry:
 
 # -- buffers --------------------------------------------------------------------
 
+_SLOT_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+_SLOT_LOCKS_GUARD = threading.Lock()
+
+
+def _slot_lock(root: Path, index: int) -> threading.RLock:
+    """One lock per buffer and process, whatever `Buffers` object asks: a
+    release (save, reset, mark idle) and the sweep never work on the same
+    buffer at once."""
+    key = (str(Path(root).resolve()), index)
+    with _SLOT_LOCKS_GUARD:
+        return _SLOT_LOCKS.setdefault(key, threading.RLock())
+
+
 
 @dataclass
 class Buffers:
@@ -662,6 +808,10 @@ class Buffers:
         quarantined instead (`SLOT_QUARANTINED`, a `stalled` attention event)
         and every later sweep tries again. Slow (git, `du`): call it off the
         event loop."""
+        with _slot_lock(self.root, index):
+            return self._release(index, save=save)
+
+    def _release(self, index: int, *, save: bool) -> str | None:
         row = self.registry.slot(index)
         path = Path(row["path"]) if row else self.path_for(index)
         patch: str | None = None
@@ -689,25 +839,27 @@ class Buffers:
     def _save(self, path: Path, bead_id: str) -> str | None:
         """The patch of the buffer's work under `<root>/parked/`; None when it
         has none. BackupFailed unless the saved patch provably holds all of
-        it: it reverse-applies cleanly to the buffer as it is."""
-        changed = checkout_changes(path)
-        target = self.root / "parked" / f"{bead_id}-pipeline-{time.strftime('%Y%m%dT%H%M%S')}.patch"
-        try:
-            size = WorktreeManager(repo=path, root=self.root).save_patch(path, target)
-        except Exception as exc:
-            raise BackupFailed(f"could not write {target}: {exc}") from exc
+        it: every git command it took succeeded, the files it covers are
+        exactly the buffer's changed files, and it reverse-applies to the
+        buffer as it is."""
+        changed = _checked_changes(path)
         if not changed:
-            if size == 0:
-                target.unlink(missing_ok=True)
-                return None
-        elif size == 0:
-            target.unlink(missing_ok=True)
-            raise BackupFailed(f"the patch of {len(changed)} changed file(s) came out empty")
-        else:
-            check = _git(["apply", "-R", "--check", "--binary", str(target)], path)
-            if check.returncode != 0:
-                raise BackupFailed(f"the saved patch {target} does not match the buffer: {check.stderr.strip()[:200]}")
-        log.info("pipeline: saved the work of %s in %s to %s (%d bytes)", bead_id, path, target, size)
+            return None
+        target = self.root / "parked" / f"{bead_id}-pipeline-{time.strftime('%Y%m%dT%H%M%S')}.patch"
+        data = _backup_patch(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        except OSError as exc:
+            raise BackupFailed(f"could not write {target}: {exc}") from exc
+        covered = _patch_files(path, target)
+        if covered != set(changed):
+            missing = sorted(set(changed) - covered)[:5]
+            raise BackupFailed(f"the saved patch {target} leaves out {missing or sorted(covered ^ set(changed))[:5]}")
+        check = _git(["apply", "-R", "--check", "--binary", str(target)], path)
+        if check.returncode != 0:
+            raise BackupFailed(f"the saved patch {target} does not match the buffer: {check.stderr.strip()[:200]}")
+        log.info("pipeline: saved the work of %s in %s to %s (%d bytes)", bead_id, path, target, len(data))
         return str(target)
 
     def _quarantine(self, index: int, row: dict[str, Any], path: Path, why: str) -> None:
@@ -782,7 +934,17 @@ class Buffers:
         return actions
 
     def _sweep_slot(self, row: dict[str, Any], now: datetime) -> list[str]:
-        """One registered buffer whose run is not live."""
+        """One registered buffer whose run is not live; skipped while a
+        release of it is still at work."""
+        lock = _slot_lock(self.root, row["slot"])
+        if not lock.acquire(blocking=False):
+            return [f"skipped slot-{row['slot']}: its release is still at work"]
+        try:
+            return self._sweep_idle_or_ended(dict(self.registry.slot(row["slot"]) or row), now)
+        finally:
+            lock.release()
+
+    def _sweep_idle_or_ended(self, row: dict[str, Any], now: datetime) -> list[str]:
         index, path = row["slot"], Path(row["path"])
         actions: list[str] = []
         if row["state"] != SLOT_IDLE:

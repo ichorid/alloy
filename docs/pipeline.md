@@ -70,7 +70,12 @@ file named `tests/test_é.py` has one spelling throughout.
 
 Buffer resets and the size check (`du`, at most 20 s; on timeout the size
 is unknown and the buffer is kept) run in a thread, never on the event
-loop.
+loop. A cancellation that arrives during a release waits for the thread to
+end before it goes through. Until then the speculative run keeps owning the
+buffer, so no new speculation starts and no sweep runs. A per-buffer lock
+also makes the sweep skip a buffer whose release is still at work
+(`test_the_sweep_skips_a_buffer_whose_release_is_in_progress`,
+`test_a_second_cancel_during_the_buffer_release_keeps_the_buffer_owned`).
 
 The run then continues in place, exactly like a run that started there.
 Its own checks, verifier loop, judge and its own landing gate all run in
@@ -112,10 +117,15 @@ A refused transplant *gives the bead back*:
 - The run is booked cancelled, with a reason starting with `pipeline: `.
 - The bead goes back to `ready`.
 - The buffer's work is saved to `<root>/parked/<bead>-pipeline-<stamp>.patch`.
-  The save is verified: the patch must be non-empty when the buffer has
-  changes, and must reverse-apply to the buffer as it is. If the save
-  fails (full disk, unwritable `parked/`, a failed diff), the buffer is
-  *quarantined* instead of reset. Its slot state is `quarantined`, a
+  The save is verified before anything is reset:
+  - every git command that builds the patch must succeed (an unreadable
+    file makes its diff fail);
+  - the files the patch covers (`git apply --numstat`) must be exactly the
+    buffer's changed files, so a partial patch is never accepted;
+  - the patch must reverse-apply to the buffer as it is.
+
+  If the save fails (full disk, unwritable `parked/`, a failed diff, a
+  file left out), the buffer is *quarantined* instead of reset. Its slot state is `quarantined`, a
   `stalled` attention event (stage `pipeline`) names the buffer, and no
   speculative run starts while it holds the only slot. The sweep retries
   the save every 10 min and frees the buffer once it succeeds. Neither the
@@ -166,7 +176,19 @@ runs a test file, and the fast-track implementer may build. The buffer's
   - a pytest plugin (`-p alloy_pipeline_guard` in `PYTEST_ADDOPTS`, the
     module on `PYTHONPATH`). It covers pytest however it is started:
     `python -m pytest`, `uv run pytest`, a venv's `bin/pytest`.
-  - A process that holds the lock marks its environment
+  - **Inside a project test wrapper** the guard never waits long. Tentura's
+  `run_with_test_cleanup.sh` takes its own lane lock first and exports
+  `TENTURA_TEST_LOCK_HELD`; the head's check takes the suite lock first
+  and its wrapper then waits for the lane lock. Two orders of two locks
+  would deadlock. So when any `*_TEST_LOCK_HELD` variable is set, the
+  guard tries the suite lock for at most 2 s (`ALLOY_PIPELINE_NESTED_WAIT_S`).
+  If the lock is still busy, the command is refused with exit 75 and a
+  message telling the agent not to retry. Its wrapper then lets go of the
+  lane lock, and the head's check goes on. The head stalls at most those
+  2 s, and the two suites still never overlap. Tests (one per lock order):
+  `test_the_guard_never_deadlocks_with_a_project_wrapper_lock_agent_first`
+  and `..._head_first`.
+- A process that holds the lock marks its environment
     (`ALLOY_PIPELINE_SUITE_LOCK_HELD`), so its children (xdist workers, a
     wrapper script's own `flutter`) do not wait for their own parent.
   - Anything those commands start inherits the environment. So
@@ -273,7 +295,7 @@ fits Tentura's 6.3 GB `.dart_tool`) is removed and recreated on next use.
 | event | pipeline behaviour |
 | --- | --- |
 | `alloy stop` (graceful) | The speculative run is aborted at once: work saved to `parked/`, bead ready, buffer reset. The head finishes as before. |
-| `alloy stop` twice / now | As above. The head is cancelled as before and stays resumable. |
+| `alloy stop` twice / now | As above. The head is cancelled as before and stays resumable. A run promoted moments ago, whose buffer is still being released, is cancelled the same way (`test_stop_now_cancels_a_promoted_run_during_its_buffer_release`). |
 | scheduler crash / SIGKILL | Recovery at the next start (rule 5). |
 | `alloy cancel <spec bead>` | The scheduler aborts the speculative task, books it cancelled "by operator", sets the bead ready and releases the buffer. The head keeps running. After promotion it is an ordinary in-place run, cancelled as before. |
 | `alloy cancel <head>` | Unchanged. The speculative run waits, then is promoted at the next tick. |
@@ -355,6 +377,8 @@ shows only the (empty) pipeline line. To drop them:
 | buffer cannot be created (disk, git) | Logged; no speculation this time; the slot is removed. |
 | buffer work cannot be saved (disk full, `parked/` unwritable) | Buffer quarantined, not reset; `stalled` event; no speculation until a sweep saves it. |
 | `alloy cancel` / `alloy stop` during the transplant | Waits for the apply, undoes it, then gives the bead back. |
+| agent's wrapped suite while the head's check runs | The guard refuses it after 2 s (exit 75) instead of waiting; no deadlock with the wrapper's lane lock. |
+| a second cancel during a buffer release | The release finishes first; the buffer stays owned until then. |
 | SIGKILL during the speculative claim | The row already names the buffer; recovery books it cancelled. |
 | bookkeeping error after the commit point | Logged; the run stays promoted and continues in place. |
 | claim of the speculative bead refused (bd race) | Run booked cancelled (`pipeline: could not start`), buffer released. |

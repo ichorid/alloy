@@ -1043,3 +1043,81 @@ def test_depth_one_takes_no_suite_lock(beads_project, alloy_home):
     engine = Engine.open(beads_project, alloy_home)
     Scheduler(engine=engine, poll_seconds=0.05)
     assert engine.suite_lock is None
+
+
+# -- review round 2 ---------------------------------------------------------------------------
+
+
+def _signalling_slow_release(monkeypatch, started, seconds: float = 2.0) -> list:
+    finished: list = []
+    real = pl.Buffers.release
+
+    def slow(self, index, **kwargs):
+        started.set()
+        time.sleep(seconds)
+        try:
+            return real(self, index, **kwargs)
+        finally:
+            finished.append(index)
+
+    monkeypatch.setattr(pl.Buffers, "release", slow)
+    return finished
+
+
+async def test_a_second_cancel_during_the_buffer_release_keeps_the_buffer_owned(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    import threading
+
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), {**writes_tests("b"), "sleep": 30}], [implement_entry("a")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: len(fake_harnesses.calls_for("tests")) == 2, what="B's tests call running")
+    started = threading.Event()
+    finished = _signalling_slow_release(monkeypatch, started)
+
+    assert scheduler.request_cancel(bead_b) is True
+    await until(started.is_set, what="the buffer release to start")
+    handle.task.cancel()  # a second cancel (shutdown) while the release runs
+    await asyncio.sleep(0.5)
+
+    assert not finished
+    assert scheduler.speculative is not None, "the buffer looks free while its release still runs"
+    await asyncio.wait({handle.task}, timeout=30)
+    assert finished and scheduler.speculative is None
+    assert pl.Registry(engine.store).slot(handle.slot)["state"] == pl.SLOT_IDLE
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+
+async def test_stop_now_cancels_a_promoted_run_during_its_buffer_release(
+    setup, beads_project, fake_harnesses, monkeypatch
+):
+    import threading
+
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    handle = await _speculative_b_waits_after_a_landed(engine, scheduler, sentinel, bead_a)
+    started = threading.Event()
+    _signalling_slow_release(monkeypatch, started)
+
+    tick = asyncio.create_task(scheduler.tick())
+    await until(started.is_set, what="the release after the promotion")
+    assert handle.promoted is not None
+    scheduler.stop(now=True)
+    await asyncio.wait_for(tick, 60)
+
+    assert handle.task.done()
+    run = engine.store.get_run(handle.run_id)
+    assert run["status"] != RUN_DONE, "stop --now let the promoted run carry on to the end"
+    assert engine.beads.show(bead_b).status != bd.STATUS_DONE
