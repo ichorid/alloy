@@ -85,6 +85,8 @@ class StatsData:
     """Gate batching (alloy.gate_batch): one row per landing decision."""
     gate_landings: list[dict] = field(default_factory=list)
     gate_runs: list[dict] = field(default_factory=list)
+    dispositions: list[dict] = field(default_factory=list)
+    """What the landing gate did with each red check (gate_dispositions): excused, returned, timeout."""
     has_check_runs: bool = False
     has_lifecycle: bool = False
 
@@ -123,6 +125,11 @@ def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str 
         data.gate_landings = [
             r
             for r in _select(conn, tables, "gate_batch_landings", "WHERE created_at >= ? ORDER BY id", (since_iso,))
+            if _bead_match(r.get("bead_id"), bead)
+        ]
+        data.dispositions = [
+            r
+            for r in _select(conn, tables, "gate_dispositions", "WHERE at >= ? ORDER BY id", (since_iso,))
             if _bead_match(r.get("bead_id"), bead)
         ]
         if bead is None:
@@ -493,8 +500,15 @@ def report_gate(data: StatsData, *, limit: int = 30) -> dict[str, Any]:
     executed = _executed(gate)
     total = sum(_check_s(c) for c in executed)
     rows = _command_rows(executed, limit)
+    by_command: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    totals: dict[str, int] = defaultdict(int)
+    for item in data.dispositions:
+        by_command[_command_key(item["command"])][item["disposition"]] += 1
+        totals[item["disposition"]] += 1
     for row in rows:
         row["share"] = round(row["total_s"] / total, 3) if total else 0.0
+        row["excused"] = by_command[row["command"]]["excused"]
+        row["returned"] = by_command[row["command"]]["returned"]
     per_run: dict[str, float] = defaultdict(float)
     for check in executed:
         per_run[check["run_id"]] += _check_s(check)
@@ -508,6 +522,7 @@ def report_gate(data: StatsData, *, limit: int = 30) -> dict[str, Any]:
         "per_run_median_min": _round((median(per_run.values()) or 0) / 60.0) if per_run else None,
         "per_run_p90_min": _round((quantile(per_run.values(), 0.9) or 0) / 60.0) if per_run else None,
         "commands": rows,
+        "dispositions": dict(totals),
         "areas": {area: _hours(s) for area, s in sorted(per_area.items(), key=lambda kv: -kv[1])},
         "cached": sum(1 for c in gate if c.get("outcome") == OUTCOME_CACHED),
         "backfilled_rows": _backfilled(gate),

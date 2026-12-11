@@ -132,8 +132,14 @@ def _render_gate(p: dict) -> None:
         f"{p['per_run_median_min']} min, p90 {p['per_run_p90_min']} min",
     )
     _table(
-        "landing gate by command", p["commands"], ["command", "runs", "fails", "total_s", "median_s", "p90_s", "share"]
+        "landing gate by command (fails = red commands; excused = let through, returned = sent the bead back)",
+        p["commands"],
+        ["command", "runs", "fails", "excused", "returned", "total_s", "median_s", "p90_s", "share"],
     )
+    if p.get("dispositions"):
+        console.print(
+            "what the gate did with red commands: " + ", ".join(f"{k} {v}" for k, v in p["dispositions"].items())
+        )
     if p["areas"]:
         console.print("by change area (h): " + ", ".join(f"{k} {v}" for k, v in p["areas"].items()))
     batching = p.get("batching")

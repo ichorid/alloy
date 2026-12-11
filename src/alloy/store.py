@@ -195,6 +195,21 @@ CREATE TABLE IF NOT EXISTS check_runs (
     source        TEXT NOT NULL DEFAULT 'live',
     estimated     INTEGER NOT NULL DEFAULT 0
 );
+-- What the landing gate DID with a red check (gate analysis, 2026-12-11): `check_runs.outcome` says the
+-- command failed; this says whether it excused the failure (pre-existing or flaky), sent the bead back to
+-- implement ('returned'), or hit a timeout. Without it the failure rate counts excused failures as failures.
+CREATE TABLE IF NOT EXISTS gate_dispositions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT NOT NULL,
+    bead_id     TEXT,
+    iteration   INTEGER,
+    command     TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    detail      TEXT,
+    at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gate_dispositions_run_idx ON gate_dispositions(run_id);
+CREATE INDEX IF NOT EXISTS gate_dispositions_at_idx ON gate_dispositions(at);
 CREATE INDEX IF NOT EXISTS check_runs_run_idx ON check_runs(run_id);
 CREATE INDEX IF NOT EXISTS check_runs_started_idx ON check_runs(started_at);
 CREATE INDEX IF NOT EXISTS check_runs_cmd_fp_idx ON check_runs(command, fingerprint);

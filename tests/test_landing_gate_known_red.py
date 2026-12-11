@@ -52,9 +52,13 @@ def test_pytest_failures_and_collection_errors():
 
 
 def test_rerun_keys_parse():
-    spec = RecipeConfig.parse(
-        {"name": "x", "landing_gate": [{"paths": ["**"], "checks": [{"cmd": "a", "rerun_on_base": "a {files}"}]}]}
-    ).landing_gate[0].checks[0]
+    spec = (
+        RecipeConfig.parse(
+            {"name": "x", "landing_gate": [{"paths": ["**"], "checks": [{"cmd": "a", "rerun_on_base": "a {files}"}]}]}
+        )
+        .landing_gate[0]
+        .checks[0]
+    )
     assert spec.rerun_on_base == "a {files}" and spec.base_setup is None
     with pytest.raises(ConfigError, match="base_setup without rerun_on_base"):
         RecipeConfig.parse(
@@ -96,13 +100,25 @@ def _config(max_iterations=20):
 
 def _harness(project, alloy_home, config):
     return make_harness(
-        project, alloy_home, bead=make_bead(metadata={"alloy_recipe": "fast-track"}), config=config,
+        project,
+        alloy_home,
+        bead=make_bead(metadata={"alloy_recipe": "fast-track"}),
+        config=config,
         recipe_name="fast-track",
     )
 
 
 def _base_reruns(final):
     return [c for c in final.get("checks", []) if "rerun on the base" in (c.get("purpose") or "")]
+
+
+def _dispositions(alloy_home: Path) -> list[str]:
+    """What the gate did with its red commands, in order (gate_dispositions)."""
+    import sqlite3
+
+    [db] = list(alloy_home.rglob("alloy.db"))[:1]
+    with sqlite3.connect(db) as conn:
+        return [row[0] for row in conn.execute("SELECT disposition FROM gate_dispositions ORDER BY id")]
 
 
 def _rerun_logs(alloy_home: Path) -> list[Path]:
@@ -125,6 +141,7 @@ async def test_a_failure_already_red_on_the_base_does_not_hold_the_bead(project,
     assert len(fake_harnesses.calls_for("implement")) == 2, "a pre-existing failure is not a new iteration"
     assert any("pre-existing" in entry and "old broken" in entry for entry in final["journal"])
     assert len(_rerun_logs(alloy_home)) == 1
+    assert _dispositions(alloy_home) == ["excused"]
     worktrees = subprocess.run(["git", "worktree", "list"], cwd=project, capture_output=True, text=True).stdout
     assert len(worktrees.splitlines()) == 1, "the base worktree is removed"
 
@@ -155,6 +172,7 @@ async def test_a_new_failure_goes_back_to_implement_and_the_base_reruns_once(pro
     assert "new broken" in calls[2]["prompt"], "the bead's own failure goes back to the agent"
     assert any("pre-existing" in entry for entry in final["journal"])
     assert len(_rerun_logs(alloy_home)) == 1, "the base result is reused for the second red gate"
+    assert _dispositions(alloy_home) == ["returned", "excused"], "the new failure went back, the old one was excused"
 
 
 async def test_a_load_failure_is_never_pre_existing(project, alloy_home, fake_harnesses):

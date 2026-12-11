@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -308,6 +308,36 @@ def insert_check_rows(conn, rows: Iterable[dict[str, Any]]) -> int:
         conn.execute(sql, tuple(row.get(column) for column in _COLUMNS))
         count += 1
     return count
+
+
+def record_disposition(
+    store: Any,
+    *,
+    run_id: str,
+    bead_id: str | None,
+    iteration: int | None,
+    command: str,
+    disposition: str,
+    detail: str | None = None,
+) -> None:
+    """What the landing gate did with a red check: 'excused', 'returned' or 'timeout'. Never raises."""
+    try:
+        with store.connect() as conn:
+            conn.execute(
+                "INSERT INTO gate_dispositions (run_id, bead_id, iteration, command, disposition, detail, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    bead_id,
+                    iteration,
+                    command,
+                    disposition,
+                    (detail or "")[:500],
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+    except Exception:
+        log.warning("could not record the gate disposition for %s", command, exc_info=True)
 
 
 def record_check(store: Any, row: dict[str, Any]) -> None:

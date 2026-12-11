@@ -43,6 +43,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
+from alloy.check_stats import record_disposition
 from alloy.config import CommandSpec, LandingGateEntry
 from alloy.models import CheckRequest, CheckResult, JudgeDecision, clip
 from alloy.recipes.gate_order import load_ranking, order_checks
@@ -163,6 +164,23 @@ async def _known_red(
     ), flaky
 
 
+def _record_disposition(ctx, iteration: int, spec: CommandSpec, disposition: str, detail: str) -> None:
+    """What the gate did with this red command (excused, returned, timeout): `alloy stats gate` shows it,
+    so excused failures are not counted as send-backs. Statistics only; never raises."""
+    store = getattr(ctx, "store", None)
+    if store is None:
+        return
+    record_disposition(
+        store,
+        run_id=ctx.run_id,
+        bead_id=ctx.bead.id,
+        iteration=iteration,
+        command=spec.cmd,
+        disposition=disposition,
+        detail=detail,
+    )
+
+
 async def _rerun_on_base(ctx, spec: CommandSpec, files: list[str]) -> dict[str, Any]:
     """Run the failing tests on the base commit in a throwaway worktree."""
     timeout_s = (spec.timeout_minutes or ctx.recipe.verification.max_command_timeout_minutes) * 60
@@ -232,6 +250,7 @@ def _make_node_landing_gate(ctx):
                 continue
             known, flaky = await _known_red(ctx, spec, result, memo, known_red)
             if known is not None:
+                _record_disposition(ctx, iteration, spec, "excused", known)
                 log.warning("%s: %s", ctx.bead.id, known)
                 journal.append(f"iteration {iteration}: the {known}")
                 if ctx.beads is not None:
@@ -241,6 +260,7 @@ def _make_node_landing_gate(ctx):
                 file_outside_bugs(ctx, fresh, result)
                 continue
             failed = _gate_failed(ctx, state, spec, result)
+            _record_disposition(ctx, iteration, spec, "timeout" if result.timed_out else "returned", result.headline())
             failed["journal"] = journal + failed["journal"]
             return {"checks": records, "landing_gate_base_failures": memo, "known_red": known_red, **failed}
         if records:

@@ -498,3 +498,58 @@ def test_every_report_runs_on_the_real_copy(real_copy, report):
     )
     assert payload["report"] == report
     json.dumps(payload, default=str)
+
+
+def _gate_check(run_id, command, outcome, start):
+    return {
+        "id": hash((run_id, command, start)) % 100000,
+        "run_id": run_id,
+        "bead_id": "b-1",
+        "stage": "landing-gate",
+        "origin": "gate",
+        "command": command,
+        "kind": "test",
+        "started_at": at(start),
+        "duration_ms": 600000,
+        "outcome": outcome,
+        "iteration": 1,
+    }
+
+
+def test_gate_report_separates_excused_failures_from_returned_ones():
+    """`fails` counts every red command; only `returned` sent a bead back to implement
+    (gate analysis, 2026-12-11: 134 of 184 failed commands on main were excused)."""
+    cmd = "./scripts/run_tests.sh server-affected"
+    data = StatsData(since=T0 - timedelta(days=1), now=T0 + timedelta(hours=10))
+    data.has_check_runs = True
+    data.checks = [
+        _gate_check("r1", cmd, "fail", 0),
+        _gate_check("r2", cmd, "fail", 20),
+        _gate_check("r3", cmd, "pass", 40),
+    ]
+    data.dispositions = [
+        {"run_id": "r1", "iteration": 1, "command": cmd, "disposition": "excused"},
+        {"run_id": "r2", "iteration": 1, "command": cmd, "disposition": "returned"},
+    ]
+    report = build("gate", data)
+    [row] = report["commands"]
+    assert (row["fails"], row["excused"], row["returned"]) == (2, 1, 1)
+    assert report["dispositions"] == {"excused": 1, "returned": 1}
+
+
+def test_a_recorded_gate_disposition_reaches_the_report(tmp_path):
+    from alloy.check_stats import record_disposition
+
+    store = Store(tmp_path / "alloy.db")
+    record_disposition(
+        store,
+        run_id="r1",
+        bead_id="b-1",
+        iteration=2,
+        command="./scripts/run_tests.sh server-unit",
+        disposition="excused",
+        detail="fail the same way on the base commit",
+    )
+    with store.connect() as conn:
+        [row] = conn.execute("SELECT run_id, iteration, command, disposition FROM gate_dispositions").fetchall()
+    assert tuple(row) == ("r1", 2, "./scripts/run_tests.sh server-unit", "excused")
