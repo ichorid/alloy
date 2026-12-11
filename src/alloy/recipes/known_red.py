@@ -105,6 +105,59 @@ def failing_tests(
     return found
 
 
+_DART_PROGRESS = re.compile(r"^\d+:\d+ \+\d+")
+_STACK_FRAME = re.compile(r"^(?:package|dart):\S+|^\S+\.dart \d+:\d+\s+\S+")
+SIGNATURE_LINES = 40
+
+
+def _dart_test(body: str, roots: tuple[Path, ...], single_file: str | None) -> tuple[str | None, str]:
+    """(file, name) of one dart `[E]` line's body."""
+    if body.startswith("loading "):
+        return _relative(body[len("loading ") :].strip(), roots), LOAD_FAILURE
+    named = _DART_FILE.match(body)
+    if named:
+        return _relative(named.group("file"), roots), named.group("name").strip()
+    return single_file, body.strip()
+
+
+def failure_signatures(text: str, *, roots: Iterable[Path] = (), single_file: str | None = None) -> dict[str, str]:
+    """test key -> the failure's detail for every dart failure in `text`: the lines after the
+    `[E]` line up to the next progress line, without stack frames, timestamps or checkout paths.
+    Two reds with the same name and the same signature are the same failure; with a different
+    signature the second is new (a bead that adds an offender to an already-red inventory test)."""
+    roots = tuple(roots)
+    signatures: dict[str, str] = {}
+    key: str | None = None
+    detail: list[str] = []
+
+    def close() -> None:
+        if key is not None:
+            signatures[key] = "\n".join(detail[:SIGNATURE_LINES])
+
+    for raw in text.splitlines():
+        line = _ANSI.sub("", raw).rstrip()
+        if _DART_PROGRESS.match(line):
+            close()
+            key, detail = None, []
+            match = _DART_FAILURE.match(line)
+            if match:
+                key = failure_key(_dart_test(match.group("body"), roots, single_file))
+            continue
+        if key is None or line.startswith("Failing tests:"):
+            if line.startswith("Failing tests:"):
+                close()
+                key, detail = None, []
+            continue
+        stripped = line.strip()
+        if not stripped or _STACK_FRAME.match(stripped):
+            continue
+        for root in roots:
+            stripped = stripped.replace(str(root) + "/", "")
+        detail.append(re.sub(r"\s+", " ", stripped))
+    close()
+    return signatures
+
+
 def read_log(result: CheckResult) -> str:
     if result.log_path:
         try:
@@ -192,7 +245,13 @@ async def rerun_on_base(
         log.info(
             "%s: base rerun of `%s` on %s: %d failing", ctx.bead.id, command, worktree.base_commit[:9], len(failures)
         )
-        return {"ran": True, "files": files, "failures": sorted(failure_key(test) for test in failures)}
+        single = present[0] if len(present) == 1 else None
+        return {
+            "ran": True,
+            "files": files,
+            "failures": sorted(failure_key(test) for test in failures),
+            "signatures": failure_signatures(read_log(rerun), roots=(target,), single_file=single),
+        }
     finally:
         await asyncio.to_thread(git, "worktree", "remove", "--force", str(target))
         await asyncio.to_thread(git, "worktree", "prune")
@@ -346,7 +405,19 @@ async def _red_on_base(ctx, template: str, keys: set[str], result: CheckResult) 
     if not base.get("ran"):
         log.info("%s: base rerun for `%s` did not run: %s", ctx.bead.id, result.command, base.get("why"))
         return set()
-    return keys & set(base.get("failures") or ())
+    return same_on_base(ctx, result, keys, base)
+
+
+def same_on_base(ctx, result: CheckResult, keys: Iterable[str], base: dict[str, Any]) -> set[str]:
+    """The `keys` red on the base the same way: same name and, when both logs carry a failure detail,
+    the same detail. A bead that adds an offender to a test that was already red changes the detail."""
+    red = set(keys) & set(base.get("failures") or ())
+    now = failure_signatures(read_log(result), roots=(ctx.worktree.path,))
+    before = base.get("signatures") or {}
+    changed = {key for key in red if now.get(key) and before.get(key) and now[key] != before[key]}
+    if changed:
+        log.info("%s: red on the base but failing differently now: %s", ctx.bead.id, sorted(changed)[:3])
+    return red - changed
 
 
 VERIFIER_ADVICE = (

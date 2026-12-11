@@ -132,6 +132,65 @@ async def test_the_beads_own_failure_still_counts(project, alloy_home, fake_harn
     assert "test_new" in second and NOT_OURS not in second
 
 
+DART_OLD = (
+    "00:01 +1 -1: test/old_test.dart: an inventory test [E]\n  Expected: empty\n    Actual: ['lib/a.dart | A.run']\n"
+)
+DART_WORSE = DART_OLD.replace("['lib/a.dart | A.run']", "['lib/a.dart | A.run', 'lib/b.dart | B.run']")
+
+
+async def test_a_known_red_test_with_new_failure_detail_is_not_excused(project, alloy_home, fake_harnesses):
+    """Red on the base under the same name is not enough: this bead added a second offender to an
+    already-red inventory test, and that is its own failure (analysis 2026-12-11)."""
+    _commit_base(project, DART_OLD)
+    fake_harnesses.configure(
+        _script(
+            run_check_entry(
+                CHECK,
+                write=[
+                    {"path": "mypkg/__init__.py", "content": IMPLEMENTATION},
+                    {"path": FAILURES, "content": DART_WORSE},
+                ],
+            ),
+            run_check_entry(CHECK, write=[{"path": FAILURES, "content": DART_OLD}]),
+        )
+    )
+    final = await _harness(project, alloy_home, _config()).start()
+
+    second = fake_harnesses.calls_for("implement")[1]["prompt"]
+    assert "lib/b.dart | B.run" in second and NOT_OURS not in second
+    assert final["outcome"] == "done"
+
+
+async def test_a_known_red_test_failing_the_same_way_stays_excused(project, alloy_home, fake_harnesses):
+    _commit_base(project, DART_OLD)
+    fake_harnesses.configure(
+        _script(run_check_entry(CHECK, write=[{"path": "mypkg/__init__.py", "content": IMPLEMENTATION}]))
+    )
+    final = await _harness(project, alloy_home, _config()).start()
+
+    assert final["outcome"] == "done"
+    assert final["known_red"] == {"test/old_test.dart::an inventory test": PRE_EXISTING}
+
+
+def test_failure_signatures_keep_the_detail_and_drop_noise():
+    from alloy.recipes.known_red import failure_signatures
+
+    log = (
+        "00:01 +1 -1: test/old_test.dart: an inventory test [E]\n"
+        "  Expected: empty\n    Actual: ['lib/a.dart | A.run']\n\n"
+        "  package:matcher   expect\n  test/old_test.dart 250:7  main.<fn>\n"
+        "00:02 +2 -1: Some tests failed.\n"
+    )
+    sigs = failure_signatures(log)
+    assert list(sigs) == ["test/old_test.dart::an inventory test"]
+    assert "lib/a.dart | A.run" in sigs["test/old_test.dart::an inventory test"]
+    assert "package:matcher" not in sigs["test/old_test.dart::an inventory test"]
+    assert "250:7" not in sigs["test/old_test.dart::an inventory test"]
+    # the same failure at another time, in another checkout, has the same signature
+    moved = log.replace("00:01 +1 -1", "00:09 +4 -1").replace("test/old_test.dart 250:7", "test/old_test.dart 251:7")
+    assert failure_signatures(moved) == sigs
+
+
 async def test_without_rerun_tests_nothing_changes(project, alloy_home, fake_harnesses):
     _commit_base(project, OLD + "\n")
     fake_harnesses.configure(

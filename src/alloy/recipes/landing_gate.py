@@ -55,6 +55,7 @@ from alloy.recipes.known_red import (  # noqa: F401  (failing_tests, LOAD_FAILUR
     find_flaky,
     read_log,
     rerun_on_base,
+    same_on_base,
 )
 from alloy.recipes.role_prompts import log
 
@@ -136,8 +137,9 @@ async def _known_red(
                 "failures": sorted({*base.get("failures", ()), *more.get("failures", ())}),
             }
             memo[spec.cmd] = base
-    base_failures = set(base.get("failures") or ()) if base.get("ran") else set()
     keys = sorted(failure_key(test) for test in current)
+    # Red on the base under the same name and, when both logs have one, with the same failure detail.
+    base_failures = same_on_base(ctx, result, keys, base) if base.get("ran") else set()
     missing = [key for key in keys if key not in base_failures]
     # A test that passes on the base may still be flaky rather than broken by this bead (bench full-11: four
     # gate rounds spent on one flaky test the check loop had already excused).
@@ -273,7 +275,12 @@ def _batch_membership(ctx, state: dict[str, Any], changed: list[str], selected: 
     repo = ctx.worktrees.repo
     trusted = ctx.bead.metadata.get(META_TEST_CMD, "")
     defer, why = gate_batch.defer_reason(
-        ctx.recipe, changed, selected, store=ctx.store, repo=repo, budget_landed=bool(state.get("budget_landed")),
+        ctx.recipe,
+        changed,
+        selected,
+        store=ctx.store,
+        repo=repo,
+        budget_landed=bool(state.get("budget_landed")),
         trusted_command=trusted,
     )
     if defer and spec.marked:
