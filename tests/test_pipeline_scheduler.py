@@ -1,0 +1,777 @@
+"""Pipelined dispatch end to end: real git, real bd, fake harnesses.
+
+Bead A runs in the primary checkout; while its landing gate holds (a check
+that waits for a sentinel file), bead B runs speculatively in a buffer
+worktree until its first check, then moves into the checkout after A lands.
+docs/pipeline.md describes the rules these tests pin down."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from conftest import bd_create, context_entry, judge_entry
+
+import alloy
+from alloy import beads as bd
+from alloy import pipeline as pl
+from alloy.engine import Engine, EngineError
+from alloy.scheduler import Scheduler
+from alloy.store import RUN_CANCELLED, RUN_DONE, RUN_RUNNING
+
+TDD_LOOP = Path(alloy.__file__).parent / "recipes" / "tdd-loop.yaml"
+PY = sys.executable
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()
+
+
+def write_recipe(repo: Path, gate_cmd: str, *, name: str = "pipe", extra: str = "") -> None:
+    text = TDD_LOOP.read_text(encoding="utf-8").replace("name: tdd-loop\n", f"name: {name}\ngraph: tdd-loop\n", 1)
+    text += (
+        "\nlanding_gate:\n"
+        "  - paths: ['**']\n"
+        f"    checks: [{{cmd: {json.dumps(gate_cmd)}, purpose: 'slow gate', timeout_minutes: 5}}]\n"
+    )
+    text += extra
+    target = repo / ".alloy" / "recipes" / f"{name}.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def gate_command(tmp_path: Path) -> tuple[str, Path]:
+    sentinel = tmp_path / "gate-open"
+    waiter = tmp_path / "wait_gate.py"
+    waiter.write_text(
+        f"import os, sys, time\nwhile not os.path.exists({str(sentinel)!r}):\n    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    return f"{PY} {waiter} && {PY} -m pytest -q", sentinel
+
+
+def writes_tests(name: str, *, extra_write: list[dict] | None = None) -> dict:
+    return {
+        "text": f"Added tests/test_{name}.py.",
+        "write": [
+            {
+                "path": f"tests/test_{name}.py",
+                "content": f"from mypkg.{name} import value\n\n\ndef test_{name}():\n    assert value() == 1\n",
+            },
+            *(extra_write or []),
+        ],
+        "structured": {
+            "summary": f"tests for {name}",
+            "baseline_checks": [{"command": f"{PY} -m pytest -q tests/test_{name}.py", "purpose": f"{name} is red"}],
+        },
+    }
+
+
+def implement_entry(name: str, *, extra_write: list[dict] | None = None) -> dict:
+    return {
+        "text": f"Implemented mypkg/{name}.py.",
+        "write": [{"path": f"mypkg/{name}.py", "content": "def value():\n    return 1\n"}, *(extra_write or [])],
+    }
+
+
+def two_bead_script(tests: list[dict], implement: list[dict]) -> dict:
+    return {
+        "context": context_entry(),
+        "tests": tests,
+        "implement": implement,
+        "judge": [judge_entry("done")],
+    }
+
+
+async def until(predicate, *, timeout: float = 60.0, what: str = "") -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what or predicate}")
+        await asyncio.sleep(0.05)
+
+
+def stage_of(engine: Engine, bead_id: str) -> str | None:
+    run = engine.store.latest_run_for_bead(bead_id)
+    return run.get("stage") if run else None
+
+
+def pipeline_worktrees(repo: Path, root: Path) -> list[str]:
+    lines = git(repo, "worktree", "list", "--porcelain").splitlines()
+    return [line.split(" ", 1)[1] for line in lines if line.startswith("worktree ") and str(root) in line]
+
+
+@pytest.fixture
+def setup(beads_project, alloy_home, fake_harnesses, tmp_path):
+    gate, sentinel = gate_command(tmp_path)
+    write_recipe(beads_project, gate)
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    return engine, scheduler, sentinel
+
+
+# -- depth 1 is today's scheduler -------------------------------------------------------
+
+
+async def test_depth_one_never_speculates_or_creates_pipeline_state(beads_project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(two_bead_script([writes_tests("a")], [implement_entry("a")]))
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="tdd-loop")
+    bd_create(beads_project, "B", priority=1, alloy_recipe="tdd-loop")
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05)
+
+    assert await scheduler.maybe_speculate() is None
+    assert await scheduler.tick() is True
+    assert await scheduler.recover() == []
+
+    assert engine.beads.show(bead_a).status == bd.STATUS_DONE
+    assert not (alloy_home / "pipeline").exists()
+    assert pl.Registry(engine.store).exists() is False
+
+
+# -- the happy path ----------------------------------------------------------------------
+
+
+async def test_a_speculative_run_overlaps_the_landing_gate_and_lands_after_the_head(
+    setup, beads_project, fake_harnesses
+):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    branches = git(beads_project, "branch", "--list")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its landing gate")
+    handle = await scheduler.maybe_speculate()
+
+    assert handle is not None and handle.bead_id == bead_b
+    assert await scheduler.maybe_speculate() is None, "one speculative run at a time"
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    slot = handle.path
+    assert slot is not None and pl.is_buffer_path(engine.paths.root, slot)
+    tests_b = [c for c in fake_harnesses.calls_for("tests") if "tests for b" in json.dumps(c) or c["cwd"] == str(slot)]
+    assert tests_b and tests_b[-1]["cwd"] == str(slot), "B's tests role ran in the buffer"
+    assert (slot / "tests" / "test_b.py").exists() and not (beads_project / "tests" / "test_b.py").exists()
+    b_run = engine.store.latest_run_for_bead(bead_b)
+    assert b_run["stage"] == pl.STAGE_WAIT and b_run["worktree"] == str(slot)
+    assert _checks_of(engine, b_run["run_id"]) == [], "no check runs before the transplant"
+    assert not head.done(), "A is still in its gate"
+
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    a_run = engine.store.latest_run_for_bead(bead_a)
+    assert a_run["status"] == RUN_DONE
+
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+
+    b_run = engine.store.get_run(b_run["run_id"])
+    assert b_run["status"] == RUN_DONE, b_run.get("outcome_reason")
+    assert engine.beads.show(bead_a).status == bd.STATUS_DONE
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+    log = git(beads_project, "log", "--format=%s", "-2").splitlines()
+    assert log[0].startswith(f"{bead_b}:") and log[1].startswith(f"{bead_a}:")
+    files_b = git(beads_project, "show", "--name-only", "--format=", "HEAD").splitlines()
+    assert sorted(files_b) == ["mypkg/b.py", "tests/test_b.py"]
+    assert b_run["worktree"] == str(beads_project) and b_run["base_commit"] == a_run["committed_sha"]
+    implement_b = fake_harnesses.calls_for("implement")[-1]
+    assert implement_b["cwd"] == str(beads_project), "B carried on in the primary checkout"
+    later = [c for c in fake_harnesses.calls if c["cwd"] == str(beads_project) and c["role"] != "harvest"]
+    assert not any(c.get("resume") or c.get("fork") for c in later[-6:] if c["role"] in ("implement", "verifier"))
+    for check in _checks_of(engine, b_run["run_id"]):
+        assert check["started_at"] >= a_run["ended_at"], "B ran no check while A was landing"
+    # Bounded buffers, nothing leaked.
+    assert git(beads_project, "status", "--porcelain") == ""
+    assert git(beads_project, "branch", "--list") == branches
+    assert git(beads_project, "for-each-ref", "refs/alloy") == ""
+    assert pipeline_worktrees(beads_project, engine.paths.root) == [str(slot)]
+    assert git(slot, "status", "--porcelain") == ""
+    slots = pl.Registry(engine.store).slots()
+    assert [(s["slot"], s["state"], s["run_id"]) for s in slots] == [(1, pl.SLOT_IDLE, None)]
+    row = pl.Registry(engine.store).run(b_run["run_id"])
+    assert row["promoted_at"] and row["wait_s"] > 0
+    events = [e for e in engine.store.events.read() if e.get("event") == pl.EVENT_PIPELINE]
+    assert [e["action"] for e in events if e["action"] in ("speculate", "promoted")] == ["speculate", "promoted"]
+
+
+def _checks_of(engine: Engine, run_id: str) -> list[dict]:
+    with engine.store.connect() as conn:
+        rows = conn.execute("SELECT * FROM check_runs WHERE run_id = ? ORDER BY started_at", (run_id,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+async def test_a_transplant_conflict_gives_the_bead_back_and_it_runs_again_in_place(
+    setup, beads_project, fake_harnesses
+):
+    engine, scheduler, sentinel = setup
+    readme_a = {"path": "README.md", "content": "# project\nA was here\n"}
+    readme_b = {"path": "README.md", "content": "# project\nB was here\n"}
+    fake_harnesses.configure(
+        two_bead_script(
+            [writes_tests("a"), writes_tests("b", extra_write=[readme_b]), writes_tests("b")],
+            [implement_entry("a", extra_write=[readme_a]), implement_entry("b")],
+        )
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+    # The transplant is refused; the same tick then runs B again, in place.
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+
+    speculative = engine.store.get_run(handle.run_id)
+    assert speculative["status"] == RUN_CANCELLED
+    assert speculative["outcome_reason"].startswith(pl.REASON_PREFIX)
+    assert "README.md" in speculative["outcome_reason"]
+    parked = list((engine.paths.root / "parked").glob(f"{bead_b}-pipeline-*.patch"))
+    assert parked and "B was here" in parked[0].read_text(encoding="utf-8")
+    assert git(handle.path, "status", "--porcelain") == ""
+    assert scheduler.speculative is None
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+    assert git(beads_project, "status", "--porcelain") == ""
+    assert "A was here" in (beads_project / "README.md").read_text(encoding="utf-8")
+    final = engine.store.latest_run_for_bead(bead_b)
+    assert final["worktree"] == str(beads_project) and final["run_id"] != handle.run_id
+
+
+# -- operator actions ----------------------------------------------------------------------
+
+
+async def test_cancel_of_the_speculative_run_frees_its_buffer_and_keeps_the_head(setup, beads_project, fake_harnesses):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), {**writes_tests("b"), "sleep": 30}], [implement_entry("a")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: len(fake_harnesses.calls_for("tests")) == 2, what="B's tests call running")
+
+    assert scheduler.request_cancel(bead_b) is True
+    await asyncio.wait_for(asyncio.shield(handle.task), 30)
+
+    run = engine.store.get_run(handle.run_id)
+    assert run["status"] == RUN_CANCELLED and "cancelled by operator" in run["outcome_reason"]
+    assert engine.beads.show(bead_b).status == bd.STATUS_READY
+    assert scheduler.speculative is None
+    assert git(handle.path, "status", "--porcelain") == ""
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    assert engine.beads.show(bead_a).status == bd.STATUS_DONE
+
+
+async def test_a_graceful_stop_parks_the_speculative_run_and_finishes_the_head(setup, beads_project, fake_harnesses):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a")]))
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+
+    scheduler.stop()
+    await asyncio.wait_for(asyncio.shield(handle.task), 30)
+
+    run = engine.store.get_run(handle.run_id)
+    assert run["status"] == RUN_CANCELLED and "stopping" in run["outcome_reason"]
+    assert engine.beads.show(bead_b).status == bd.STATUS_READY
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    assert engine.beads.show(bead_a).status == bd.STATUS_DONE
+    assert pl.Registry(engine.store).slots()[0]["state"] == pl.SLOT_IDLE
+
+
+# -- crash safety ----------------------------------------------------------------------------
+
+
+def _start_scheduler_process(repo: Path, root: Path, log_path: Path, depth: int = 2) -> subprocess.Popen:
+    env = {**os.environ, "PYTHONPATH": str(Path(alloy.__file__).parents[1])}
+    return subprocess.Popen(
+        [
+            PY,
+            "-m",
+            "alloy.cli",
+            "start",
+            "--foreground",
+            "--repo",
+            str(repo),
+            "--root",
+            str(root),
+            "--poll",
+            "0.2",
+            "--pipeline-depth",
+            str(depth),
+        ],
+        stdout=log_path.open("wb"),
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+
+
+async def test_a_killed_scheduler_leaks_no_buffer_branch_or_run(setup, beads_project, fake_harnesses, tmp_path):
+    engine, _scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+    branches = git(beads_project, "branch", "--list")
+    process = _start_scheduler_process(beads_project, engine.paths.root, tmp_path / "scheduler.log")
+    try:
+        await until(lambda: stage_of(engine, bead_b) == pl.STAGE_WAIT, timeout=120, what="B at its transplant point")
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)  # no cleanup of any kind runs
+        process.wait(timeout=30)
+    spec = engine.store.latest_run_for_bead(bead_b)
+    slot = Path(spec["worktree"])
+    assert spec["status"] == RUN_RUNNING and pl.is_buffer_path(engine.paths.root, slot)
+    assert (slot / "tests" / "test_b.py").exists()
+
+    sentinel.touch()
+    fake_harnesses.reset_calls()
+    fake_harnesses.configure(two_bead_script([writes_tests("b")], [implement_entry("b")]))
+    restarted = Scheduler(
+        engine=Engine.open(beads_project, engine.paths.root), poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2)
+    )
+    recovered = await asyncio.wait_for(restarted.recover(), 120)
+
+    assert bead_b not in recovered
+    spec = engine.store.get_run(spec["run_id"])
+    assert spec["status"] == RUN_CANCELLED and spec["outcome_reason"].startswith(pl.REASON_PREFIX)
+    assert list((engine.paths.root / "parked").glob(f"{bead_b}-pipeline-*.patch"))
+    assert engine.beads.show(bead_a).status == bd.STATUS_DONE, "the head was adopted in place and landed"
+    assert engine.beads.show(bead_b).status == bd.STATUS_READY
+    assert git(beads_project, "status", "--porcelain") == ""
+    assert git(beads_project, "branch", "--list") == branches
+    assert git(beads_project, "for-each-ref", "refs/alloy") == ""
+    assert pipeline_worktrees(beads_project, engine.paths.root) == [str(slot)]
+    assert git(slot, "status", "--porcelain") == ""
+    assert all(s["state"] == pl.SLOT_IDLE for s in pl.Registry(engine.store).slots())
+
+    assert await asyncio.wait_for(restarted.tick(), 120) is True
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE
+
+    rolled_back = Scheduler(engine=Engine.open(beads_project, engine.paths.root), poll_seconds=0.05)
+    await rolled_back.recover()
+    assert pipeline_worktrees(beads_project, engine.paths.root) == []
+    assert not (engine.paths.root / "pipeline").exists()
+
+
+def test_an_interrupted_transplant_is_undone_on_recovery(beads_project, alloy_home, fake_harnesses):
+    engine = Engine.open(beads_project, alloy_home)
+    bead_id = bd_create(beads_project, "B", alloy_recipe="tdd-loop")
+    base = git(beads_project, "rev-parse", "HEAD")
+    settings = pl.PipelineSettings(depth=2)
+    pool = pl.Buffers(repo=beads_project, root=engine.paths.root, store=engine.store, settings=settings)
+    index, slot = pool.acquire(bead_id, base)
+    engine.store.create_run(
+        run_id="spec-run",
+        bead_id=bead_id,
+        thread_id="spec-run",
+        recipe="tdd-loop",
+        repo=beads_project,
+        worktree=str(slot),
+        branch="",
+        log_dir=None,
+    )
+    engine.store.update_run("spec-run", pid=_dead_pid(), base_commit=base)
+    engine.beads.claim(bead_id, expect=bd.STATUS_READY, run_id="spec-run")
+    pool.bind(index, "spec-run")
+    (slot / "tests").mkdir(exist_ok=True)
+    (slot / "tests" / "test_b.py").write_text("def test_b():\n    assert False\n", encoding="utf-8")
+    patch = pl.transplant_patch(engine.paths.root, "spec-run")
+
+    def mark() -> None:
+        pool.registry.update_slot(index, state=pl.SLOT_TRANSPLANTING)
+
+    assert pl.transplant(beads_project, slot, base, patch, before_apply=mark).ok
+    assert (beads_project / "tests" / "test_b.py").exists()  # crash here: applied, row not moved
+
+    actions = pl.recover(engine, settings)
+
+    assert any("undid" in action for action in actions)
+    assert pl.checkout_changes(beads_project) == []
+    run = engine.store.get_run("spec-run")
+    assert run["status"] == RUN_CANCELLED
+    assert engine.beads.show(bead_id).status == bd.STATUS_READY
+
+
+def _dead_pid() -> int:
+    process = subprocess.Popen([PY, "-c", "pass"])
+    process.wait(timeout=30)
+    return process.pid
+
+
+def test_an_orphaned_speculative_run_is_never_adopted_in_place(beads_project, alloy_home):
+    engine = Engine.open(beads_project, alloy_home)
+    bead_id = bd_create(beads_project, "B", alloy_recipe="tdd-loop")
+    slot = pl.buffer_dir(engine.paths.root) / "slot-1"
+    engine.store.create_run(
+        run_id="spec-run",
+        bead_id=bead_id,
+        thread_id="spec-run",
+        recipe="tdd-loop",
+        repo=beads_project,
+        worktree=str(slot),
+        branch="",
+        log_dir=None,
+    )
+    engine.store.update_run("spec-run", pid=_dead_pid())
+    engine.beads.claim(bead_id, expect=bd.STATUS_READY, run_id="spec-run")
+
+    with pytest.raises(EngineError, match="pipeline buffer"):
+        asyncio.run(engine.run(bead_id))
+    with pytest.raises(EngineError, match="pipeline buffer"):
+        asyncio.run(engine.resume(bead_id))
+
+
+# -- selection -----------------------------------------------------------------------------
+
+
+def test_the_speculative_pick_skips_what_must_not_run_beside_the_head(beads_project, alloy_home, tmp_path):
+    gate, _sentinel = gate_command(tmp_path)
+    write_recipe(beads_project, gate)
+    write_recipe(beads_project, gate, name="solo", extra="pipeline:\n  speculative: false\n")
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    head = bd_create(beads_project, "head", priority=0, alloy_recipe="pipe")
+    engine.store.create_run(
+        run_id="head-run",
+        bead_id=head,
+        thread_id="head-run",
+        recipe="pipe",
+        repo=beads_project,
+        worktree=str(beads_project),
+        branch="",
+        log_dir=None,
+    )
+    bd_create(beads_project, "manual", priority=1, alloy_recipe="pipe", alloy_manual="true")
+    bd_create(beads_project, "known red", priority=1, alloy_recipe="pipe", alloy_known_red="tests/x.py::t")
+    bd_create(beads_project, "opted out", priority=1, alloy_recipe="solo")
+    touches = bd_create(beads_project, "touches the head's file", priority=1, alloy_recipe="pipe")
+    subprocess.run(
+        ["bd", "update", touches, "--description", "Fix mypkg/__init__.py"],
+        cwd=str(beads_project),
+        check=True,
+        capture_output=True,
+    )
+    (beads_project / "mypkg" / "__init__.py").write_text("# head's edit\n", encoding="utf-8")
+    eligible = bd_create(beads_project, "eligible", priority=2, alloy_recipe="pipe")
+
+    picked = scheduler.next_speculative(head, "head-run")
+
+    assert picked is not None and picked.id == eligible
+
+
+async def test_no_speculation_unless_the_head_is_in_its_landing_gate(setup, beads_project):
+    engine, scheduler, _sentinel = setup
+    head = bd_create(beads_project, "head", priority=0, alloy_recipe="pipe")
+    bd_create(beads_project, "next", priority=1, alloy_recipe="pipe")
+    engine.store.create_run(
+        run_id="head-run",
+        bead_id=head,
+        thread_id="head-run",
+        recipe="pipe",
+        repo=beads_project,
+        worktree=str(beads_project),
+        branch="",
+        log_dir=None,
+    )
+    scheduler._current_bead = head
+    engine.store.update_run("head-run", stage="implement")
+    assert await scheduler.maybe_speculate() is None
+
+    scheduler.pipeline = pl.PipelineSettings(depth=2, min_available_mib=10**9)
+    engine.store.update_run("head-run", stage="landing-gate")
+    assert await scheduler.maybe_speculate() is None, "the memory guard holds speculation"
+    assert not (engine.paths.root / "pipeline").exists()
+
+
+# -- the transplant point -------------------------------------------------------------------
+
+
+async def test_a_check_waits_at_the_transplant_point_until_promotion(project, alloy_home, tmp_path):
+    """The scheduler-side rule: an unpromoted speculative run never starts a
+    check; `run_check` waits and then runs in the primary checkout."""
+    from support import make_harness
+
+    from alloy.models import CheckRequest
+    from alloy.worktree import Worktree
+
+    ctx = make_harness(project, alloy_home).context(None)
+    buffer = tmp_path / "buffer"
+    git(project, "worktree", "add", "--detach", str(buffer), "HEAD")
+    ctx.worktree = Worktree(ctx.bead.id, buffer, "", git(project, "rev-parse", "HEAD"))
+    handle = pl.SpeculativeHandle(bead_id=ctx.bead.id, recipe="tdd-loop", store=ctx.store, run_id=ctx.run_id)
+    ctx.pipeline = handle
+    marker = tmp_path / "ran-in"
+    task = asyncio.create_task(
+        ctx.run_check(CheckRequest(command=f"pwd > {marker}", purpose="where", kind="targeted"), origin="loop")
+    )
+    await until(lambda: handle.at_boundary, what="the check to park")
+    await asyncio.sleep(0.2)
+    assert not marker.exists() and not task.done()
+
+    handle.promote(Worktree(ctx.bead.id, project, "", ctx.worktree.base_commit), "in place now")
+    result = await asyncio.wait_for(task, 30)
+
+    assert result.ok
+    assert marker.read_text(encoding="utf-8").strip() == str(project)
+    assert ctx.worktree.path == project and ctx.checkout_note == "in place now"
+
+
+# -- the head's gate goes red ----------------------------------------------------------------
+
+
+async def test_a_red_gate_sends_the_head_back_and_the_speculative_run_waits_for_it(
+    beads_project, alloy_home, fake_harnesses, tmp_path
+):
+    """A's landing gate fails once (a check that wants a marker the second
+    implementation writes); A goes back to implement and lands later. B,
+    parked at its transplant point all along, never lands first."""
+    gate, sentinel = gate_command(tmp_path)
+    marker = tmp_path / "gate_ok.py"
+    marker.write_text(
+        "import pathlib, sys\n"
+        "p = pathlib.Path('mypkg/a.py')\n"
+        "sys.exit(1 if p.exists() and '# gate-ok' not in p.read_text() else 0)\n",
+        encoding="utf-8",
+    )
+    write_recipe(beads_project, gate.replace(" && ", f" && {PY} {marker} && ", 1))
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    fixed_a = {"text": "fixed", "write": [{"path": "mypkg/a.py", "content": "def value():\n    return 1  # gate-ok\n"}]}
+    fake_harnesses.configure(
+        two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), fixed_a, implement_entry("b")])
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 120) is True
+
+    a_run = engine.store.latest_run_for_bead(bead_a)
+    assert a_run["status"] == RUN_DONE
+    assert len(fake_harnesses.calls_for("implement")) == 2, "A went back to implement after its red gate"
+    assert "# gate-ok" in (beads_project / "mypkg" / "a.py").read_text(encoding="utf-8")
+    b_run = engine.store.get_run(handle.run_id)
+    assert b_run["status"] == RUN_RUNNING and b_run["stage"] == pl.STAGE_WAIT
+    assert _checks_of(engine, handle.run_id) == []
+
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+    assert engine.store.get_run(handle.run_id)["status"] == RUN_DONE
+    log = git(beads_project, "log", "--format=%s", "-2").splitlines()
+    assert log[0].startswith(f"{bead_b}:") and log[1].startswith(f"{bead_a}:")
+
+
+# -- what holds the transplant ---------------------------------------------------------------
+
+
+def test_the_transplant_waits_for_other_runs_and_a_clean_checkout(beads_project, alloy_home):
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    spec = bd_create(beads_project, "spec", alloy_recipe="tdd-loop")
+    other = bd_create(beads_project, "other", alloy_recipe="tdd-loop")
+    handle = pl.SpeculativeHandle(bead_id=spec, recipe="tdd-loop", store=engine.store)
+    scheduler._spec = handle
+
+    assert scheduler._promotion_blocker(handle) is None
+
+    engine.store.create_run(
+        run_id="human-run",
+        bead_id=other,
+        thread_id="human-run",
+        recipe="tdd-loop",
+        repo=beads_project,
+        worktree=str(beads_project),
+        branch="",
+        log_dir=None,
+    )
+    engine.store.update_run("human-run", status="waiting-human", pid=None)
+    assert scheduler._promotion_blocker(handle)[0] == "wait", "a run waiting for a human keeps the checkout"
+    assert scheduler._dispatch_holder(other) is None, "the speculative run itself holds nothing"
+    engine.store.update_run("human-run", status=RUN_CANCELLED)
+
+    (beads_project / "stray.txt").write_text("draft\n", encoding="utf-8")
+    action, why = scheduler._promotion_blocker(handle)
+    assert action == "wait" and "stray.txt" in why
+    (beads_project / "stray.txt").unlink()
+
+    scheduler._stopping = True
+    assert scheduler._promotion_blocker(handle)[0] == "abort"
+
+
+# -- observability -------------------------------------------------------------------------
+
+
+def test_stats_time_attributes_the_pipeline_wait_and_overlap_once(beads_project, alloy_home):
+    from datetime import timedelta
+
+    from alloy import stats_command
+    from alloy.models import utcnow
+
+    engine = Engine.open(beads_project, alloy_home)
+    start = utcnow() - timedelta(hours=2)
+    for run_id, offset, minutes, paused in (("head", 0, 60, 0.0), ("spec", 40, 50, 15 * 60.0)):
+        engine.store.create_run(
+            run_id=run_id,
+            bead_id=f"t-{run_id}",
+            thread_id=run_id,
+            recipe="tdd-loop",
+            repo=beads_project,
+            worktree=str(beads_project),
+            branch="",
+            log_dir=None,
+        )
+        with engine.store.connect() as conn:
+            conn.execute(
+                "UPDATE runs SET started_at = ?, ended_at = ?, status = 'done', paused_s = ? WHERE run_id = ?",
+                (
+                    (start + timedelta(minutes=offset)).isoformat(),
+                    (start + timedelta(minutes=offset + minutes)).isoformat(),
+                    paused,
+                    run_id,
+                ),
+            )
+    since = start - timedelta(minutes=1)
+    plain = stats_command.build("time", stats_command.load(engine.paths.alloy_db, None, since=since))
+    assert "pipeline" not in plain
+
+    registry = pl.Registry(engine.store)
+    registry.start_run("spec", bead_id="t-spec", slot=1, head_run_id="head", head_bead_id="t-head", base="x")
+    with engine.store.connect() as conn:
+        conn.execute(
+            "UPDATE pipeline_runs SET started_at = ?, wait_s = ?, promoted_at = ?, ended_at = ? WHERE run_id = 'spec'",
+            ((start + timedelta(minutes=40)).isoformat(), 15 * 60.0, utcnow().isoformat(), utcnow().isoformat()),
+        )
+    report = stats_command.build("time", stats_command.load(engine.paths.alloy_db, None, since=since))
+
+    assert report["wall_h"] == plain["wall_h"], "run wall time is unchanged"
+    stages = {row["stage"]: row["hours"] for row in report["stages"]}
+    assert stages["pipeline wait (speculative run at its transplant point)"] == 0.25
+    assert stages["paused (waiting for a human)"] == 0.0
+    assert report["pipeline"]["overlap_h"] == pytest.approx(20 / 60, abs=0.01)
+    assert report["pipeline"]["lane_busy_h"] == pytest.approx(90 / 60, abs=0.01)
+    assert report["pipeline"]["promoted"] == 1
+
+
+def test_status_shows_the_buffers_only_once_a_root_pipelined(beads_project, alloy_home):
+    engine = Engine.open(beads_project, alloy_home)
+    assert pl.status(engine) is None
+    pool = pl.Buffers(
+        repo=beads_project, root=engine.paths.root, store=engine.store, settings=pl.PipelineSettings(depth=2)
+    )
+    index, path = pool.acquire("t-x", git(beads_project, "rev-parse", "HEAD"))
+    pool.bind(index, "run-x")
+
+    status = pl.status(engine)
+
+    assert status["slots"] == [
+        {
+            "slot": 1,
+            "path": str(path),
+            "state": pl.SLOT_SPECULATIVE,
+            "bead": "t-x",
+            "run": "run-x",
+            "base": git(beads_project, "rev-parse", "HEAD"),
+            "since": status["slots"][0]["since"],
+        }
+    ]
+
+
+# -- fast-track: the implementer itself overlaps the gate -------------------------------------
+
+
+def _verdict(action: str, *, command: str = "", write: list[dict] | None = None) -> dict:
+    checks = [{"command": command, "purpose": "verify", "kind": "custom", "required": True}] if command else []
+    entry = {
+        "text": "Implemented the task.",
+        "structured": {
+            "action": action,
+            "checks": checks,
+            "reason": action,
+            "next_instructions": "",
+            "confidence": 0.9,
+        },
+    }
+    if write:
+        entry["write"] = write
+    return entry
+
+
+async def test_a_fast_track_bead_implements_in_the_buffer_and_checks_in_the_checkout(
+    beads_project, alloy_home, fake_harnesses, tmp_path
+):
+    gate, sentinel = gate_command(tmp_path)
+    write_recipe(beads_project, gate)
+    fast = (Path(alloy.__file__).parent / "recipes" / "fast-track.yaml").read_text(encoding="utf-8")
+    fast = fast.replace("name: fast-track\n", "name: fast\ngraph: fast-track\n", 1)
+    fast += f"\nlanding_gate:\n  - paths: ['**']\n    checks: [{{cmd: {json.dumps(gate)}, purpose: 'slow gate'}}]\n"
+    (beads_project / ".alloy" / "recipes" / "fast.yaml").write_text(fast, encoding="utf-8")
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    probe = "test -f mypkg/b.py"
+    fake_harnesses.configure(
+        {
+            "context": context_entry(),
+            "tests": [writes_tests("a")],
+            "judge": [judge_entry("done")],
+            "implement": [implement_entry("a")],
+            # fast-track's implementer is freehand; the fake counts entries per role@runner.
+            "implement@freehand": [
+                _verdict("run_check", command=probe, write=[{"path": "mypkg/b.py", "content": "B = 1\n"}]),
+                _verdict("done"),
+                _verdict("run_check", command=probe),
+                _verdict("done"),
+            ],
+        }
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="fast")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    assert handle is not None and handle.bead_id == bead_b
+    await until(lambda: handle.at_boundary, what="B at its first check")
+    first = [c for c in fake_harnesses.calls_for("implement") if c["runner"] == "freehand"][0]
+    assert first["cwd"] == str(handle.path), "B's implementer ran in the buffer while A was in its gate"
+    assert not (beads_project / "mypkg" / "b.py").exists()
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+    run_b = engine.store.get_run(handle.run_id)
+    assert engine.beads.show(bead_b).status == bd.STATUS_DONE, (
+        run_b["outcome_reason"],
+        [(c["role"], c["cwd"], c.get("resume"), c.get("fork")) for c in fake_harnesses.calls],
+    )
+    assert git(beads_project, "show", "--name-only", "--format=", "HEAD").splitlines() == ["mypkg/b.py"]
+    later = [c for c in fake_harnesses.calls_for("implement") if c["runner"] == "freehand"][1:]
+    assert later and all(call["cwd"] == str(beads_project) for call in later)
+    assert not any(call.get("resume") or call.get("fork") for call in later), "no buffer session continued"

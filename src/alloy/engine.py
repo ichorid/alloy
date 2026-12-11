@@ -22,6 +22,7 @@ from langgraph.types import Command
 
 from alloy import beads as bd
 from alloy import gate_batch, recipes
+from alloy import pipeline as pl
 from alloy.beads import Bead, BeadsClient
 from alloy.brief_lint import is_ship_context, lint_bead
 from alloy.checkpoints import has_pending_interrupt, open_checkpointer, read_checkpoint
@@ -629,8 +630,13 @@ class Engine:
             # pick sweep the foreign changes into this bead's commit
             # (tentura-zrf7 9b5e81eb9: another bead's WIP and 66 MB of build
             # artifacts, 2026-11-06).
+            # A speculative run that never left its pipeline buffer touched
+            # nothing here, so it does not make leftovers this bead's own.
             retrying_own_work = not fresh or any(
-                r["run_id"] != run_id and r.get("base_commit") for r in self.store.runs_for_bead(bead.id)
+                r["run_id"] != run_id
+                and r.get("base_commit")
+                and not pl.is_buffer_path(self.paths.root, r.get("worktree"))
+                for r in self.store.runs_for_bead(bead.id)
             )
             if not base_commit and not retrying_own_work:
                 # commit_wip does `git add -A`: on a truly fresh in-place
@@ -656,14 +662,10 @@ class Engine:
         log_dir = self.paths.run_logs(run_id)
         log_dir.mkdir(parents=True, exist_ok=True)
         bead = self._linted_bead(bead, recipe_name, config, run_id=run_id, announce=fresh)
-        branch = worktrees.current_branch() or "HEAD"
-        checkout_note = (
-            f"This run works in place: directly in the primary checkout, on branch `{branch}`, "
-            "not on a separate bead branch. Commits for this task land on "
-            f"`{branch}` itself, so a check or test that compares the tree or HEAD with "
-            f"`{branch}` (`git show {branch}:...`, `git diff {branch}`) compares this work "
-            "with itself."
-        )
+        if pl.is_buffer_path(self.paths.root, worktree.path):
+            checkout_note = self.buffer_note(worktree)
+        else:
+            checkout_note = self.in_place_note()
         ctx = RunContext(
             bead=bead,
             recipe=config,
@@ -680,6 +682,27 @@ class Engine:
             limit_state=self.limit_state_reader(),
         )
         return ctx
+
+    def in_place_note(self) -> str:
+        """The `## Checkout` note of a run working in the primary checkout."""
+        branch = WorktreeManager(repo=self.repo, root=self.paths.worktrees).current_branch() or "HEAD"
+        return (
+            f"This run works in place: directly in the primary checkout, on branch `{branch}`, "
+            "not on a separate bead branch. Commits for this task land on "
+            f"`{branch}` itself, so a check or test that compares the tree or HEAD with "
+            f"`{branch}` (`git show {branch}:...`, `git diff {branch}`) compares this work "
+            "with itself."
+        )
+
+    def buffer_note(self, worktree: Worktree) -> str:
+        """The `## Checkout` note of a speculative run in a pipeline buffer."""
+        return (
+            f"This run works in a pipeline buffer: a detached copy of the repository at "
+            f"`{worktree.path}`, at commit {worktree.base_commit[:12]}, while the task before it "
+            "finishes landing in the primary checkout. Work only inside this directory and do not "
+            "run the project's test suites or build steps here: Alloy runs every check itself once "
+            "this work has moved into the primary checkout. Do not create commits or branches."
+        )
 
     def _own_dirs_in_repo(self) -> tuple[str, ...]:
         """Alloy's state root, relative to the repo, when it lives inside it
@@ -778,6 +801,7 @@ class Engine:
         parent_run_id: str | None = None,
         fresh: bool = False,
         expect: dict[str, Any] | None = None,
+        pipeline: Any = None,
     ) -> RunResult:
         """`fresh=True` means `run_id` already names a `running` row `run()`
         created and populated with bd's claim before calling here (see
@@ -801,6 +825,16 @@ class Engine:
             if not fresh:
                 prior = self.store.get_run(run_id)
                 recorded_base = prior.get("base_commit") if prior else None
+                if prior is not None and pl.is_buffer_path(self.paths.root, prior.get("worktree")):
+                    # A speculative run that never moved into the checkout:
+                    # its work is in a pipeline buffer the scheduler's
+                    # recovery saves and resets. Continuing it in place would
+                    # run its graph on a checkout that has none of that work.
+                    raise EngineError(
+                        f"{bead.id}: run {run_id} is a speculative run in pipeline buffer "
+                        f"{prior.get('worktree')}; it cannot be continued -- the scheduler's recovery "
+                        "books it cancelled and the bead runs again in place"
+                    )
             try:
                 ctx = self.build_context(
                     bead,
@@ -813,6 +847,11 @@ class Engine:
                 )
             except (ConfigError, KeyError, WorktreeError) as exc:
                 raise EngineError(str(exc)) from exc
+            if pipeline is not None:
+                ctx.pipeline = pipeline
+            elif not fresh:
+                # Sessions a promoted speculative run opened in its buffer.
+                ctx.foreign_sessions = pl.Registry(self.store).sessions(run_id)
 
             # Before dispatch is recorded: a refused sandbox (`mode: bwrap` on
             # a host without bwrap) must not take an adopted row over first.
@@ -838,6 +877,10 @@ class Engine:
             finally:
                 self._stop_sandbox(sandbox)
 
+            if pipeline is not None and pipeline.promoted is None:
+                # Ended without ever reaching a check (no transplant): nothing
+                # it did may land or wait for a human from a buffer.
+                return self._settle_unpromoted(bead, run_id, final)
             try:
                 result = self._settle(ctx, bead, recipe_name, run_id, final)
             except Exception:
@@ -848,6 +891,89 @@ class Engine:
                 raise
             log.info("%s: run %s -> %s %s", bead.id, run_id, result.outcome, result.reason)
             return result
+
+    async def run_speculative(self, handle: Any) -> RunResult:
+        """Start `handle.bead_id` as a speculative run in its pipeline buffer
+        (`handle.path`, detached at `handle.base`; docs/pipeline.md). Claims
+        the bead like `run()` does, then runs the graph with the RunContext in
+        the buffer until its first check, where `handle.before_check` waits
+        for the scheduler to transplant the work into the primary checkout.
+
+        Holds no checkout lock: until the transplant it never touches the
+        checkout (the scheduler takes the lock when it promotes the run). An
+        abort or cancellation before the transplant books the run cancelled
+        and the bead ready again (`pipeline.book_abort`)."""
+        import asyncio
+
+        bead_id = handle.bead_id
+        deliver_pending(self.store, self.beads, bead_id=bead_id)
+        self._resolve_dead_claims(bead_id)
+        bead = self.beads.show(bead_id)
+        self._refuse_if_any_live(bead_id)
+        if self._resumable_run(bead_id) is not None:
+            raise EngineError(f"{bead_id} has an interrupted run to continue in place; not speculating")
+        if bead.manual:
+            raise EngineError(f"{bead_id} is marked human-operated; Alloy does not run it")
+        name = handle.recipe
+        self.validate_recipe(name)
+        if bead.status != bd.STATUS_READY:
+            raise EngineError(f"{bead_id} is '{bead.status}'; only '{bd.STATUS_READY}' beads start speculatively")
+        run_id, _reverts_to, bead = self._claim(bead, name)
+        handle.run_id = run_id
+        registry = pl.Registry(self.store)
+        registry.start_run(
+            run_id,
+            bead_id=bead_id,
+            slot=handle.slot,
+            head_run_id=handle.head_run_id,
+            head_bead_id=handle.head_bead_id,
+            base=handle.base,
+        )
+        if handle.slot is not None:
+            registry.update_slot(handle.slot, run_id=run_id)
+        handle.state = pl.STATE_RUNNING
+        worktree = Worktree(bead_id, Path(handle.path), "", handle.base)
+        try:
+            return await self._execute(
+                bead,
+                name,
+                run_id=run_id,
+                thread_id=run_id,
+                resume_payload=None,
+                worktree=worktree,
+                fresh=True,
+                pipeline=handle,
+            )
+        except EngineError as exc:
+            if handle.promoted is None:
+                pl.book_abort(self, run_id, bead_id, f"could not start: {exc}", expect=self._owned())
+            raise
+        except asyncio.CancelledError:
+            if handle.promoted is not None:
+                raise  # it is an ordinary in-place run now: stays resumable
+            reason = handle.abort_reason or f"{pl.REASON_PREFIX}cancelled before its work moved into the checkout"
+            pl.book_abort(self, run_id, bead_id, reason, expect=self._owned())
+            if handle.abort_reason is None:
+                raise  # not ours: the scheduler itself is going down
+            return RunResult(bead_id, run_id, Outcome.CANCELLED.value, reason=reason, worktree=str(handle.path))
+
+    def _settle_unpromoted(self, bead: Bead, run_id: str, final: dict[str, Any]) -> RunResult:
+        """A speculative run whose graph ended before its first check. A
+        crash already booked it failed (`_invoke`); every other ending --
+        a done verdict, a human gate, a reroute, a failure -- gives the bead
+        back: such a verdict was never checked, and a buffer cannot wait for
+        a human or carry an escalation's edits. It runs again in place."""
+        outcome = final.get("outcome") or ("waiting-human" if final.get("__interrupt__") else "")
+        if final.get("reroute"):
+            outcome = "reroute"
+        why = final.get("outcome_reason") or ""
+        reason = (
+            f"{pl.REASON_PREFIX}ended ({outcome or 'no outcome'}) before its first check"
+            + (f": {why}" if why else "")
+            + "; the bead runs again in place"
+        )
+        pl.book_abort(self, run_id, bead.id, reason, expect=self._owned())
+        return RunResult(bead.id, run_id, Outcome.CANCELLED.value, reason=reason)
 
     async def _invoke(
         self,

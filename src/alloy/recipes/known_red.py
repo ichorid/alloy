@@ -259,7 +259,17 @@ async def rerun_on_base(
 
 async def _timed_check(ctx, request: CheckRequest, cwd: Path, **kwargs) -> CheckResult:
     """`verify.run_check`, recorded in `check_runs` (stage known-red) when
-    the context can record (statistics only; test doubles need not)."""
+    the context can record (statistics only; test doubles need not).
+
+    A speculative run waits at its transplant point first, like
+    `RunContext.run_check`; a check aimed at its buffer then runs in the
+    primary checkout the run moved into (docs/pipeline.md)."""
+    pipeline = getattr(ctx, "pipeline", None)
+    if pipeline is not None:
+        buffer = Path(ctx.worktree.path)
+        await pipeline.before_check(ctx)
+        if Path(cwd) == buffer:
+            cwd = Path(ctx.worktree.path)
     started_at = utcnow()
     result = await verify.run_check(request, cwd, **kwargs)
     record = getattr(ctx, "record_direct_check", None)

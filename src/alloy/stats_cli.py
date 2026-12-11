@@ -93,6 +93,13 @@ def _render_time(p: dict) -> None:
     )
     landed = p["landed"]
     console.print(f"landed beads: {landed['beads']}, median {landed['median_min']} min, p90 {landed['p90_min']} min")
+    if "pipeline" in p:
+        pipe = p["pipeline"]
+        console.print(
+            f"pipeline: {pipe['speculative_runs']} speculative run(s), {pipe['promoted']} moved into the checkout, "
+            f"{pipe['aborted']} given back; lane busy {pipe['lane_busy_h']} h, two runs at once {pipe['overlap_h']} h "
+            f"(stage hours count each run's own wall time)"
+        )
 
 
 def _render_checks(p: dict) -> None:

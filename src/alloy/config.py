@@ -586,6 +586,33 @@ class EscalateSpec:
 
 
 @dataclass(frozen=True)
+class PipelineSpec:
+    """`pipeline:` -- whether a bead of this recipe may run speculatively in a
+    pipeline buffer while another bead lands (docs/pipeline.md). Only read when
+    the scheduler runs with `--pipeline-depth 2`.
+
+    speculative: false keeps this recipe's beads out of the buffer: they only
+        ever start in the primary checkout, after the run before them landed.
+    """
+
+    speculative: bool = True
+
+    @classmethod
+    def parse(cls, raw: Any) -> "PipelineSpec":
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ConfigError(f"recipe 'pipeline' must be a mapping, got {raw!r}")
+        unknown = raw.keys() - {"speculative"}
+        if unknown:
+            raise ConfigError(f"unknown pipeline keys: {', '.join(sorted(map(repr, unknown)))}")
+        speculative = raw.get("speculative", True)
+        if not isinstance(speculative, bool):
+            raise ConfigError(f"pipeline.speculative must be true or false, got {speculative!r}")
+        return cls(speculative=speculative)
+
+
+@dataclass(frozen=True)
 class DispatchSpec:
     """`dispatch:` -- the scheduler's policy for beads of this recipe (and for
     a run of this recipe that holds the queue). Everything is off by default.
@@ -871,6 +898,8 @@ class RecipeConfig:
     """The scheduler's dispatch policy for this recipe's beads (see DispatchSpec)."""
     gate_batching: GateBatchSpec = field(default_factory=GateBatchSpec)
     """Batch the landing gate across landings (see GateBatchSpec). Off by default."""
+    pipeline: PipelineSpec = field(default_factory=PipelineSpec)
+    """Pipelined dispatch eligibility (see PipelineSpec)."""
 
     def role(self, name: str) -> RoleSpec:
         try:
@@ -931,6 +960,7 @@ class RecipeConfig:
             landing_gate=landing_gate,
             landing_gate_order=GateOrderSpec.parse(raw.get("landing_gate_order")),
             gate_batching=GateBatchSpec.parse(raw.get("gate_batching")),
+            pipeline=PipelineSpec.parse(raw.get("pipeline")),
             escalate=escalate,
             graph=graph.strip() if graph else None,
             branch_from_tests=bool(sessions.get("branch_from_tests", True)),

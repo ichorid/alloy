@@ -89,6 +89,9 @@ class StatsData:
     """What the landing gate did with each red check (gate_dispositions): excused, returned, timeout."""
     has_check_runs: bool = False
     has_lifecycle: bool = False
+    pipeline_runs: list[dict] = field(default_factory=list)
+    """Speculative runs (alloy.pipeline) started in the window."""
+    has_pipeline: bool = False
 
     @property
     def since_iso(self) -> str:
@@ -102,6 +105,7 @@ def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str 
         tables = _tables(conn) if conn is not None else set()
         data.has_check_runs = "check_runs" in tables
         data.has_lifecycle = "scheduler_events" in tables
+        data.has_pipeline = "pipeline_runs" in tables
         since_iso = since.isoformat()
         runs = _select(conn, tables, "runs", "WHERE started_at >= ? ORDER BY started_at", (since_iso,))
         data.runs = [r for r in runs if _bead_match(r.get("bead_id"), bead)]
@@ -134,6 +138,11 @@ def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str 
         ]
         if bead is None:
             data.gate_runs = _select(conn, tables, "gate_batch_runs", "WHERE started_at >= ? ORDER BY id", (since_iso,))
+        data.pipeline_runs = [
+            r
+            for r in _select(conn, tables, "pipeline_runs", "WHERE started_at >= ? ORDER BY started_at", (since_iso,))
+            if _bead_match(r.get("bead_id"), bead)
+        ]
         if bead is None:
             data.scheduler_events = _select(
                 conn, tables, "scheduler_events", "WHERE at >= ? ORDER BY at, id", (since_iso,)
@@ -247,7 +256,8 @@ def report_time(data: StatsData) -> dict[str, Any]:
         check_by_run[check["run_id"]] += seconds
         check_by_stage[check.get("stage") or "?"] += seconds
 
-    total_wall = total_paused = total_other = 0.0
+    total_wall = total_paused = total_other = total_pipeline_wait = 0.0
+    pipeline_wait = {r["run_id"]: float(r.get("wait_s") or 0) for r in data.pipeline_runs}
     recipes: dict[str, dict[str, Any]] = {}
     for run in data.runs:
         wall = _wall_s(run, now)
@@ -256,7 +266,11 @@ def report_time(data: StatsData) -> dict[str, Any]:
         checks = check_by_run[run["run_id"]]
         other = max(0.0, wall - paused - agent - checks)
         total_wall += wall
-        total_paused += paused
+        # A speculative run's wait at its transplant point is banked as
+        # paused time; it is a pipeline wait, not a human's.
+        waited = min(paused, pipeline_wait.get(run["run_id"], 0.0))
+        total_pipeline_wait += waited
+        total_paused += paused - waited
         total_other += other
         row = recipes.setdefault(
             run["recipe"],
@@ -275,6 +289,7 @@ def report_time(data: StatsData) -> dict[str, Any]:
     stages += [{"stage": f"check:{stage}", "hours": _hours(s)} for stage, s in check_by_stage.items()]
     stages += [{"stage": "paused (waiting for a human)", "hours": _hours(total_paused)}]
     stages += [{"stage": "other (setup, git, harvest, unrecorded checks)", "hours": _hours(total_other)}]
+    stages += _pipeline_stages(data, total_pipeline_wait)
     stages.sort(key=lambda row: -row["hours"])
 
     # Landed beads: lead time = active wall (wall - paused) over every run of
@@ -311,6 +326,7 @@ def report_time(data: StatsData) -> dict[str, Any]:
             }
         )
     return {
+        **_pipeline_extra(data, now),
         "runs": len(data.runs),
         "wall_h": _hours(total_wall),
         "checks_recorded": data.has_check_runs and bool(data.checks),
@@ -323,6 +339,69 @@ def report_time(data: StatsData) -> dict[str, Any]:
         },
         "backfilled_check_rows": _backfilled(data.checks),
     }
+
+
+def _pipeline_stages(data: StatsData, waited_s: float) -> list[dict[str, Any]]:
+    """The pipeline-wait stage row, on a root that ever pipelined."""
+    if not data.has_pipeline:
+        return []
+    return [{"stage": "pipeline wait (speculative run at its transplant point)", "hours": _hours(waited_s)}]
+
+
+def _pipeline_extra(data: StatsData, now: datetime) -> dict[str, Any]:
+    return {"pipeline": _pipeline_time(data, now)} if data.has_pipeline else {}
+
+
+def _pipeline_time(data: StatsData, now: datetime) -> dict[str, Any]:
+    """Pipelined dispatch (alloy.pipeline): run wall time is per run, so
+    with two runs at once the per-stage hours add up to more than the clock.
+    `lane_busy_h` is the clock time at least one run was active (the union of
+    run intervals), `overlap_h` the time two or more were."""
+    points: list[tuple[datetime, int]] = []
+    for run in data.runs:
+        start = _parse_ts(run.get("started_at"))
+        end = _parse_ts(run.get("ended_at")) or now
+        if start is None or end <= start:
+            continue
+        points += [(start, 1), (end, -1)]
+    points.sort(key=lambda item: (item[0], item[1]))
+    busy = overlap = 0.0
+    active = 0
+    last: datetime | None = None
+    for at, delta in points:
+        if last is not None and active > 0:
+            span = (at - last).total_seconds()
+            busy += span
+            if active > 1:
+                overlap += span
+        active += delta
+        last = at
+    outcomes: dict[str, int] = defaultdict(int)
+    for row in data.pipeline_runs:
+        if row.get("promoted_at"):
+            outcomes["promoted"] += 1
+        elif row.get("ended_at"):
+            outcomes["aborted"] += 1
+        else:
+            outcomes["open"] += 1
+    return {
+        "speculative_runs": len(data.pipeline_runs),
+        "promoted": outcomes["promoted"],
+        "aborted": outcomes["aborted"],
+        "lane_busy_h": _hours(busy),
+        "overlap_h": _hours(overlap),
+        "wait_h": _hours(sum(float(r.get("wait_s") or 0) for r in data.pipeline_runs)),
+    }
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
 
 
 # -- checks -------------------------------------------------------------------

@@ -23,7 +23,8 @@ from typing import Callable
 
 from alloy import beads as bd
 from alloy import gate_batch, lanes
-from alloy.config import ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
+from alloy import pipeline as pl
+from alloy.config import SCRIPT_GRAPH, ConfigError, DispatchSpec, MemorySpec, RecipeConfig, discover_recipes
 from alloy.engine import ESCALATED_REASON_PREFIX, Engine, EngineError
 from alloy.events import EVENT_STALLED
 from alloy.lifecycle import (
@@ -63,6 +64,7 @@ from alloy.sandbox import ENV_MODE as ENV_SANDBOX_MODE
 from alloy.sandbox import host_info as sandbox_host_info
 from alloy.sandbox import write_status as write_sandbox_status
 from alloy.store import RUN_CANCELLED, RUN_CLAIMING, RUN_DONE, RUN_FAILED, RUN_RUNNING, RUN_WAITING_HUMAN, _pid_alive
+from alloy.worktree import Worktree, WorktreeManager
 
 LABEL_NEEDS_TEST_CMD = "alloy-needs-test-cmd"
 """A ready bead its recipe's `dispatch.require_test_cmd` keeps from running."""
@@ -72,6 +74,12 @@ PRIMARY_CHECKOUT_HOLDER = "primary-checkout"
 """The pseudo holder named while a dirty primary checkout holds dispatch."""
 RECIPE_CACHE_SECONDS = 60.0
 UPSTREAM_REREAD_SECONDS = 60.0
+
+PIPELINE_SWEEP_SECONDS = 600.0
+"""How often the pipeline watcher garbage-collects idle buffers."""
+PIPELINE_WATCH_SECONDS = 5.0
+"""Longest pause between two looks for a speculative pick."""
+LANDING_GATE_STAGE = "landing-gate"
 
 DEFAULT_POLL_SECONDS = 15.0
 DEFAULT_STALL_MINUTES = 30.0
@@ -161,6 +169,15 @@ class Scheduler:
     """The lane this scheduler serves (`alloy.lanes`): it dispatches, and holds
     dispatch on, only beads of this lane. The default lane is every bead
     without a `lane:*` label."""
+    pipeline: pl.PipelineSettings = field(default_factory=pl.PipelineSettings)
+    """Pipelined dispatch (docs/pipeline.md): depth 1 (the default) is the
+    one-run-at-a-time scheduler; depth 2 starts one speculative run in a
+    pipeline buffer while the run in the checkout is in its landing gate."""
+    _spec: "pl.SpeculativeHandle | None" = field(default=None, init=False)
+    """The speculative run not yet moved into the checkout, if any."""
+    _buffers: "pl.Buffers | None" = field(default=None, init=False)
+    _last_sweep: float = field(default=0.0, init=False)
+    _spec_skip_logged: str | None = field(default=None, init=False)
     _lifecycle: LifecycleRecorder | None = field(default=None, init=False)
     _idle_why: str | None = field(default=None, init=False)
     """Why the last tick started nothing (statistics only; see _record_idle)."""
@@ -191,6 +208,7 @@ class Scheduler:
         )
         self._report_sandbox()
         watcher = None if self.once else asyncio.create_task(self._stall_watch())
+        pipeline_watcher = self._start_pipeline_watch()
         try:
             await self.recover()
             while not self._stopping:
@@ -220,6 +238,7 @@ class Scheduler:
         finally:
             if watcher is not None:
                 watcher.cancel()
+            await self._stop_pipeline(pipeline_watcher)
             if self._lifecycle is not None:
                 self._lifecycle.stopped(error=error, once=self.once)
             self._finish_session()
@@ -244,7 +263,11 @@ class Scheduler:
         store = self.engine.store
         now = self.clock()
         limit = timedelta(minutes=self.stall_minutes)
-        running = [r for r in store.active_runs(self.engine.repo) if r["status"] == RUN_RUNNING]
+        running = [
+            r
+            for r in store.active_runs(self.engine.repo)
+            if r["status"] == RUN_RUNNING and r.get("stage") != pl.STAGE_WAIT
+        ]
         flagged: list[str] = []
         current: set[str] = set()
         for run in running:
@@ -313,6 +336,7 @@ class Scheduler:
     async def recover(self) -> list[str]:
         """Adopt runs whose process died -- the reboot-survival path."""
         self.engine.store.reconcile_inflight()
+        self._recover_pipeline()
         try:
             restored = gate_batch.restore_checkout(self.engine.store, self.engine.repo)
         except Exception:
@@ -339,6 +363,7 @@ class Scheduler:
         for record in orphans:
             if (
                 record.get("repo") not in (None, str(repo))
+                or pl.is_buffer_path(self.engine.paths.root, record.get("worktree"))
                 or (
                     gate_due and record["run_id"] not in landings
                     and not gate_batch.is_culprit(store, repo, record["bead_id"])
@@ -382,9 +407,9 @@ class Scheduler:
         """Claim and run at most one ready task. True if work was started."""
         self._drain_outbox()
         self._resolve_stuck_claims()
-        if len(self._running()) >= self.concurrency:
-            self._idle_why = IDLE_SLOT_BUSY
-            return False
+        early = await self._tick_slot()
+        if early is not None:
+            return early
         gate = await self._gate_batch(queue_empty=False)
         if gate is not None:
             return gate
@@ -400,6 +425,7 @@ class Scheduler:
             if (
                 record["run_id"] in self._adopt_refused
                 or record.get("repo") not in (None, str(self.engine.repo))
+                or pl.is_buffer_path(self.engine.paths.root, record.get("worktree"))
                 or self._gate_holds(record["bead_id"])
             ):
                 continue
@@ -419,8 +445,28 @@ class Scheduler:
             return True
         return await self._pick_and_run()
 
+    async def _tick_slot(self) -> bool | None:
+        """The speculative run's turn at the checkout first (pipelining), then
+        the concurrency check; None when the tick goes on to pick work."""
+        if self._spec is not None:
+            served = await self._serve_speculative()
+            if served is not None:
+                return served
+        if len(self._running()) >= self.concurrency:
+            self._idle_why = IDLE_SLOT_BUSY
+            return False
+        return None
+
     async def _pick_and_run(self) -> bool:
         """Pick the next bead, or run the last batch when the queue drains."""
+        if self._spec is not None:
+            # The speculative run is next in line for the checkout. Selection
+            # still runs for its hold bookkeeping (hold_policy may park a
+            # holder), but nothing else starts ahead of it.
+            with self._beads_snapshot():
+                self.next_task(preserve_checkout_hold=True)
+            self._idle_why = IDLE_HOLD
+            return False
         with self._beads_snapshot():
             bead = self.next_task(preserve_checkout_hold=True)
         if bead is None:
@@ -477,6 +523,8 @@ class Scheduler:
         for run in self.engine.store.all_runs(limit=20, repo=self.engine.repo):
             if not run.get("base_commit"):
                 continue  # a start refused for a dirty checkout never touched it
+            if pl.is_buffer_path(self.engine.paths.root, run.get("worktree")):
+                continue  # a speculative run never touched it either
             escalated = run["status"] == RUN_CANCELLED and (run.get("outcome_reason") or "").startswith(
                 ESCALATED_REASON_PREFIX
             )
@@ -562,16 +610,21 @@ class Scheduler:
         resume: bool = False,
         recipe_name: str | None = None,
         resume_instructions: str = "",
+        task: "asyncio.Future | None" = None,
     ):
-        """Run one bead as a task we can cancel from a signal handler."""
+        """Run one bead as a task we can cancel from a signal handler. `task`:
+        a promoted speculative run, already running, to await as the run in
+        the checkout."""
         if self._lifecycle is not None:
             self._lifecycle.note(None)  # dispatching: any idle interval ends here
-        coro = (
-            self.engine.resume(bead_id, resume_instructions)
-            if resume
-            else self.engine.run(bead_id, recipe_name=recipe_name)
-        )
-        self._current = asyncio.ensure_future(coro)
+        if task is None:
+            coro = (
+                self.engine.resume(bead_id, resume_instructions)
+                if resume
+                else self.engine.run(bead_id, recipe_name=recipe_name)
+            )
+            task = asyncio.ensure_future(coro)
+        self._current = task
         self._current_bead = bead_id
         try:
             return await self._current
@@ -611,6 +664,8 @@ class Scheduler:
         running = self._running()
         if running:
             return f"run active ({', '.join(run['run_id'] for run in running)})"
+        if self._spec is not None:
+            return f"speculative run active ({self._spec.bead_id})"
         return None
 
     async def _memory_maintenance(self) -> bool:
@@ -1036,7 +1091,7 @@ class Scheduler:
     def _top_level_dispatch_blocked(self, bead_id: str) -> bool:
         return self._dispatch_holder(bead_id) is not None
 
-    def _dispatch_holder(self, bead_id: str) -> tuple[str, str] | None:
+    def _dispatch_holder(self, bead_id: str, *, ignore_runs: frozenset[str] = frozenset()) -> tuple[str, str] | None:
         """(holder bead, why) while another epic or standalone bead has an
         unfinished run or sits at review-ready; None when `bead_id` may go.
 
@@ -1045,7 +1100,10 @@ class Scheduler:
         bead never lets unrelated work pile up merge conflicts behind it.
         """
         unit = self._top_level_unit(bead_id)
+        spec = self._spec.bead_id if self._spec is not None else None
         for run in self.engine.store.active_runs(self.engine.repo):
+            if run["run_id"] in ignore_runs or run["bead_id"] == spec:
+                continue  # the speculative run waits behind the others; it holds nothing
             if self._top_level_unit(run["bead_id"]) != unit:
                 return run["bead_id"], _run_hold_reason(run)
         # A review-ready bead holds its unit until it lands, except for the
@@ -1325,11 +1383,440 @@ class Scheduler:
         """Runs actually occupying a slot: a live process behind a `running`
         or `claiming` row. A dead one's row is an orphan for `tick` to adopt,
         not a slot -- counting it would wedge dispatch at concurrency 1."""
+        spec = self._spec.bead_id if self._spec is not None else None
         return [
             run
             for run in self.engine.store.active_runs()
-            if run["status"] in (RUN_RUNNING, RUN_CLAIMING) and _pid_alive(run.get("pid"))
+            if run["status"] in (RUN_RUNNING, RUN_CLAIMING) and _pid_alive(run.get("pid")) and run["bead_id"] != spec
         ]
+
+    # -- pipelined dispatch (docs/pipeline.md) ------------------------------
+
+    @property
+    def speculative(self) -> "pl.SpeculativeHandle | None":
+        """The speculative run not yet moved into the checkout, if any."""
+        return self._spec
+
+    def _pool(self) -> pl.Buffers:
+        if self._buffers is None:
+            self._buffers = pl.Buffers(
+                repo=self.engine.repo, root=self.engine.paths.root, store=self.engine.store, settings=self.pipeline
+            )
+        return self._buffers
+
+    def _recover_pipeline(self) -> list[str]:
+        """Crash recovery of speculative runs and buffers, whatever the depth
+        (so restarting at depth 1 also removes every buffer). Never fatal."""
+        try:
+            live = {self._spec.run_id} if self._spec is not None and self._spec.run_id else set()
+            return pl.recover(self.engine, self.pipeline, live_run_ids=live)
+        except Exception:
+            log.exception("pipeline recovery failed; buffers are left for the next sweep")
+            return []
+
+    def _start_pipeline_watch(self) -> "asyncio.Task | None":
+        if not self.pipeline.enabled or self.once:
+            return None
+        return asyncio.create_task(self._pipeline_watch())
+
+    async def _stop_pipeline(self, watcher: "asyncio.Task | None") -> None:
+        if watcher is not None:
+            watcher.cancel()
+        await self._shutdown_speculative()
+
+    async def _pipeline_watch(self) -> None:
+        """Beside `tick`, which blocks for the whole of the run in the
+        checkout: start a speculative run when that run reaches its landing
+        gate, and garbage-collect buffers now and then."""
+        interval = max(0.05, min(self.poll_seconds, PIPELINE_WATCH_SECONDS))
+        while not self._stopping:
+            try:
+                await self.maybe_speculate()
+                await self._maybe_sweep()
+            except bd.BeadsError as exc:
+                log.debug("pipeline: bd unavailable: %s", exc)
+            except Exception:
+                log.exception("pipeline watcher failed")
+            await asyncio.sleep(interval)
+
+    async def _maybe_sweep(self) -> None:
+        now = asyncio.get_running_loop().time()
+        if self._spec is not None or now - self._last_sweep < PIPELINE_SWEEP_SECONDS:
+            return
+        self._last_sweep = now
+        await asyncio.to_thread(self._pool().sweep, live_run_ids=set())
+
+    def _note_spec_skip(self, why: str) -> None:
+        if why != self._spec_skip_logged:
+            self._spec_skip_logged = why
+            log.info("pipeline: not speculating: %s", why)
+
+    async def maybe_speculate(self) -> "pl.SpeculativeHandle | None":
+        """Start one speculative run when pipelining is on, none exists, and
+        the run in the checkout is in its landing gate. Returns its handle."""
+        head = self._speculation_head()
+        if head is None:
+            return None
+        head_bead = head["bead_id"]
+        store, repo = self.engine.store, self.engine.repo
+        with self._beads_snapshot():
+            bead = self.next_speculative(head_bead, head["run_id"])
+        if bead is None:
+            return None
+        base = WorktreeManager(repo=repo, root=self.engine.paths.worktrees).head(repo)
+        try:
+            index, path = await asyncio.to_thread(self._pool().acquire, bead.id, base)
+        except pl.BufferBusy as exc:
+            self._note_spec_skip(str(exc))
+            return None
+        except Exception:
+            log.exception("pipeline: could not prepare a buffer for %s", bead.id)
+            return None
+        if self._stopping or self._current_bead != head_bead:
+            await asyncio.to_thread(self._pool().release, index)
+            return None
+        self._spec_skip_logged = None
+        handle = pl.SpeculativeHandle(
+            bead_id=bead.id,
+            recipe=bead.recipe or self._default_recipe or "",
+            store=store,
+            head_bead_id=head_bead,
+            head_run_id=head["run_id"],
+            slot=index,
+            path=path,
+            base=base,
+        )
+        self._spec = handle
+        handle.task = asyncio.ensure_future(self._speculate(handle))
+        handle.task.add_done_callback(self._speculation_done)
+        log.info(
+            "pipeline: %s starts speculatively in %s (base %s) while %s is in its landing gate",
+            bead.id,
+            path,
+            base[:12],
+            head_bead,
+        )
+        store.events.emit(
+            pl.EVENT_PIPELINE,
+            bead=bead.id,
+            reason=f"speculative start in {path} while {head_bead} is in its landing gate",
+            action="speculate",
+            slot=index,
+            head=head_bead,
+        )
+        return handle
+
+    def _speculation_head(self) -> dict | None:
+        """The run in the checkout when a speculative run may start beside
+        it: it is in its landing gate, no speculative run exists, memory
+        allows one and no escalated bead's edits wait in the checkout."""
+        if not self.pipeline.enabled or self._stopping or self._spec is not None or self._current_bead is None:
+            return None
+        head = self.engine.store.latest_run_for_bead(self._current_bead)
+        if head is None or head["status"] != RUN_RUNNING or head.get("stage") != LANDING_GATE_STAGE:
+            return None
+        why = self._memory_short()
+        leftover = self._escalation_leftover() if why is None else None
+        if leftover is not None:
+            why = f"{leftover} escalated; its edits in the checkout go first"
+        if why is not None:
+            self._note_spec_skip(why)
+            return None
+        return head
+
+    def _memory_short(self) -> str | None:
+        """Why memory is too short for a speculative run (`--pipeline-min-available-mib`)."""
+        floor = self.pipeline.min_available_mib
+        available = pl.available_mib() if floor is not None else None
+        if available is None or available >= floor:
+            return None
+        return f"{available} MiB available, below the pipeline floor of {floor} MiB"
+
+    def next_speculative(self, head_bead: str, head_run: str) -> bd.Bead | None:
+        """The bead to run speculatively beside `head_bead`: the first ready
+        bead, in the scheduler's own order, that next_task could pick once the
+        head lands and that may run in a buffer. None while anything but the
+        head holds dispatch."""
+        from alloy import recipes
+
+        repo = self.engine.repo
+        known = set(recipes.names()) | set(
+            discover_recipes(alloy_root=self.engine.paths.shared_root, project=self.engine.repo)
+        )
+        self._resolve_default_recipe(known)
+        ready = self.engine.beads.ready(include_unassigned=self._default_recipe is not None, lane=self.lane)
+        head_unit = self._top_level_unit(head_bead)
+        changed: list[str] | None = None
+        for bead in ready:
+            if not self._may_speculate(bead, head_bead, head_unit, known):
+                continue
+            if self._dispatch_holder(bead.id, ignore_runs=frozenset({head_run})) is not None:
+                return None  # something besides the head holds dispatch
+            if self._epic_dispatch_blocked(bead.id):
+                continue
+            if self.pipeline.overlap_guard:
+                if changed is None:
+                    changed = pl.checkout_changes(repo, exclude=self.engine._own_dirs_in_repo())
+                if self._overlaps_head(bead, head_bead, changed):
+                    continue
+            return bead
+        return None
+
+    def _may_speculate(self, bead: bd.Bead, head_bead: str, head_unit: str, known: set[str]) -> bool:
+        """The per-bead half of `next_speculative`'s rules (docs/pipeline.md)."""
+        store, repo = self.engine.store, self.engine.repo
+        name = bead.recipe or self._default_recipe
+        if bead.id == head_bead or bead.manual or bead.issue_type == "epic" or name not in known:
+            return False
+        config = self._recipe(name)
+        if config is None or not config.pipeline.speculative or (config.graph or name) == SCRIPT_GRAPH:
+            return False
+        if bead.metadata.get(bd.META_KNOWN_RED):
+            return False  # its first step is a check (already_fixed)
+        latest = store.latest_run_for_bead(bead.id)
+        if latest is not None and (
+            latest["status"] not in (RUN_DONE, RUN_FAILED, RUN_CANCELLED)
+            or (latest.get("outcome_reason") or "").startswith(pl.REASON_PREFIX)
+        ):
+            return False  # unfinished run to continue, or speculation already gave it back once
+        if self._top_level_unit(bead.id) == head_unit:
+            return False  # same epic: strictly one after another
+        return not self._dispatch_policy_skips(bead) and gate_batch.holder(store, repo, bead.id) is None
+
+    def _overlaps_head(self, bead: bd.Bead, head_bead: str, changed: list[str]) -> bool:
+        """The cheap overlap guard: the bead text names a path the head changes."""
+        full = self.engine.beads.show(bead.id)
+        predicted = pl.predicted_paths(f"{full.title}\n{full.description}\n{full.acceptance_criteria}")
+        hits = pl.overlapping(predicted, changed)
+        if hits:
+            self._note_spec_skip(f"{bead.id} names files {head_bead} changes ({', '.join(hits[:3])})")
+        return bool(hits)
+
+    async def _speculate(self, handle: "pl.SpeculativeHandle"):
+        """The speculative run's task: the engine run, then the buffer's
+        release whatever happened (its work saved unless it moved into the
+        checkout), the checkout lock dropped and the record closed."""
+        try:
+            return await self.engine.run_speculative(handle)
+        finally:
+            handle.locks.close()
+            if handle.slot is not None and handle.promoted is None:
+                try:
+                    patch = self._pool().release(handle.slot)
+                    if patch:
+                        log.info("pipeline: %s's speculative work saved to %s", handle.bead_id, patch)
+                except Exception:
+                    log.exception("pipeline: could not release buffer slot-%s", handle.slot)
+            if handle.run_id:
+                record = self.engine.store.get_run(handle.run_id) or {}
+                if record.get("status") in (RUN_DONE, RUN_FAILED, RUN_CANCELLED):
+                    pl.Registry(self.engine.store).finish_run(
+                        handle.run_id, outcome=record["status"], reason=record.get("outcome_reason") or ""
+                    )
+            if self._spec is handle:
+                self._spec = None
+
+    def _speculation_done(self, task: asyncio.Future) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if isinstance(exc, EngineError):
+            log.warning("pipeline: speculative run refused: %s", exc)
+        elif exc is not None:
+            log.error("pipeline: speculative run crashed", exc_info=exc)
+
+    async def _await_spec(self, handle: "pl.SpeculativeHandle", timeout: float = 60.0) -> None:
+        if handle.task is None or handle.task.done():
+            return
+        await asyncio.wait({handle.task}, timeout=timeout)
+
+    async def _shutdown_speculative(self) -> None:
+        handle = self._spec
+        if handle is None:
+            return
+        handle.abort("scheduler shutting down; its work is saved and the bead runs again after the restart")
+        await self._await_spec(handle)
+
+    def _promotion_blocker(self, handle: "pl.SpeculativeHandle") -> tuple[str, str] | None:
+        """("abort", why) when the speculative run must give its bead back,
+        ("wait", why) while it must stay in its buffer, None when its work may
+        move into the checkout now."""
+        store, repo = self.engine.store, self.engine.repo
+        if self._stopping:
+            return "abort", "scheduler stopping; its work is saved and the bead runs again after the restart"
+        if gate_batch.holder(store, repo, handle.bead_id) is not None:
+            return "abort", "a red gate batch holds dispatch"
+        leftover = self._escalation_leftover()
+        if leftover is not None and leftover != handle.bead_id:
+            return "abort", f"{leftover} escalated and its edits in the checkout go first"
+        waited = (utcnow() - handle.started_at).total_seconds() / 3600
+        if waited > self.pipeline.slot_idle_hours:
+            return "abort", f"waited {waited:.1f} h for the checkout"
+        for run in store.active_runs(repo):
+            if run["bead_id"] != handle.bead_id:
+                return "wait", f"{run['bead_id']} has an unfinished run ({run['status']})"
+        holder = self._dispatch_holder(handle.bead_id)
+        if holder is not None:
+            return "wait", f"dispatch held by {holder[0]}: {holder[1]}"
+        if gate_batch.due(store, repo, queue_empty=False, beads=self.engine.beads):
+            return "wait", "a batch landing gate is due"
+        dirty = self.engine.primary_checkout_dirty()
+        if dirty is not None:
+            return "wait", f"{dirty}; commit, stash or remove them"
+        return None
+
+    async def _serve_speculative(self) -> bool | None:
+        """Move the speculative run into the checkout and run it there, once
+        nothing else needs the checkout. None: carry on with the ordinary
+        tick (the speculative run waits, or is gone)."""
+        handle = await self._speculation_at_boundary()
+        if handle is None or not await self._promote(handle):
+            return None
+        try:
+            await self._run_current(handle.bead_id, task=handle.task)
+        except asyncio.CancelledError:
+            if self._cancel_requested:
+                return False
+            raise
+        except RunCancelled:
+            return True
+        except EngineError as exc:
+            log.warning("%s refused: %s", handle.bead_id, exc)
+        except Exception:
+            log.exception("%s failed", handle.bead_id)
+        return True
+
+    def _speculation_alive(self, handle: "pl.SpeculativeHandle | None") -> bool:
+        if handle is None:
+            return False
+        if handle.task is None or handle.task.done():
+            if self._spec is handle:
+                self._spec = None
+            return False
+        return True
+
+    async def _speculation_at_boundary(self) -> "pl.SpeculativeHandle | None":
+        """The speculative run, parked at its transplant point, when its work
+        may move into the checkout now; None otherwise (it waits, was
+        aborted, or ended)."""
+        handle = self._spec
+        if not self._speculation_alive(handle):
+            return None
+        blocker = self._promotion_blocker(handle)
+        if blocker is None and not handle.at_boundary:
+            # Nothing else to do on this lane: let it reach its first check.
+            await handle.wait_boundary_or_done()
+            if not self._speculation_alive(handle):
+                return None
+            blocker = self._promotion_blocker(handle)
+        if blocker is not None:
+            await self._hold_or_abort(handle, *blocker)
+            return None
+        return handle if handle.at_boundary else None
+
+    async def _hold_or_abort(self, handle: "pl.SpeculativeHandle", action: str, why: str) -> None:
+        if action == "abort":
+            log.warning("pipeline: aborting the speculative run of %s: %s", handle.bead_id, why)
+            handle.abort(why)
+            await self._await_spec(handle)
+        elif why.endswith("commit, stash or remove them"):
+            self._note_hold((PRIMARY_CHECKOUT_HOLDER, why), ready_idle=max(1, self._last_ready))
+        else:
+            log.debug("pipeline: %s waits: %s", handle.bead_id, why)
+
+    async def _promotion_branch(self, handle: "pl.SpeculativeHandle") -> str | None:
+        """The branch the run lands on ("" unless its recipe batches gates),
+        with the checkout lock taken; None when it cannot be promoted now."""
+        repo = self.engine.repo
+        config = self._recipe(handle.recipe)
+        branch = ""
+        if config is not None and config.gate_batching.enabled:
+            try:
+                gate_batch.require_landing_branch(self.engine.store, repo)
+            except gate_batch.CheckoutChanged as exc:
+                handle.abort(f"the landing branch changed: {exc}")
+                await self._await_spec(handle)
+                return None
+            branch = WorktreeManager(repo=repo, root=self.engine.paths.worktrees).current_branch() or ""
+        try:
+            handle.locks.enter_context(gate_batch.checkout_lock(repo))
+        except gate_batch.CheckoutBusy as exc:
+            log.info("pipeline: %s waits: %s", handle.bead_id, exc)
+            return None
+        return branch
+
+    async def _transplant_refused(self, handle: "pl.SpeculativeHandle", patch: Path, reason: str) -> None:
+        handle.locks.close()
+        pool = self._pool()
+        if handle.slot is not None and pool.registry.slot(handle.slot) is not None:
+            pool.registry.update_slot(handle.slot, state=pl.SLOT_SPECULATIVE)
+        patch.unlink(missing_ok=True)
+        log.warning("pipeline: %s cannot move into the checkout: %s", handle.bead_id, reason)
+        handle.abort(f"could not move into the checkout: {reason}")
+        await self._await_spec(handle)
+
+    async def _promote(self, handle: "pl.SpeculativeHandle") -> bool:
+        """Transplant the buffer's work into the primary checkout and point
+        the run there (the run row's CAS'd update is the commit point). False
+        when it did not happen: refused (the run is aborted) or the checkout
+        is busy (it waits)."""
+        engine, store, repo = self.engine, self.engine.store, self.engine.repo
+        branch = await self._promotion_branch(handle)
+        if branch is None:
+            return False
+        pool = self._pool()
+        patch = pl.transplant_patch(engine.paths.root, handle.run_id or "unknown")
+
+        def mark() -> None:
+            pool.registry.update_slot(handle.slot, state=pl.SLOT_TRANSPLANTING)
+
+        result = await asyncio.to_thread(
+            pl.transplant, repo, handle.path, handle.base, patch, before_apply=mark, exclude=engine._own_dirs_in_repo()
+        )
+        if result.ok:
+            worktree = Worktree(handle.bead_id, repo, branch, result.base)
+            moved = store.update_run(
+                handle.run_id,
+                bead_id=handle.bead_id,
+                outbox=[("metadata", {"values": {bd.META_WORKTREE: str(repo), bd.META_BRANCH: branch}})],
+                worktree=str(repo),
+                branch=branch,
+                base_commit=result.base,
+                expect={"status": RUN_RUNNING, "pid": os.getpid()},
+            )
+            if not moved:
+                if result.files and not pl.undo_transplant(repo, patch):
+                    log.error("pipeline: could not undo the transplant of %s in %s", handle.bead_id, repo)
+                result = pl.TransplantResult(False, "its run row moved on (cancelled or taken over)")
+        if not result.ok:
+            await self._transplant_refused(handle, patch, result.reason)
+            return False
+        # Committed: the run belongs to the checkout now.
+        pool.registry.update_run(handle.run_id, promoted_at=utcnow().isoformat(), promoted_base=result.base)
+        patch.unlink(missing_ok=True)
+        try:
+            pool.release(handle.slot, save=False)
+        except Exception:
+            log.exception("pipeline: could not release buffer slot-%s after the transplant", handle.slot)
+        deliver_pending(store, engine.beads, bead_id=handle.bead_id)
+        handle.promote(worktree, engine.in_place_note())
+        if self._spec is handle:
+            self._spec = None
+        log.info(
+            "pipeline: %s moved into the checkout on %s (%d file(s)); it continues in place",
+            handle.bead_id,
+            result.base[:12],
+            len(result.files),
+        )
+        store.events.emit(
+            pl.EVENT_PIPELINE,
+            bead=handle.bead_id,
+            run=handle.run_id,
+            reason=f"moved into the checkout on {result.base[:12]} ({len(result.files)} file(s))",
+            action="promoted",
+            files=result.files[:50],
+        )
+        return True
 
     # -- process control --------------------------------------------------
 
@@ -1337,6 +1824,8 @@ class Scheduler:
         """First call: finish the current task, then exit. Second call (or
         `now`): cancel the current task -- its harness dies with it and the
         run stays resumable -- and exit."""
+        if self._spec is not None:
+            self._spec.abort("scheduler stopping; its work is saved and the bead runs again after the restart")
         if (self._stopping or now) and self._current is not None and not self._current.done():
             log.info("stop requested twice; cancelling the current run")
             self._cancel_requested = True
@@ -1350,7 +1839,14 @@ class Scheduler:
 
         `_run_current` books the run cancelled once its task has unwound (the
         harness dies with the task). False when this scheduler is not running
-        that bead right now."""
+        that bead right now. A speculative run is aborted the same way (its
+        bead goes back to ready, its work saved under `<root>/parked/`)."""
+        spec = self._spec
+        if spec is not None and spec.bead_id == bead_id and spec.task is not None and not spec.task.done():
+            log.info("%s: cancel requested; aborting the speculative run only", bead_id)
+            spec.operator_cancel = True
+            spec.abort("cancelled by operator (`alloy cancel`)")
+            return True
         if self._current is None or self._current.done() or self._current_bead != bead_id:
             return False
         log.info("%s: cancel requested; stopping this run only", bead_id)
@@ -1470,6 +1966,8 @@ class Scheduler:
             "lane": self.lane,
             "repo": str(self.engine.repo),
         }
+        if self.pipeline.enabled:
+            payload["pipeline_depth"] = self.pipeline.depth
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     def _finish_session(self) -> None:
@@ -1660,6 +2158,8 @@ def spawn_detached(
     recipe: str | None = None,
     why: str | None = None,
     lane: str | None = None,
+    pipeline_depth: int = 1,
+    pipeline_min_available_mib: int | None = None,
 ) -> int:
     """Start `alloy start --foreground` as a background process.
 
@@ -1687,6 +2187,10 @@ def spawn_detached(
         argv += ["--why", why]
     if lane:
         argv += ["--lane", lane]
+    if pipeline_depth != 1:
+        argv += ["--pipeline-depth", str(pipeline_depth)]
+    if pipeline_min_available_mib is not None:
+        argv += ["--pipeline-min-available-mib", str(pipeline_min_available_mib)]
     if root:
         argv += ["--root", str(root)]
     if log_file is not None:

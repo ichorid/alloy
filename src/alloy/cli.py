@@ -79,6 +79,7 @@ from alloy.monitor.render import (
     once_table,
 )
 from alloy.paths import AlloyPaths
+from alloy.pipeline import PipelineSettings
 from alloy.recipe_commands import _probe_tiers as _probe_tiers
 from alloy.recipe_commands import recipes_command_impl as recipes_command_impl
 from alloy.runners import BUILTIN, RunnerRegistry
@@ -513,6 +514,21 @@ def start(
         help="Serve only beads labelled lane:<name>; 'main' (the default) serves beads without a lane label. "
         "Default: $ALLOY_LANE, else the lane this --root last ran with, else main",
     ),
+    pipeline_depth: int = typer.Option(
+        1,
+        "--pipeline-depth",
+        envvar="ALLOY_PIPELINE_DEPTH",
+        min=1,
+        max=2,
+        help="1: one run at a time (default). 2: while a run is in its landing gate, start the next bead's "
+        "agent work in one pipeline buffer worktree (docs/pipeline.md)",
+    ),
+    pipeline_min_available_mib: Optional[int] = typer.Option(
+        None,
+        "--pipeline-min-available-mib",
+        envvar="ALLOY_PIPELINE_MIN_AVAILABLE_MIB",
+        help="With --pipeline-depth 2: start no speculative run while MemAvailable is below this many MiB",
+    ),
 ) -> None:
     """Start the scheduler: poll for ready beads and run them one at a time."""
     engine = _engine(repo, root)
@@ -541,6 +557,8 @@ def start(
             log_file=engine.paths.scheduler_log,
             why=why,
             lane=lane,
+            pipeline_depth=pipeline_depth,
+            pipeline_min_available_mib=pipeline_min_available_mib,
         )
         console.print(f"scheduler started (pid {pid}, lane {lane}); log: {engine.paths.scheduler_log}")
         return
@@ -553,6 +571,7 @@ def start(
         held_idle_minutes=held_idle_minutes,
         start_reason=why,
         lane=lane,
+        pipeline=PipelineSettings(depth=pipeline_depth, min_available_mib=pipeline_min_available_mib),
     )
     try:
         asyncio.run(scheduler.serve())

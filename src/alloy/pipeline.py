@@ -1,0 +1,1024 @@
+"""Pipelined dispatch: one speculative run beside the run that is landing.
+
+Off by default (`alloy start --pipeline-depth 2` turns it on; docs/pipeline.md).
+While the head run -- the one working in the primary checkout -- sits in its
+landing gate, the scheduler starts the next ready bead in a *buffer*: a
+detached `git worktree` under `<root>/pipeline/slot-N`. The speculative run
+does only what needs no check: agent roles (refine, context, estimate, tests;
+on fast-track the implementer). The first check it would run -- any check at
+all -- is its transplant point: it waits there until the head has finished
+and the primary checkout is clean, then its work moves into the primary
+checkout as uncommitted changes (`transplant`) and the run carries on in place,
+exactly like a run that started there. A transplant that cannot be done
+cleanly gives the bead back (`book_abort`) instead of landing a stale tree.
+
+What this module owns:
+
+- `Registry`: the durable record (two tables in alloy.db, created on first
+  write only) of every buffer (`pipeline_slots`) and every speculative run
+  (`pipeline_runs`).
+- `Buffers`: the bounded pool of buffer worktrees -- at most `depth - 1`,
+  reused like double buffering, reset between beads, removed when oversized,
+  idle too long, beyond the depth, or not registered (`sweep`).
+- `transplant` / `undo_transplant`: buffer work -> primary checkout.
+- `recover`: crash recovery, run at every scheduler start whatever the depth.
+- `SpeculativeHandle`: the scheduler's side of one speculative run; its
+  `before_check` is the transplant point `RunContext.run_check` awaits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+from alloy.models import utcnow
+from alloy.worktree import FINGERPRINT_EXCLUDES, Worktree, WorktreeManager, junk_pathspecs
+
+log = logging.getLogger("alloy.pipeline")
+
+MAX_DEPTH = 2
+"""Pipeline depth 1 is today's one-run-at-a-time scheduler; 2 adds one
+speculative buffer. Deeper pipelines are refused: every extra run multiplies
+worktrees, RAM and transplant conflicts for little more overlap."""
+
+BUFFER_DIR = "pipeline"
+STAGE_WAIT = "pipeline-wait"
+"""`runs.stage` of a speculative run parked at its transplant point."""
+REASON_PREFIX = "pipeline: "
+"""Every outcome reason the pipeline books starts with this."""
+ROLE_SPECULATIVE = "speculative"
+
+SLOT_IDLE = "idle"
+SLOT_SPECULATIVE = "speculative"
+SLOT_TRANSPLANTING = "transplanting"
+
+STATE_STARTING = "starting"
+STATE_RUNNING = "running"
+STATE_WAITING = "waiting"
+STATE_PROMOTED = "promoted"
+STATE_ABORTED = "aborted"
+
+EVENT_PIPELINE = "pipeline"
+"""Informational attention-feed record of a pipeline action (`action`:
+speculate, promoted, aborted, buffer-created, buffer-removed, recovered)."""
+
+GIT_TIMEOUT_S = 300
+
+
+class BufferBusy(RuntimeError):
+    """Every buffer the depth allows is in use."""
+
+
+@dataclass(frozen=True)
+class PipelineSettings:
+    depth: int = 1
+    min_available_mib: int | None = None
+    """Start no speculative run while MemAvailable is below this (None: no guard)."""
+    slot_max_mib: int | None = 16384
+    """A released buffer larger than this is removed (recreated on next use)."""
+    slot_idle_hours: float = 12.0
+    """An idle buffer unused this long is removed by the sweep."""
+    overlap_guard: bool = True
+    """Skip a candidate whose bead text names a path the head run changes."""
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.depth <= MAX_DEPTH:
+            raise ValueError(f"pipeline depth must be 1..{MAX_DEPTH}, got {self.depth}")
+
+    @property
+    def enabled(self) -> bool:
+        return self.depth >= 2
+
+    @property
+    def slots(self) -> int:
+        return self.depth - 1
+
+
+def buffer_dir(root: Path) -> Path:
+    return Path(root) / BUFFER_DIR
+
+
+def is_buffer_path(root: Path, path: str | Path | None) -> bool:
+    """True for a path inside `<root>/pipeline/` (a buffer, never the checkout)."""
+    if not path:
+        return False
+    try:
+        Path(path).resolve().relative_to(buffer_dir(root).resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def transplant_patch(root: Path, run_id: str) -> Path:
+    """Where a transplant's patch is kept until the run lands (crash undo)."""
+    return buffer_dir(root) / f"transplant-{run_id}.patch"
+
+
+# -- git helpers ----------------------------------------------------------------
+
+
+def _git(
+    args: list[str], cwd: Path, *, check: bool = False, read_only: bool = False
+) -> subprocess.CompletedProcess[str]:
+    prefix = ["git", "--no-optional-locks"] if read_only else ["git"]
+    proc = subprocess.run([*prefix, *args], cwd=str(cwd), capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()[:300]}")
+    return proc
+
+
+def _own_excludes(exclude: Iterable[str] = ()) -> list[str]:
+    return [
+        *junk_pathspecs(FINGERPRINT_EXCLUDES),
+        ":(exclude,glob)**/.beads.gate.lock*",
+        *(f":(exclude,literal){d}" for d in exclude),
+    ]
+
+
+def _lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def checkout_changes(repo: Path, *, exclude: Iterable[str] = ()) -> list[str]:
+    """Every path changed in `repo` against HEAD: tracked edits and deletions
+    plus untracked, not-ignored files, Alloy's own state left out. Read-only:
+    it never writes the index (the head run may be using it)."""
+    excludes = _own_excludes(exclude)
+    tracked = _git(["diff", "--name-only", "--no-renames", "HEAD", "--", ".", *excludes], repo, read_only=True)
+    untracked = _git(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes], repo, read_only=True)
+    names = set(_lines(tracked.stdout)) | {name for name in untracked.stdout.split("\0") if name}
+    return sorted(names)
+
+
+def _common_dir(path: Path) -> Path | None:
+    proc = _git(["rev-parse", "--path-format=absolute", "--git-common-dir"], path, read_only=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _is_ancestor(repo: Path, commit: str, of: str) -> bool:
+    return _git(["merge-base", "--is-ancestor", commit, of], repo, read_only=True).returncode == 0
+
+
+def _dir_mib(path: Path) -> int | None:
+    try:
+        proc = subprocess.run(["du", "-sm", str(path)], capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+# -- the durable record -----------------------------------------------------------
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS pipeline_slots (
+        slot INTEGER PRIMARY KEY,
+        path TEXT NOT NULL,
+        state TEXT NOT NULL,
+        role TEXT,
+        bead_id TEXT,
+        run_id TEXT,
+        base_commit TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_used_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS pipeline_runs (
+        run_id TEXT PRIMARY KEY,
+        bead_id TEXT NOT NULL,
+        slot INTEGER,
+        head_run_id TEXT,
+        head_bead_id TEXT,
+        base_commit TEXT,
+        started_at TEXT NOT NULL,
+        waiting_since TEXT,
+        wait_s REAL NOT NULL DEFAULT 0,
+        sessions_json TEXT NOT NULL DEFAULT '[]',
+        promoted_at TEXT,
+        promoted_base TEXT,
+        ended_at TEXT,
+        outcome TEXT,
+        reason TEXT
+    )""",
+)
+_TABLES = ("pipeline_slots", "pipeline_runs")
+
+
+@dataclass
+class Registry:
+    """Every buffer worktree and every speculative run, in alloy.db. Reads
+    never create the tables: a root that never pipelined keeps its database
+    exactly as it was."""
+
+    store: Any
+
+    @contextlib.contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self.store.connect() as conn:
+            for statement in _SCHEMA:
+                conn.execute(statement)
+            yield conn
+
+    def exists(self) -> bool:
+        with self.store.connect() as conn:
+            marks = ",".join("?" for _ in _TABLES)
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ({marks})", _TABLES
+            ).fetchone()
+        return bool(row and row[0] == len(_TABLES))
+
+    def _read(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        if not self.exists():
+            return []
+        with self.store.connect() as conn:
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    # -- slots
+
+    def slots(self) -> list[dict[str, Any]]:
+        return self._read("SELECT * FROM pipeline_slots ORDER BY slot")
+
+    def slot(self, index: int) -> dict[str, Any] | None:
+        rows = self._read("SELECT * FROM pipeline_slots WHERE slot = ?", (index,))
+        return rows[0] if rows else None
+
+    def slot_of_run(self, run_id: str) -> dict[str, Any] | None:
+        rows = self._read("SELECT * FROM pipeline_slots WHERE run_id = ?", (run_id,))
+        return rows[0] if rows else None
+
+    def reserve(self, *, slots: int, bead_id: str, path_for: Callable[[int], Path]) -> int:
+        """Book the lowest free slot for `bead_id`; BufferBusy when `slots`
+        buffers are already in use. One transaction: two callers can never
+        both get the last slot."""
+        now = utcnow().isoformat()
+        with self._write() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = {row["slot"]: dict(row) for row in conn.execute("SELECT * FROM pipeline_slots").fetchall()}
+            busy = [row for row in rows.values() if row["state"] != SLOT_IDLE]
+            if len(busy) >= slots:
+                raise BufferBusy(
+                    f"all {slots} pipeline buffer(s) in use: "
+                    + ", ".join(f"slot-{row['slot']} ({row['bead_id']})" for row in busy)
+                )
+            index = next(i for i in range(1, slots + 1) if i not in rows or rows[i]["state"] == SLOT_IDLE)
+            path = str(path_for(index))
+            if index in rows:
+                conn.execute(
+                    "UPDATE pipeline_slots SET path = ?, state = ?, role = ?, bead_id = ?, run_id = NULL, "
+                    "updated_at = ? WHERE slot = ?",
+                    (path, SLOT_SPECULATIVE, ROLE_SPECULATIVE, bead_id, now, index),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO pipeline_slots (slot, path, state, role, bead_id, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (index, path, SLOT_SPECULATIVE, ROLE_SPECULATIVE, bead_id, now, now),
+                )
+        return index
+
+    def update_slot(self, index: int, **fields: Any) -> None:
+        fields["updated_at"] = utcnow().isoformat()
+        columns = ", ".join(f"{key} = ?" for key in fields)
+        with self._write() as conn:
+            conn.execute(f"UPDATE pipeline_slots SET {columns} WHERE slot = ?", (*fields.values(), index))
+
+    def drop_slot(self, index: int) -> None:
+        if not self.exists():
+            return
+        with self._write() as conn:
+            conn.execute("DELETE FROM pipeline_slots WHERE slot = ?", (index,))
+
+    # -- speculative runs
+
+    def start_run(self, run_id: str, *, bead_id: str, slot: int | None, head_run_id, head_bead_id, base: str) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO pipeline_runs (run_id, bead_id, slot, head_run_id, head_bead_id, "
+                "base_commit, started_at) VALUES (?,?,?,?,?,?,?)",
+                (run_id, bead_id, slot, head_run_id, head_bead_id, base, utcnow().isoformat()),
+            )
+
+    def run(self, run_id: str) -> dict[str, Any] | None:
+        rows = self._read("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,))
+        return rows[0] if rows else None
+
+    def runs(self, since: str | None = None) -> list[dict[str, Any]]:
+        if since:
+            return self._read("SELECT * FROM pipeline_runs WHERE started_at >= ? ORDER BY started_at", (since,))
+        return self._read("SELECT * FROM pipeline_runs ORDER BY started_at")
+
+    def update_run(self, run_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        columns = ", ".join(f"{key} = ?" for key in fields)
+        with self._write() as conn:
+            conn.execute(f"UPDATE pipeline_runs SET {columns} WHERE run_id = ?", (*fields.values(), run_id))
+
+    def end_wait(self, run_id: str) -> None:
+        """Bank the time since `waiting_since` into `wait_s`."""
+        row = self.run(run_id)
+        if not row or not row.get("waiting_since"):
+            return
+        try:
+            since = datetime.fromisoformat(row["waiting_since"])
+        except ValueError:
+            since = utcnow()
+        waited = max(0.0, (utcnow() - since).total_seconds())
+        self.update_run(run_id, waiting_since=None, wait_s=float(row.get("wait_s") or 0) + waited)
+
+    def add_session(self, run_id: str, session_id: str) -> None:
+        row = self.run(run_id)
+        if row is None:
+            return
+        sessions = set(json.loads(row.get("sessions_json") or "[]"))
+        if session_id in sessions:
+            return
+        sessions.add(session_id)
+        self.update_run(run_id, sessions_json=json.dumps(sorted(sessions)))
+
+    def sessions(self, run_id: str) -> frozenset[str]:
+        row = self.run(run_id)
+        if row is None:
+            return frozenset()
+        try:
+            return frozenset(json.loads(row.get("sessions_json") or "[]"))
+        except ValueError:
+            return frozenset()
+
+    def finish_run(self, run_id: str, *, outcome: str, reason: str = "") -> None:
+        row = self.run(run_id)
+        if row is None or row.get("ended_at"):
+            return
+        if row.get("waiting_since"):
+            self.end_wait(run_id)
+        self.update_run(run_id, ended_at=utcnow().isoformat(), outcome=outcome, reason=reason)
+
+
+# -- buffers --------------------------------------------------------------------
+
+
+@dataclass
+class Buffers:
+    """The bounded pool of speculative worktrees under `<root>/pipeline/`."""
+
+    repo: Path
+    root: Path
+    store: Any
+    settings: PipelineSettings = field(default_factory=PipelineSettings)
+
+    def __post_init__(self) -> None:
+        self.repo = Path(self.repo).resolve()
+        self.root = Path(self.root).resolve()
+        self.registry = Registry(self.store)
+
+    @property
+    def dir(self) -> Path:
+        return buffer_dir(self.root)
+
+    def path_for(self, index: int) -> Path:
+        return self.dir / f"slot-{index}"
+
+    def _emit(self, action: str, reason: str, *, bead: str = "-", run: str | None = None, **extra: Any) -> None:
+        try:
+            self.store.events.emit(EVENT_PIPELINE, bead=bead, run=run, reason=reason, action=action, **extra)
+        except Exception:
+            log.warning("could not record pipeline event %s", action, exc_info=True)
+
+    # -- acquire / release
+
+    def acquire(self, bead_id: str, base: str) -> tuple[int, Path]:
+        """A clean buffer detached at `base`, booked for `bead_id`."""
+        index = self.registry.reserve(slots=self.settings.slots, bead_id=bead_id, path_for=self.path_for)
+        path = self.path_for(index)
+        try:
+            created = self._prepare(path, base)
+        except Exception:
+            log.exception("pipeline buffer %s could not be prepared; removing it", path)
+            self.remove(index, "could not be prepared")
+            raise
+        now = utcnow().isoformat()
+        self.registry.update_slot(index, base_commit=base, last_used_at=now)
+        if created:
+            self._emit("buffer-created", f"created pipeline buffer {path} at {base[:12]}", bead=bead_id, slot=index)
+        return index, path
+
+    def bind(self, index: int, run_id: str) -> None:
+        self.registry.update_slot(index, run_id=run_id)
+
+    def _valid(self, path: Path) -> bool:
+        if not (path / ".git").exists():
+            return False
+        return _common_dir(path) == _common_dir(self.repo)
+
+    def _prepare(self, path: Path, base: str) -> bool:
+        """Create the worktree, or reset an existing one, at `base`. True when created."""
+        if self._valid(path):
+            if self._reset(path, base):
+                return False
+            log.warning("pipeline buffer %s did not reset cleanly; recreating it", path)
+        self._remove_worktree(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _git(["worktree", "add", "--detach", "--force", str(path), base], self.repo, check=True)
+        log.info("pipeline: created buffer %s at %s", path, base[:12])
+        return True
+
+    def _reset(self, path: Path, base: str) -> bool:
+        """Back to a clean detached `base`; ignored build output is kept (the
+        double-buffering point: the next bead reuses the warm caches)."""
+        steps = (
+            ["checkout", "-q", "--detach", "--force", base],
+            ["clean", "-fdq"],
+            ["reset", "-q", "--hard"],
+        )
+        for args in steps:
+            if _git(args, path).returncode != 0:
+                return False
+        head = _git(["rev-parse", "HEAD"], path).stdout.strip()
+        return head == base and not _git(["status", "--porcelain"], path).stdout.strip()
+
+    def release(self, index: int, *, save: bool = True) -> str | None:
+        """Save the buffer's uncommitted work as a patch under `<root>/parked/`
+        (None when there was none, or `save` is off because the work already
+        moved into the checkout), reset it clean and mark it idle -- or
+        remove it when it outgrew `slot_max_mib`."""
+        row = self.registry.slot(index)
+        path = Path(row["path"]) if row else self.path_for(index)
+        patch: str | None = None
+        if self._valid(path):
+            if save:
+                patch = self._save(path, (row or {}).get("bead_id") or "unknown")
+            head = _git(["rev-parse", "HEAD"], path).stdout.strip()
+            if not head or not self._reset(path, head):
+                self.remove(index, "did not reset cleanly")
+                return patch
+        else:
+            self.remove(index, "not a worktree of this repository")
+            return patch
+        size = _dir_mib(path) if self.settings.slot_max_mib is not None else None
+        if size is not None and size > self.settings.slot_max_mib:
+            self.remove(index, f"{size} MiB is over the {self.settings.slot_max_mib} MiB cap")
+            return patch
+        self.registry.update_slot(index, state=SLOT_IDLE, bead_id=None, run_id=None, last_used_at=utcnow().isoformat())
+        return patch
+
+    def _save(self, path: Path, bead_id: str) -> str | None:
+        target = self.root / "parked" / f"{bead_id}-pipeline-{time.strftime('%Y%m%dT%H%M%S')}.patch"
+        try:
+            size = WorktreeManager(repo=path, root=self.root).save_patch(path, target)
+        except Exception:
+            log.warning("could not save the work in %s", path, exc_info=True)
+            return None
+        if size == 0:
+            target.unlink(missing_ok=True)
+            return None
+        log.info("pipeline: saved the work of %s in %s to %s (%d bytes)", bead_id, path, target, size)
+        return str(target)
+
+    # -- removal
+
+    def remove(self, index: int, why: str) -> None:
+        row = self.registry.slot(index)
+        path = Path(row["path"]) if row else self.path_for(index)
+        self._remove_worktree(path)
+        self.registry.drop_slot(index)
+        log.info("pipeline: removed buffer %s (%s)", path, why)
+        self._emit("buffer-removed", f"removed pipeline buffer {path}: {why}", slot=index)
+
+    def _remove_worktree(self, path: Path) -> None:
+        if not is_buffer_path(self.root, path) or path.resolve() == self.dir.resolve():
+            # Never delete anything outside <root>/pipeline/ (or the directory itself).
+            raise RuntimeError(f"refusing to remove {path}: not a pipeline buffer")
+        if path.exists() or path.is_symlink():
+            _git(["worktree", "remove", "--force", "--force", str(path)], self.repo)
+        if path.exists() or path.is_symlink():
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        _git(["worktree", "prune"], self.repo)
+
+    def git_worktrees(self) -> list[Path]:
+        """`git worktree list` entries inside `<root>/pipeline/`."""
+        proc = _git(["worktree", "list", "--porcelain"], self.repo, read_only=True)
+        paths = [Path(line.split(" ", 1)[1]) for line in proc.stdout.splitlines() if line.startswith("worktree ")]
+        return [path for path in paths if is_buffer_path(self.root, path)]
+
+    # -- garbage collection
+
+    def sweep(self, *, live_run_ids: set[str] | frozenset[str], now: datetime | None = None) -> list[str]:
+        """Bring `<root>/pipeline/` back to what the registry and the depth
+        allow. A buffer whose run is live is never touched. Returns what it did."""
+        if not self.registry.exists() and not self.dir.exists():
+            return []
+        now = now or utcnow()
+        actions: list[str] = []
+        for row in self.registry.slots():
+            if not (row.get("run_id") and row["run_id"] in live_run_ids):
+                actions += self._sweep_slot(row, now)
+        registered = {Path(row["path"]).resolve() for row in self.registry.slots()}
+        actions += self._sweep_strays(registered, live_run_ids)
+        _git(["worktree", "prune"], self.repo)
+        if not self.settings.enabled and self.dir.exists() and not any(self.dir.iterdir()):
+            self.dir.rmdir()
+        return actions
+
+    def _sweep_slot(self, row: dict[str, Any], now: datetime) -> list[str]:
+        """One registered buffer whose run is not live."""
+        index, path = row["slot"], Path(row["path"])
+        actions: list[str] = []
+        if row["state"] != SLOT_IDLE:
+            # A run that ended without releasing its buffer: keep its work.
+            patch = self.release(index)
+            actions.append(f"released slot-{index} of {row.get('bead_id')}" + (f" (work in {patch})" if patch else ""))
+            if self.registry.slot(index) is None:
+                return actions
+            row = self.registry.slot(index) or row
+        why = None
+        if index > self.settings.slots:
+            why = f"beyond pipeline depth {self.settings.depth}"
+        elif not self._valid(path):
+            why = "missing or broken"
+        elif _older(
+            row.get("last_used_at") or row.get("updated_at"), now, timedelta(hours=self.settings.slot_idle_hours)
+        ):
+            why = f"idle for over {self.settings.slot_idle_hours:g} h"
+        if why is not None:
+            self.remove(index, why)
+            actions.append(f"removed slot-{index}: {why}")
+        return actions
+
+    def _sweep_strays(self, registered: set[Path], live_run_ids: set[str] | frozenset[str]) -> list[str]:
+        """Directories under `<root>/pipeline/` and git worktrees there that
+        the registry does not know, and transplant patches of dead runs."""
+        actions: list[str] = []
+        for child in sorted(self.dir.iterdir()) if self.dir.exists() else []:
+            if child.is_file() and child.name.startswith("transplant-") and child.suffix == ".patch":
+                if child.name[len("transplant-") : -len(".patch")] not in live_run_ids:
+                    child.unlink(missing_ok=True)
+                continue
+            if child.resolve() in registered:
+                continue
+            self._remove_worktree(child)
+            log.warning("pipeline: removed unregistered %s", child)
+            self._emit("buffer-removed", f"removed unregistered {child}")
+            actions.append(f"removed unregistered {child.name}")
+        for path in self.git_worktrees():
+            if path.resolve() not in registered:
+                self._remove_worktree(path)
+                actions.append(f"removed unregistered worktree {path}")
+        return actions
+
+
+def _older(stamp: str | None, now: datetime, age: timedelta) -> bool:
+    if not stamp:
+        return True
+    try:
+        then = datetime.fromisoformat(stamp)
+    except ValueError:
+        return True
+    return now - then >= age
+
+
+# -- transplant ------------------------------------------------------------------
+
+
+@dataclass
+class TransplantResult:
+    ok: bool
+    reason: str = ""
+    base: str = ""
+    files: list[str] = field(default_factory=list)
+    patch: Path | None = None
+
+
+def transplant(
+    repo: Path,
+    buffer: Path,
+    base: str,
+    patch_path: Path,
+    *,
+    before_apply: Callable[[], None] | None = None,
+    exclude: Iterable[str] = (),
+) -> TransplantResult:
+    """Apply everything the buffer changed since `base` to the primary
+    checkout `repo` as uncommitted changes, on whatever HEAD it has now.
+
+    Refuses (and leaves `repo` untouched) when the checkout is not clean,
+    when `base` is no longer an ancestor of HEAD, when a commit since `base`
+    touched a file the buffer changed (the stricter of the two possible
+    rules: even a clean textual merge is refused), or when the patch does not
+    apply. `before_apply` runs right before the checkout is touched (the
+    caller records the durable 'transplanting' mark there)."""
+    repo, buffer = Path(repo), Path(buffer)
+    exclude = tuple(exclude)
+    dirty = checkout_changes(repo, exclude=exclude)
+    if dirty:
+        return TransplantResult(False, f"the primary checkout is not clean ({', '.join(dirty[:5])})")
+    head = _git(["rev-parse", "HEAD"], repo).stdout.strip()
+    if base != head and not _is_ancestor(repo, base, head):
+        return TransplantResult(False, f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}")
+    snapshot = _snapshot(buffer, base, exclude)
+    if isinstance(snapshot, TransplantResult):
+        return snapshot
+    tree_id, mine = snapshot
+    if not mine:
+        return TransplantResult(True, "nothing to transplant", base=head)
+    moved = (
+        set(_lines(_git(["diff", "--name-only", "--no-renames", base, head], repo).stdout)) if base != head else set()
+    )
+    overlap = sorted(set(mine) & moved)
+    if overlap:
+        why = f"commits since its base {base[:12]} changed files this bead also changed: {', '.join(overlap[:10])}"
+        return TransplantResult(False, why, base=head)
+    refused = _write_patch(repo, buffer, base, tree_id, patch_path)
+    if refused is not None:
+        return TransplantResult(False, refused, base=head)
+    if before_apply is not None:
+        before_apply()
+    applied = _git(["apply", "--binary", str(patch_path)], repo)
+    if applied.returncode != 0:
+        # `git apply` is all-or-nothing: a failure left the checkout as it was.
+        return TransplantResult(False, f"applying the buffer's patch failed: {applied.stderr.strip()[:300]}", base=head)
+    now = checkout_changes(repo, exclude=exclude)
+    if set(now) != set(mine):
+        undo_transplant(repo, patch_path)
+        unexpected = sorted(set(now) ^ set(mine))[:10]
+        return TransplantResult(False, f"after the transplant the checkout changed {unexpected} unexpectedly; undone")
+    return TransplantResult(True, base=head, files=sorted(mine), patch=patch_path)
+
+
+def _snapshot(buffer: Path, base: str, exclude: tuple[str, ...]) -> tuple[str, list[str]] | TransplantResult:
+    """Stage the buffer's work in its own index and write it as a tree (no
+    commit, no ref): (tree id, paths changed since `base`)."""
+    if _git(["add", "-A", "--", ".", *_own_excludes(exclude)], buffer).returncode != 0:
+        return TransplantResult(False, f"could not stage the buffer's work in {buffer}")
+    tree = _git(["write-tree"], buffer)
+    if tree.returncode != 0:
+        return TransplantResult(False, f"could not snapshot the buffer: {tree.stderr.strip()[:200]}")
+    tree_id = tree.stdout.strip()
+    return tree_id, _lines(_git(["diff", "--name-only", "--no-renames", base, tree_id], buffer).stdout)
+
+
+def _write_patch(repo: Path, buffer: Path, base: str, tree_id: str, patch_path: Path) -> str | None:
+    """Write the buffer's binary patch and check it applies to `repo`; why not, or None."""
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "--full-index", "--no-renames", base, tree_id],
+        cwd=str(buffer),
+        capture_output=True,
+        timeout=GIT_TIMEOUT_S,
+    )
+    if diff.returncode != 0:
+        return f"could not diff the buffer: {diff.stderr.decode(errors='replace')[:200]}"
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    patch_path.write_bytes(diff.stdout)
+    check = _git(["apply", "--check", "--binary", str(patch_path)], repo)
+    if check.returncode != 0:
+        return f"the buffer's patch does not apply: {check.stderr.strip()[:300]}"
+    return None
+
+
+def undo_transplant(repo: Path, patch_path: Path) -> bool:
+    """Reverse a transplant's patch in `repo`; True when the checkout is back."""
+    if not Path(patch_path).is_file():
+        return False
+    if _git(["apply", "-R", "--check", "--binary", str(patch_path)], repo).returncode != 0:
+        return False
+    return _git(["apply", "-R", "--binary", str(patch_path)], repo).returncode == 0
+
+
+# -- bookkeeping ------------------------------------------------------------------
+
+
+def book_abort(engine: Any, run_id: str, bead_id: str, reason: str, *, expect: dict[str, Any] | None) -> bool:
+    """Book a speculative run cancelled and hand its bead back (`ready`,
+    unless a human moved it meanwhile): the bead runs again in place later.
+    `expect` is the (status, pid) CAS of `Store.update_run`."""
+    from alloy import beads as bd
+    from alloy.models import Outcome
+    from alloy.outbox import deliver_pending
+    from alloy.procs import pid_alive, terminate_group
+    from alloy.store import RUN_CANCELLED
+
+    store = engine.store
+    for call in store.active_calls(run_id):
+        harness_pid = call.get("pid")
+        if harness_pid and pid_alive(harness_pid):
+            terminate_group(int(harness_pid), grace_s=5.0)
+        store.discard_call(call["call_id"])
+    reason = reason if reason.startswith(REASON_PREFIX) else REASON_PREFIX + reason
+    booked = store.finish_run(
+        run_id,
+        status=RUN_CANCELLED,
+        outcome=Outcome.CANCELLED.value,
+        reason=reason,
+        bead_id=bead_id,
+        outbox=[
+            ("status", {"status": bd.STATUS_READY, "if_status_in": [bd.STATUS_IMPLEMENTING, bd.STATUS_WAITING_HUMAN]}),
+            ("note", {"text": f"alloy: {reason}"}),
+        ],
+        expect=expect,
+    )
+    if booked:
+        try:
+            deliver_pending(store, engine.beads, bead_id=bead_id)
+        except Exception:
+            log.warning("%s: bd delivery after the pipeline abort failed; the outbox retries", bead_id, exc_info=True)
+        log.warning("%s: run %s %s", bead_id, run_id, reason)
+    Registry(store).finish_run(run_id, outcome=STATE_ABORTED, reason=reason)
+    return booked
+
+
+def recover(engine: Any, settings: PipelineSettings, *, live_run_ids: Iterable[str] = ()) -> list[str]:
+    """Crash recovery and garbage collection, whatever the depth: a
+    speculative run whose process is gone and that never moved into the
+    checkout is booked cancelled (bead back to ready, work saved under
+    `<root>/parked/`), a half-done transplant is undone, and then `sweep`.
+    A promoted run (its row names the primary checkout) is left to the
+    ordinary orphan adoption. A root that never pipelined is not touched."""
+    buffers = Buffers(repo=engine.repo, root=engine.paths.root, store=engine.store, settings=settings)
+    live = set(live_run_ids)
+    if not buffers.registry.exists() and not buffers.dir.exists():
+        return []
+    actions: list[str] = []
+    for run_id in sorted(_recovery_candidates(engine, buffers.registry) - live):
+        actions += _recover_run(engine, buffers, run_id)
+    actions += buffers.sweep(live_run_ids=live)
+    for action in actions:
+        log.info("pipeline recovery: %s", action)
+    return actions
+
+
+def _recovery_candidates(engine: Any, registry: Registry) -> set[str]:
+    """Every run a buffer, an open speculative record or a run row ties to a buffer."""
+    ids = {row["run_id"] for row in registry.slots() if row.get("run_id")}
+    ids |= {row["run_id"] for row in registry.runs() if not row.get("ended_at")}
+    ids |= {r["run_id"] for r in engine.store.active_runs() if is_buffer_path(engine.paths.root, r.get("worktree"))}
+    return ids
+
+
+def _recover_run(engine: Any, buffers: Buffers, run_id: str) -> list[str]:
+    from alloy.procs import pid_alive
+    from alloy.store import RUN_CLAIMING, RUN_RUNNING, RUN_WAITING_HUMAN
+
+    store, repo, registry = engine.store, Path(engine.repo).resolve(), buffers.registry
+    record = store.get_run(run_id)
+    pid = (record or {}).get("pid")
+    if pid and pid_alive(pid) and pid != os.getpid():
+        log.warning("pipeline: run %s of %s is live in pid %s; leaving it", run_id, record["bead_id"], pid)
+        return []
+    worktree = (record or {}).get("worktree")
+    promoted = bool(worktree) and Path(worktree).resolve() == repo
+    slot = registry.slot_of_run(run_id)
+    actions: list[str] = []
+    if not promoted and slot is not None and slot["state"] == SLOT_TRANSPLANTING:
+        actions += _undo_interrupted(engine, buffers, run_id, slot)
+    patch_file = None
+    if slot is not None:
+        try:
+            patch_file = buffers.release(slot["slot"], save=not promoted)
+        except Exception:
+            log.exception("pipeline: could not release slot-%s", slot["slot"])
+    status = (record or {}).get("status")
+    if record is None:
+        registry.finish_run(run_id, outcome="missing", reason="no run row")
+    elif not promoted and status in (RUN_RUNNING, RUN_CLAIMING, RUN_WAITING_HUMAN):
+        saved = f"; its work is saved to {patch_file}" if patch_file else ""
+        reason = (
+            f"{REASON_PREFIX}speculative run interrupted before it moved into the checkout "
+            f"(scheduler restart or crash){saved}; the bead runs again in place"
+        )
+        if book_abort(engine, run_id, record["bead_id"], reason, expect={"status": status, "pid": pid}):
+            actions.append(f"booked {run_id} ({record['bead_id']}) cancelled")
+            buffers._emit("recovered", reason, bead=record["bead_id"], run=run_id)
+    elif status in ("done", "failed", "cancelled"):
+        registry.finish_run(run_id, outcome=status, reason=record.get("outcome_reason") or "")
+    return actions
+
+
+def _undo_interrupted(engine: Any, buffers: Buffers, run_id: str, slot: dict[str, Any]) -> list[str]:
+    """A crash between applying a transplant and the run row's update."""
+    repo = Path(engine.repo).resolve()
+    if undo_transplant(repo, transplant_patch(engine.paths.root, run_id)):
+        buffers._emit("recovered", f"undid an interrupted transplant of run {run_id}", run=run_id)
+        return [f"undid the interrupted transplant of {run_id}"]
+    if checkout_changes(repo):
+        from alloy.events import EVENT_STALLED
+
+        why = (
+            f"pipeline: an interrupted transplant of run {run_id} could not be undone; the primary "
+            f"checkout {repo} has changes nobody owns -- inspect, then commit, stash or remove them"
+        )
+        log.error("%s", why)
+        engine.store.events.emit(
+            EVENT_STALLED, bead=slot.get("bead_id") or "-", run=run_id, reason=why, stage="pipeline"
+        )
+    return []
+
+
+def status(engine: Any) -> dict[str, Any] | None:
+    """`alloy status`'s pipeline section; None for a root that never pipelined."""
+    registry = Registry(engine.store)
+    if not registry.exists():
+        return None
+    slots = [
+        {
+            "slot": row["slot"],
+            "path": row["path"],
+            "state": row["state"],
+            "bead": row.get("bead_id"),
+            "run": row.get("run_id"),
+            "base": row.get("base_commit"),
+            "since": row.get("updated_at"),
+        }
+        for row in registry.slots()
+    ]
+    open_runs = [
+        {
+            "run": row["run_id"],
+            "bead": row["bead_id"],
+            "head_bead": row.get("head_bead_id"),
+            "started_at": row["started_at"],
+            "waiting_since": row.get("waiting_since"),
+        }
+        for row in registry.runs()
+        if not row.get("ended_at") and not row.get("promoted_at")
+    ]
+    return {"slots": slots, "speculative": open_runs}
+
+
+# -- selection helpers ----------------------------------------------------------------
+
+_PATH_TOKEN = re.compile(r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z][\w]{0,7})(?![\w/])")
+
+
+def predicted_paths(text: str) -> set[str]:
+    """Repository paths the bead text names: tokens with at least one `/`
+    and a file extension (`packages/x/lib/a.dart`, `docs/plan.md`). Cheap
+    and deterministic; it only ever makes speculation more conservative."""
+    found = set()
+    for match in _PATH_TOKEN.finditer(text or ""):
+        token = match.group(1).strip("./")
+        if "/" in token and not token.startswith(("http:", "https:")):
+            found.add(token)
+    return found
+
+
+def overlapping(predicted: Iterable[str], changed: Iterable[str]) -> list[str]:
+    """Predicted paths that are, or contain, a changed path."""
+    changed = list(changed)
+    hits = []
+    for path in sorted(set(predicted)):
+        prefix = path.rstrip("/") + "/"
+        if any(item == path or item.startswith(prefix) for item in changed):
+            hits.append(path)
+    return hits
+
+
+def available_mib(meminfo: Path = Path("/proc/meminfo")) -> int | None:
+    """MemAvailable in MiB, or None when unknown."""
+    try:
+        for line in Path(meminfo).read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+# -- the scheduler's handle on one speculative run ----------------------------------------
+
+
+@dataclass(eq=False)
+class SpeculativeHandle:
+    """One speculative run, from the scheduler's side. The engine stores it
+    on the RunContext as `ctx.pipeline`; `RunContext.run_check` awaits
+    `before_check`, which parks the run until the scheduler `promote`s it
+    (its work then lives in the primary checkout) or `abort`s it."""
+
+    bead_id: str
+    recipe: str
+    store: Any
+    head_bead_id: str | None = None
+    head_run_id: str | None = None
+    slot: int | None = None
+    path: Path | None = None
+    base: str = ""
+    run_id: str | None = None
+    task: asyncio.Task | None = None
+    state: str = STATE_STARTING
+    abort_reason: str | None = None
+    operator_cancel: bool = False
+    promoted: Worktree | None = None
+    checkout_note: str = ""
+    started_at: datetime = field(default_factory=utcnow)
+    locks: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+
+    def __post_init__(self) -> None:
+        self.registry = Registry(self.store)
+        self._boundary = asyncio.Event()
+        self._wake = asyncio.Event()
+
+    @property
+    def at_boundary(self) -> bool:
+        return self._boundary.is_set() and self.promoted is None and self.abort_reason is None
+
+    def note_session(self, session_id: str | None) -> None:
+        """A harness session opened in the buffer: it cannot be continued
+        after the transplant (its history names buffer paths)."""
+        if session_id and self.promoted is None and self.run_id:
+            try:
+                self.registry.add_session(self.run_id, session_id)
+            except Exception:
+                log.warning("could not record session %s", session_id, exc_info=True)
+
+    async def before_check(self, ctx: Any) -> None:
+        """The transplant point: no check of a speculative run ever starts
+        in the buffer. Parks the run (stage `pipeline-wait`, the wait banked
+        as paused time) until the scheduler promotes it -- then returns with
+        `ctx` moved onto the primary checkout -- or aborts it, which cancels
+        the run's task. Returns at once after promotion."""
+        if self.promoted is not None:
+            return
+        if self.abort_reason is not None:
+            raise asyncio.CancelledError(self.abort_reason)
+        previous = getattr(ctx, "_stage", None)
+        self.state = STATE_WAITING
+        ctx.set_stage(STAGE_WAIT)
+        if self.run_id:
+            self.store.mark_paused(self.run_id)
+            self.registry.update_run(self.run_id, waiting_since=utcnow().isoformat())
+        log.info("%s: speculative run %s waits at its transplant point", self.bead_id, self.run_id)
+        self._boundary.set()
+        try:
+            await self._wake.wait()
+        finally:
+            if self.run_id:
+                self.store.mark_resumed(self.run_id)
+                self.registry.end_wait(self.run_id)
+        if self.promoted is None:
+            raise asyncio.CancelledError(self.abort_reason or f"{REASON_PREFIX}woken without a transplant")
+        ctx.worktree = self.promoted
+        if self.checkout_note:
+            ctx.checkout_note = self.checkout_note
+        if self.run_id:
+            ctx.foreign_sessions = frozenset(ctx.foreign_sessions) | self.registry.sessions(self.run_id)
+        self.state = STATE_PROMOTED
+        if previous:
+            ctx.set_stage(previous)
+
+    async def wait_boundary_or_done(self) -> None:
+        if self.task is None or self.task.done() or self._boundary.is_set():
+            return
+        waiter = asyncio.ensure_future(self._boundary.wait())
+        try:
+            await asyncio.wait({self.task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiter.cancel()
+
+    def promote(self, worktree: Worktree, note: str) -> None:
+        self.promoted = worktree
+        self.checkout_note = note
+        self._wake.set()
+
+    def abort(self, reason: str) -> None:
+        """Give the bead back: cancel the run's task wherever it is (its
+        harness dies with it); `Engine.run_speculative` books the run
+        cancelled and the bead ready, and the buffer is released."""
+        if self.promoted is not None:
+            return
+        if self.abort_reason is None:
+            self.abort_reason = reason if reason.startswith(REASON_PREFIX) else REASON_PREFIX + reason
+            self.state = STATE_ABORTED
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "bead": self.bead_id,
+            "run": self.run_id,
+            "recipe": self.recipe,
+            "slot": self.slot,
+            "path": str(self.path) if self.path else None,
+            "base": self.base,
+            "state": self.state,
+            "head_bead": self.head_bead_id,
+            "started_at": self.started_at.isoformat(),
+        }

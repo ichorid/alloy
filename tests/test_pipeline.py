@@ -1,0 +1,354 @@
+"""Pipeline buffers (alloy.pipeline): bounded speculative worktrees, the
+transplant onto the primary checkout, and their garbage collection.
+
+The scheduler-level behaviour (a speculative run overlapping a landing gate,
+crash recovery of a run in flight) is in test_pipeline_scheduler.py."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from alloy import pipeline as pl
+from alloy.models import utcnow
+from alloy.store import Store
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo: Path, path: str, content: str, message: str) -> str:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def worktrees(repo: Path) -> list[str]:
+    lines = git(repo, "worktree", "list", "--porcelain").splitlines()
+    return [line.split(" ", 1)[1] for line in lines if line.startswith("worktree ")]
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    path = tmp_path / "alloy-root"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def store(root: Path) -> Store:
+    return Store(root / "alloy.db")
+
+
+def buffers(project: Path, root: Path, store: Store, **settings) -> pl.Buffers:
+    return pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=2, **settings))
+
+
+# -- settings -------------------------------------------------------------------
+
+
+def test_depth_one_is_off_and_needs_no_buffer():
+    assert not pl.PipelineSettings().enabled
+    assert pl.PipelineSettings().slots == 0
+    assert pl.PipelineSettings(depth=2).slots == 1
+    with pytest.raises(ValueError):
+        pl.PipelineSettings(depth=0)
+    with pytest.raises(ValueError):
+        pl.PipelineSettings(depth=pl.MAX_DEPTH + 1)
+
+
+def test_reading_the_registry_never_creates_its_tables(store: Store):
+    registry = pl.Registry(store)
+    assert registry.exists() is False
+    assert registry.slots() == []
+    assert registry.runs() == []
+    with store.connect() as conn:
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    assert not {name for name in names if name.startswith("pipeline")}
+
+
+# -- buffers ---------------------------------------------------------------------
+
+
+def test_acquire_creates_a_detached_worktree_at_the_base_and_registers_it(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    branches = git(project, "branch", "--list")
+    pool = buffers(project, root, store)
+
+    index, path = pool.acquire("t-1", base)
+
+    assert path == root / "pipeline" / "slot-1" and index == 1
+    assert git(path, "rev-parse", "HEAD") == base
+    detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=str(path), capture_output=True)
+    assert detached.returncode != 0, "a buffer never sits on a branch"
+    assert git(project, "branch", "--list") == branches
+    slot = pl.Registry(store).slot(1)
+    assert slot["state"] == pl.SLOT_SPECULATIVE and slot["bead_id"] == "t-1" and slot["path"] == str(path)
+    assert str(path) in worktrees(project)
+
+
+def test_the_depth_bounds_how_many_buffers_exist(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    pool.acquire("t-1", base)
+
+    with pytest.raises(pl.BufferBusy):
+        pool.acquire("t-2", base)
+
+    assert len([p for p in worktrees(project) if p.startswith(str(root))]) == 1
+    # A second scheduler object on the same root sees the same record.
+    with pytest.raises(pl.BufferBusy):
+        buffers(project, root, store).acquire("t-3", base)
+    assert len(pl.Registry(store).slots()) == 1
+
+
+def test_release_saves_the_work_and_leaves_a_clean_reusable_buffer(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    pool.bind(index, "run-1")
+    (path / "README.md").write_text("changed\n", encoding="utf-8")
+    (path / "new_file.py").write_text("x = 1\n", encoding="utf-8")
+
+    patch = pool.release(index)
+
+    assert patch is not None and Path(patch).parent == root / "parked"
+    text = Path(patch).read_text(encoding="utf-8")
+    assert "new_file.py" in text and "README.md" in text
+    assert git(path, "status", "--porcelain") == ""
+    slot = pl.Registry(store).slot(index)
+    assert slot["state"] == pl.SLOT_IDLE and slot["run_id"] is None
+
+    later = commit(project, "other.txt", "o\n", "other")
+    again, same = pool.acquire("t-2", later)
+    assert (again, same) == (index, path)
+    assert git(path, "rev-parse", "HEAD") == later
+    assert not (path / "new_file.py").exists()
+
+
+def test_release_keeps_ignored_build_output_for_the_next_bead(project, root, store):
+    (project / ".gitignore").write_text("build/\n", encoding="utf-8")
+    base = commit(project, ".gitignore", "build/\n", "ignore build")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "build").mkdir()
+    (path / "build" / "cache.bin").write_text("warm", encoding="utf-8")
+
+    assert pool.release(index) is None  # nothing but ignored output: no patch
+    assert (path / "build" / "cache.bin").read_text(encoding="utf-8") == "warm"
+
+
+def test_an_oversized_buffer_is_removed_on_release(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store, slot_max_mib=0)
+    index, path = pool.acquire("t-1", base)
+
+    pool.release(index)
+
+    assert not path.exists()
+    assert pl.Registry(store).slot(index) is None
+    assert str(path) not in worktrees(project)
+
+
+def test_sweep_removes_stale_idle_buffers_and_unregistered_directories(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store, slot_idle_hours=1)
+    index, path = pool.acquire("t-1", base)
+    pool.release(index)
+    stale = (utcnow() - timedelta(hours=2)).isoformat()
+    pl.Registry(store).update_slot(index, last_used_at=stale)
+    stray = root / "pipeline" / "slot-7"
+    git(project, "worktree", "add", "--detach", str(stray), base)
+    junk = root / "pipeline" / "not-a-worktree"
+    junk.mkdir()
+
+    actions = pool.sweep(live_run_ids=set())
+
+    assert not path.exists() and not stray.exists() and not junk.exists()
+    assert [p for p in worktrees(project) if p.startswith(str(root))] == []
+    assert pl.Registry(store).slots() == []
+    assert len(actions) == 3
+
+
+def test_sweep_never_touches_a_buffer_whose_run_is_live(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store, slot_idle_hours=0)
+    index, path = pool.acquire("t-1", base)
+    pool.bind(index, "live-run")
+    (path / "wip.py").write_text("work in progress\n", encoding="utf-8")
+
+    pool.sweep(live_run_ids={"live-run"})
+
+    assert (path / "wip.py").exists()
+    assert pl.Registry(store).slot(index)["run_id"] == "live-run"
+
+
+def test_depth_one_sweep_removes_every_buffer(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    pool.release(index)
+    off = pl.Buffers(repo=project, root=root, store=store, settings=pl.PipelineSettings(depth=1))
+
+    off.sweep(live_run_ids=set())
+
+    assert not path.exists()
+    assert not (root / "pipeline").exists()
+    assert [p for p in worktrees(project) if p.startswith(str(root))] == []
+
+
+def test_is_buffer_path(root):
+    assert pl.is_buffer_path(root, root / "pipeline" / "slot-1")
+    assert pl.is_buffer_path(root, str(root / "pipeline" / "slot-1"))
+    assert not pl.is_buffer_path(root, root.parent)
+    assert not pl.is_buffer_path(root, None)
+    assert not pl.is_buffer_path(root, "")
+
+
+# -- transplant ------------------------------------------------------------------
+
+
+def _staged(project: Path, root: Path, store: Store) -> tuple[pl.Buffers, int, Path, str]:
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    index, path = pool.acquire("t-1", base)
+    (path / "tests").mkdir(exist_ok=True)
+    (path / "tests" / "test_new.py").write_text("def test_new():\n    assert False\n", encoding="utf-8")
+    (path / "README.md").write_text("# project\nmore\n", encoding="utf-8")
+    return pool, index, path, base
+
+
+def test_transplant_moves_the_buffer_work_into_a_clean_primary_checkout(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert result.ok, result.reason
+    assert result.base == base
+    assert sorted(result.files) == ["README.md", "tests/test_new.py"]
+    assert (project / "tests" / "test_new.py").read_text(encoding="utf-8").startswith("def test_new")
+    assert (project / "README.md").read_text(encoding="utf-8") == "# project\nmore\n"
+    assert git(project, "rev-parse", "HEAD") == base, "a transplant never commits"
+    assert "?? tests/test_new.py" in git(project, "status", "--porcelain", "--untracked-files=all")
+
+
+def test_transplant_onto_a_base_that_moved_elsewhere(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    head = commit(project, "mypkg/other.py", "y = 2\n", "head lands")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert result.ok, result.reason
+    assert result.base == head
+    assert (project / "tests" / "test_new.py").exists()
+    assert (project / "mypkg" / "other.py").exists()
+
+
+def test_transplant_refuses_when_the_base_moved_a_file_the_bead_touched(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    commit(project, "README.md", "# project\nupstream\n", "head touches README")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert not result.ok
+    assert "README.md" in result.reason
+    assert git(project, "status", "--porcelain") == "", "a refused transplant leaves the checkout alone"
+
+
+def test_transplant_refuses_a_dirty_primary_checkout(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    (project / "stray.txt").write_text("someone's draft\n", encoding="utf-8")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert not result.ok and "stray.txt" in result.reason
+    assert not (project / "tests" / "test_new.py").exists()
+
+
+def test_transplant_refuses_a_rewritten_base(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    git(project, "commit", "-q", "--amend", "-m", "rewritten")
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert not result.ok and "ancestor" in result.reason
+
+
+def test_undo_transplant_restores_the_primary_checkout(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    patch = root / "pipeline" / "t.patch"
+    assert pl.transplant(project, path, base, patch).ok
+
+    assert pl.undo_transplant(project, patch) is True
+
+    assert git(project, "status", "--porcelain") == ""
+
+
+def test_an_empty_buffer_transplants_as_a_no_op(project, root, store):
+    base = git(project, "rev-parse", "HEAD")
+    pool = buffers(project, root, store)
+    _index, path = pool.acquire("t-1", base)
+
+    result = pl.transplant(project, path, base, root / "pipeline" / "t.patch")
+
+    assert result.ok and result.files == []
+    assert git(project, "status", "--porcelain") == ""
+
+
+def test_transplant_marks_the_buffer_before_it_touches_the_checkout(project, root, store):
+    _pool, _index, path, base = _staged(project, root, store)
+    seen: list[bool] = []
+
+    def before_apply() -> None:
+        seen.append((project / "tests" / "test_new.py").exists())
+
+    assert pl.transplant(project, path, base, root / "pipeline" / "t.patch", before_apply=before_apply).ok
+    assert seen == [False]
+
+
+# -- selection helpers ---------------------------------------------------------------
+
+
+def test_predicted_paths_reads_path_like_tokens_from_the_bead_text():
+    text = (
+        "Fix `packages/client/lib/features/x/ui/screen.dart` and the server's\n"
+        "packages/server/lib/api/router.dart; see docs/plan.md. Not a path: e.g. v1.2 or foo.bar"
+    )
+    assert pl.predicted_paths(text) == {
+        "packages/client/lib/features/x/ui/screen.dart",
+        "packages/server/lib/api/router.dart",
+        "docs/plan.md",
+    }
+
+
+def test_overlap_matches_files_and_directories():
+    changed = ["packages/server/lib/api/router.dart", "README.md"]
+    assert pl.overlapping({"packages/server/lib/api/router.dart"}, changed) == ["packages/server/lib/api/router.dart"]
+    assert pl.overlapping({"packages/server/lib/api"}, changed) == ["packages/server/lib/api"]
+    assert pl.overlapping({"packages/client/lib/x.dart"}, changed) == []
+
+
+def test_available_memory_reads_meminfo(tmp_path: Path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 64000000 kB\nMemAvailable:    2097152 kB\n", encoding="utf-8")
+    assert pl.available_mib(meminfo) == 2048
+    assert pl.available_mib(tmp_path / "missing") is None
+
+
+def test_checkout_changes_is_read_only(project):
+    (project / "README.md").write_text("edited\n", encoding="utf-8")
+    (project / "brand_new.py").write_text("", encoding="utf-8")
+    index = project / ".git" / "index"
+    before = index.stat().st_mtime_ns
+
+    assert sorted(pl.checkout_changes(project)) == ["README.md", "brand_new.py"]
+    assert index.stat().st_mtime_ns == before
+    assert os.path.exists(index)

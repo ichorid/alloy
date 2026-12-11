@@ -99,6 +99,13 @@ class RunContext:
     """The run's budget window (1 + human extensions) as last seen by
     `check_limits`; None until a node has consulted the limits in this
     process, in which case the pre-call wall-time check is skipped."""
+    pipeline: Any = None
+    """A speculative run's `alloy.pipeline.SpeculativeHandle` (None for every
+    ordinary run): `run_check` waits at its transplant point first."""
+    foreign_sessions: frozenset[str] = frozenset()
+    """Harness sessions this run opened in a pipeline buffer. They are never
+    resumed or forked after the run moved into the primary checkout (their
+    history names buffer paths); the caller's cold fallback runs instead."""
 
     def task_brief(self) -> str:
         """The bead's brief as every role sees it, plus -- for an in-place run
@@ -137,6 +144,9 @@ class RunContext:
         same `attempt_id`, which is derived from the run, role, iteration and
         prompt, so a resume's replay of the call gets the same one too.
         """
+        foreign = self._refuse_foreign_session(role, spec, resume_session or fork_session)
+        if foreign is not None:
+            return foreign
         exposure = {
             "retrieved_keys": retrieved_keys,
             "attempt_id": attempt_identity(self.run_id, role, iteration, prompt),
@@ -205,7 +215,29 @@ class RunContext:
                 exposure=exposure,
             )
             counted = counted or not is_unavailable(result)
+        if self.pipeline is not None and result.session_id:
+            self.pipeline.note_session(result.session_id)
         return result
+
+    def _refuse_foreign_session(self, role: str, spec: RoleSpec, session: str | None) -> AgentResult | None:
+        """A synthetic failed call for a session opened in a pipeline buffer
+        (`foreign_sessions`); every session-continuing caller then starts the
+        role cold with its full prompt. No ledger row, no budget."""
+        if not session or session not in self.foreign_sessions:
+            return None
+        log.info("%s: not continuing session %s -- it was opened in a pipeline buffer", role, session)
+        now = utcnow()
+        return AgentResult(
+            runner=spec.runner,
+            model=spec.model,
+            ok=False,
+            exit_code=-1,
+            started_at=now,
+            ended_at=now,
+            duration_s=0.0,
+            error=f"alloy: session {session} was opened in a pipeline buffer; starting cold",
+            usage={UNAVAILABLE_KEY: True, "pipeline_session": session},
+        )
 
     async def _call_resuming_timeouts(
         self,
@@ -730,7 +762,12 @@ class RunContext:
         `verification.max_command_timeout_minutes` for an operator-declared
         command (a `script` recipe's own `timeout_minutes`). `origin` (`loop`
         or `gate`) is recorded on an executed result; a cached result keeps
-        the origin of the execution it reuses (`CheckResult.origin`)."""
+        the origin of the execution it reuses (`CheckResult.origin`).
+
+        A speculative run (`pipeline`) first waits at its transplant point:
+        no check ever runs in a pipeline buffer (docs/pipeline.md)."""
+        if self.pipeline is not None:
+            await self.pipeline.before_check(self)
         index = len(list(self.log_dir.glob("check-*.log"))) if self.log_dir.is_dir() else 0
         path = getattr(self.worktree, "path", None)
         started_at = utcnow()

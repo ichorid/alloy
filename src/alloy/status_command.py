@@ -55,6 +55,9 @@ def _print_scheduler_notes(payload: dict) -> None:
             f"[yellow]held-idle[/]: {held.get('ready_idle')} ready bead(s) idle since {held.get('since')} "
             f"behind {held.get('holder')} ({held.get('hold_kind')})"
         )
+    for slot in (payload.get("pipeline") or {}).get("slots", []):
+        who = f" {slot['bead']} (run {slot['run']})" if slot.get("bead") else ""
+        console.print(f"pipeline buffer slot-{slot['slot']}: {slot['state']}{who} at {slot['path']}")
     for entry in payload["runners_unavailable"]:
         label = f"{entry['harness']}:{entry['model']}" if entry["model"] else entry["harness"]
         source = {"window": "from rate-limit state", "message": "from the limit message"}.get(
@@ -64,6 +67,14 @@ def _print_scheduler_notes(payload: dict) -> None:
             f"runner [yellow]{label}[/] unavailable until {entry['until']} "
             f"({entry.get('window') or 'unknown'} window, {source}) -- {entry['reason']}"
         )
+
+
+def _pipeline_status(engine) -> dict:
+    """{"pipeline": ...} once the root ever pipelined (docs/pipeline.md), else {}."""
+    from alloy.pipeline import status as pipeline_status
+
+    pipeline = pipeline_status(engine)
+    return {"pipeline": pipeline} if pipeline is not None else {}
 
 
 def status_impl(bead_id, repo, root, json, limit):
@@ -108,6 +119,7 @@ def status_impl(bead_id, repo, root, json, limit):
         "sandbox": _sandbox_status(engine),
         "beads": rows,
     }
+    payload.update(_pipeline_status(engine))
     if json:
         _emit(payload, True)
         return
