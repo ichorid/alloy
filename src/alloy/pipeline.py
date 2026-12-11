@@ -910,6 +910,9 @@ def _buffer_guard(root: Path, index: int, *, wait: bool = True) -> Iterator[None
             except BlockingIOError:
                 os.close(fd)
                 raise BufferInUse(f"slot-{index}: another process is still releasing or preparing it") from None
+            except BaseException:
+                os.close(fd)  # ENOLCK, EOPNOTSUPP, an interrupt: never leak the descriptor
+                raise
             guard.fd = fd
         guard.depth += 1
         try:

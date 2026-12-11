@@ -1016,3 +1016,29 @@ def test_repairing_a_truncated_patch_never_widens_its_mode(tmp_path):
     assert target.read_bytes() == b"whole\n"
     assert target.stat().st_mode & 0o777 == 0o600
     assert fresh.stat().st_mode & 0o777 == 0o600
+
+
+# -- review round 7 -----------------------------------------------------------------------
+
+
+def test_a_failed_slot_lock_never_leaks_its_descriptor(root, monkeypatch):
+    import errno
+    import fcntl
+
+    def no_locks(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    def open_descriptors() -> int:
+        return len(os.listdir("/proc/self/fd"))
+
+    before = open_descriptors()
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    for _ in range(3):
+        with pytest.raises(OSError):
+            with pl._buffer_guard(root, 1):
+                pass
+    monkeypatch.undo()
+
+    assert open_descriptors() == before
+    with pl._buffer_guard(root, 1):  # the guard is still usable afterwards
+        pass
