@@ -78,10 +78,11 @@ STATE_ABORTED = "aborted"
 
 EVENT_PIPELINE = "pipeline"
 """Informational attention-feed record of a pipeline action (`action`:
-speculate, promoted, refused, given-back, buffer-created, buffer-removed,
-recovered)."""
+speculate, promoted, refused, given-back, overlap-detected, buffer-created,
+buffer-removed, recovered)."""
 ACTION_REFUSED = "refused"
 ACTION_GIVEN_BACK = "given-back"
+ACTION_OVERLAP_DETECTED = "overlap-detected"
 
 GIT_TIMEOUT_S = 300
 DU_TIMEOUT_S = 20
@@ -1362,22 +1363,10 @@ def transplant(
     def refuse(kind: str, why: str, **extra: Any) -> TransplantResult:
         return TransplantResult(False, why, kind=kind, buffer_files=extra.pop("buffer_files", seen), **extra)
 
-    dirty = checkout_changes(repo, exclude=exclude)
-    if dirty:
-        return refuse(REFUSED_DIRTY, f"the primary checkout is not clean ({', '.join(dirty[:5])})")
-    head = _git(["rev-parse", "HEAD"], repo).stdout.strip()
-    if base != head and not _is_ancestor(repo, base, head):
-        return refuse(REFUSED_NOT_ANCESTOR, f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}")
-    try:
-        _changed, submodules = _status_changes(buffer, exclude)
-    except BackupFailed as exc:
-        return refuse(REFUSED_ERROR, f"could not read the buffer's changes: {exc}")
-    if submodules:
-        return refuse(
-            REFUSED_SUBMODULE,
-            f"the buffer changed submodule(s) {', '.join(submodules[:5])}; a transplant carries only the "
-            "gitlink, never the edits inside",
-        )
+    head = _transplant_precheck(repo, buffer, base, exclude)
+    if isinstance(head, TransplantResult):
+        head.buffer_files = seen
+        return head
     snapshot = _snapshot(buffer, base, exclude)
     if isinstance(snapshot, TransplantResult):
         snapshot.buffer_files = seen
@@ -1408,6 +1397,31 @@ def transplant(
         why = f"after the transplant the checkout changed {unexpected} unexpectedly; undone"
         return refuse(REFUSED_CHANGED_SET, why, buffer_files=mine)
     return TransplantResult(True, base=head, files=mine, patch=patch_path, buffer_files=mine)
+
+
+def _transplant_precheck(repo: Path, buffer: Path, base: str, exclude: tuple[str, ...]) -> str | TransplantResult:
+    """HEAD when the transplant may go on to snapshot the buffer; else its
+    refusal: a dirty checkout, a rewritten base, an unreadable buffer or a
+    changed submodule."""
+    dirty = checkout_changes(repo, exclude=exclude)
+    if dirty:
+        why = f"the primary checkout is not clean ({', '.join(dirty[:5])})"
+        return TransplantResult(False, why, kind=REFUSED_DIRTY)
+    head = _git(["rev-parse", "HEAD"], repo).stdout.strip()
+    if base != head and not _is_ancestor(repo, base, head):
+        why = f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}"
+        return TransplantResult(False, why, kind=REFUSED_NOT_ANCESTOR)
+    try:
+        _changed, submodules = _status_changes(buffer, exclude)
+    except BackupFailed as exc:
+        return TransplantResult(False, f"could not read the buffer's changes: {exc}", kind=REFUSED_ERROR)
+    if submodules:
+        why = (
+            f"the buffer changed submodule(s) {', '.join(submodules[:5])}; a transplant carries only the "
+            "gitlink, never the edits inside"
+        )
+        return TransplantResult(False, why, kind=REFUSED_SUBMODULE)
+    return head
 
 
 def _snapshot(buffer: Path, base: str, exclude: tuple[str, ...]) -> tuple[str, list[str]] | TransplantResult:
@@ -1545,11 +1559,7 @@ def _recover_run(engine: Any, buffers: Buffers, run_id: str) -> list[str]:
             log.warning("pipeline: recovery leaves slot-%s for a later sweep: %s", slot["slot"], exc)
         except Exception:
             log.exception("pipeline: could not release slot-%s", slot["slot"])
-    if patch_file:
-        try:
-            registry.record_parked(run_id, patch_file, slot.get("base_commit") if slot else None)
-        except Exception:
-            log.warning("pipeline: could not record where %s's work was parked", run_id, exc_info=True)
+    _record_recovered_park(registry, run_id, patch_file, slot)
     status = (record or {}).get("status")
     if record is None:
         registry.finish_run(run_id, outcome="missing", reason="no run row")
@@ -1565,6 +1575,15 @@ def _recover_run(engine: Any, buffers: Buffers, run_id: str) -> list[str]:
     elif status in ("done", "failed", "cancelled"):
         registry.finish_run(run_id, outcome=status, reason=record.get("outcome_reason") or "")
     return actions
+
+
+def _record_recovered_park(registry: Registry, run_id: str, patch: str | None, slot: dict[str, Any] | None) -> None:
+    if not patch:
+        return
+    try:
+        registry.record_parked(run_id, patch, (slot or {}).get("base_commit"))
+    except Exception:
+        log.warning("pipeline: could not record where %s's work was parked", run_id, exc_info=True)
 
 
 def _undo_interrupted(engine: Any, buffers: Buffers, run_id: str, slot: dict[str, Any]) -> list[str]:
@@ -1698,15 +1717,16 @@ def call_spend(calls: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
 
 def red_gate_checks(store: Any, run_id: str | None, since: datetime) -> int:
-    """Landing-gate checks of `run_id` started at or after `since` that did
-    not pass (exit code other than 0, or timed out)."""
+    """Landing-gate checks of `run_id` that ended at or after `since` (a check
+    already running when the speculation started counts) and did not pass
+    (exit code other than 0, or timed out)."""
     from alloy.check_stats import STAGE_GATE
 
     if not run_id:
         return 0
     with store.connect() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) FROM check_runs WHERE run_id = ? AND stage = ? AND started_at >= ? "
+            "SELECT COUNT(*) FROM check_runs WHERE run_id = ? AND stage = ? AND COALESCE(ended_at, started_at) >= ? "
             "AND ((exit_code IS NOT NULL AND exit_code != 0) OR timed_out = 1)",
             (run_id, STAGE_GATE, since.isoformat()),
         ).fetchone()
@@ -1752,6 +1772,11 @@ class SpeculativeHandle:
     given_back: dict[str, Any] | None = None
     """Set when the run ended before its first check: `class` (the graph's
     outcome) and `buffer_files` (`given-back` event)."""
+    head_left_gate: bool = False
+    """The head left its landing gate since this run started (its gate went
+    red): the watcher compares their changes (`overlap-detected`)."""
+    overlap_checked_at: float | None = None
+    overlap_reported: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self.registry = Registry(self.store)

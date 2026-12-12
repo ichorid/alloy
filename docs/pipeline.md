@@ -315,8 +315,8 @@ missing). Tests: `test_an_old_pipeline_runs_table_gains_the_parked_columns_in_pl
 
 **Every create and remove is logged and emitted.** Each action logs a
 line and emits an attention-feed event `pipeline` with an `action` field:
-`speculate`, `promoted`, `refused`, `given-back`, `buffer-created`,
-`buffer-removed`, `recovered`.
+`speculate`, `promoted`, `refused`, `given-back`, `overlap-detected`,
+`buffer-created`, `buffer-removed`, `recovered`.
 
 **Refusals are measured.** A run that gives its bead back emits one more
 `pipeline` event once its work is parked:
@@ -332,7 +332,7 @@ Both carry these fields:
 | `files` | `overlap` only: the files a commit since the base changed and the bead changed too. Otherwise `[]`. |
 | `buffer_files` | every file the buffer changed (at most 200). |
 | `head`, `head_run` | the head bead and its run. |
-| `head_red_checks` | the head run's landing-gate checks that failed (exit code other than 0, or timed out) since the speculative run started. |
+| `head_red_checks` | the head run's landing-gate checks that failed (exit code other than 0, or timed out) and ended after the speculative run started (a check already running then counts). |
 | `discovered_from_head` | the bead is a bug an Alloy run of the head bead filed (`alloy_discovered_in_run`). |
 | `pre_calls`, `pre_agent_s`, `pre_cost_usd`, `pre_uncached_in`, `pre_out` | the spend thrown away: the run's agent calls, their seconds, notional cost and tokens (uncached input, output). `pre_uncached_in` subtracts the cached count where a runner reports one. |
 | `wait_s` | seconds it waited at its transplant point. |
@@ -345,6 +345,22 @@ reason says why. Tests:
 (overlap and apply),
 `test_a_speculative_run_that_ends_before_its_first_check_emits_a_given_back_event`
 and `test_a_transplant_names_the_class_of_its_refusal`.
+
+**A red head is watched (instrumentation only).** The speculative run is
+chosen while the head is in its landing gate, so the overlap guard (rule 4)
+compares with the head's changes at that moment. If the head's gate then
+goes red and the head goes back to work, it may start to edit a file the
+buffer changed (tentura-fnj3f: the head fixed the very lines the bug bead
+was about). Once the head run has left `landing-gate` while a speculative
+run waits, the pipeline watcher compares the head's live changes
+(`checkout_changes` of the checkout) with the buffer's actual changes, at
+most every `PIPELINE_OVERLAP_SECONDS` (30 s), until the head ends or the
+run is promoted or aborted. Files both change emit `pipeline` with
+`action: "overlap-detected"` (each file once per speculative run): `files`
+(the overlap), `buffer_files`, `head`, `head_run`, `head_stage` and
+`head_red_checks`. Nothing is aborted: aborting early would save no
+inference, only free the buffer sooner, and the transplant's rules still
+decide (`test_a_red_head_touching_a_buffer_file_emits_overlap_detected`).
 
 **Crash during speculation.** `Scheduler.recover()` runs `pipeline.recover`
 at every start, whatever the depth. It handles these cases:
@@ -398,7 +414,7 @@ fits Tentura's 6.3 GB `.dart_tool`) is removed and recreated on next use.
 | `alloy resume <spec bead>` | Refused while it is speculative; it is never paused. After promotion: as before. |
 | head reroutes / escalates | The escalated bead's edits stay in the checkout and it must run next (`_escalation_leftover`). The speculative run is aborted (bead ready), and no new speculation starts while a leftover exists. Buffer runs never count as escalation leftovers. |
 | speculative run reroutes before its first check | Given back (bead ready). It runs again in place and may escalate there. |
-| head's landing gate red, head back to implement | The speculative run keeps waiting. It is promoted only after the head lands or otherwise ends. |
+| head's landing gate red, head back to implement | The speculative run keeps waiting. It is promoted only after the head lands or otherwise ends. While it waits, the watcher reports any file both now change (`overlap-detected`, never an abort). |
 | head waits for a human (`waiting-human`) | Today's dispatch hold applies unchanged. The speculative run waits at its transplant point. `hold_policy` (park / skip) still runs: while a speculative run exists, `_pick_and_run` performs selection for its hold bookkeeping only. A parked head lets the speculative run be promoted. A run waits at most `slot_idle_hours` before it is given back. |
 | speculative run hits a human gate | It never waits in a buffer. It is given back (rule 2). |
 | dispatch hold by another unit's run or a review-ready bead | No speculation starts; an existing speculative run waits. The speculative run itself never holds dispatch, and is never named as a holder or parked. |
@@ -496,6 +512,8 @@ shows only the (empty) pipeline line. To drop them:
 | reverse patch fails after a crash | `stalled` event (stage `pipeline`); the dirty checkout holds dispatch until a human cleans it. |
 | buffer grows beyond `slot_max_mib` | Removed on release; recreated next time. |
 | speculative run waits more than 12 h | Given back. |
+| the head's own checks file a bug while it is in its gate | The bug is never chosen speculatively beside that head (`alloy_discovered_in_run`); it runs after the head, in place. |
+| an `alloy.db` written by an older Alloy (a lane host restarting on new code) | `pipeline_runs` gains `parked_patch`/`parked_base` in place at the first pipeline write; existing rows are kept. |
 
 ## Known limits
 

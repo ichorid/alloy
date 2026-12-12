@@ -81,6 +81,9 @@ PIPELINE_SWEEP_SECONDS = 600.0
 PIPELINE_WATCH_SECONDS = 5.0
 """Longest pause between two looks for a speculative pick."""
 LANDING_GATE_STAGE = "landing-gate"
+PIPELINE_OVERLAP_SECONDS = 30.0
+"""Once the head has left its landing gate (a red gate sent it back), how
+often the watcher compares its live changes with the speculative buffer's."""
 
 DEFAULT_POLL_SECONDS = 15.0
 DEFAULT_STALL_MINUTES = 30.0
@@ -1446,12 +1449,82 @@ class Scheduler:
         while not self._stopping:
             try:
                 await self.maybe_speculate()
+                await self.watch_head_overlap()
                 await self._maybe_sweep()
             except bd.BeadsError as exc:
                 log.debug("pipeline: bd unavailable: %s", exc)
             except Exception:
                 log.exception("pipeline watcher failed")
             await asyncio.sleep(interval)
+
+    def _overlap_watch_target(self) -> "tuple[pl.SpeculativeHandle | None, str]":
+        """(the waiting speculative run, the head's stage) when its changes
+        are due for a comparison with the head's; (None, "") otherwise."""
+        handle = self._spec
+        if handle is None or handle.promoted is not None or handle.path is None or not handle.head_run_id:
+            return None, ""
+        if handle.task is None or handle.task.done() or handle.abort_reason is not None:
+            return None, ""
+        head = self.engine.store.get_run(handle.head_run_id)
+        if head is None or head["status"] != RUN_RUNNING:
+            return None, ""
+        stage = head.get("stage") or ""
+        handle.head_left_gate = handle.head_left_gate or stage != LANDING_GATE_STAGE
+        now = asyncio.get_running_loop().time()
+        due = handle.overlap_checked_at is None or now - handle.overlap_checked_at >= PIPELINE_OVERLAP_SECONDS
+        if not (handle.head_left_gate and due):
+            return None, ""
+        handle.overlap_checked_at = now
+        return handle, stage
+
+    async def watch_head_overlap(self) -> list[str]:
+        """Instrumentation only (docs/pipeline.md, rule 5): once the head has
+        left its landing gate while a speculative run waits -- its gate went
+        red and it is back at work -- compare the files it changes now with
+        the buffer's actual changes. Files both change emit `overlap-detected`
+        (each file once per speculative run). Nothing is aborted: the
+        transplant's rules still decide. Returns the new overlapping files."""
+        handle, stage = self._overlap_watch_target()
+        if handle is None:
+            return []
+        exclude = self.engine._own_dirs_in_repo()
+        repo, buffer = self.engine.repo, handle.path
+
+        def compare() -> tuple[list[str], list[str]]:
+            return pl.checkout_changes(repo, exclude=exclude), pl.checkout_changes(buffer, exclude=exclude)
+
+        head_files, buffer_files = await asyncio.to_thread(compare)
+        if self._spec is not handle or handle.promoted is not None:
+            return []
+        new = sorted((set(head_files) & set(buffer_files)) - handle.overlap_reported)
+        if not new:
+            return []
+        handle.overlap_reported |= set(new)
+        log.warning(
+            "pipeline: %s, back from its landing gate (%s), now changes %s, which the speculative run of %s "
+            "changed too",
+            handle.head_bead_id,
+            stage,
+            ", ".join(new[:5]),
+            handle.bead_id,
+        )
+        try:
+            self.engine.store.events.emit(
+                pl.EVENT_PIPELINE,
+                bead=handle.bead_id,
+                run=handle.run_id,
+                reason=f"{handle.head_bead_id} (stage {stage}) now changes files the speculative run changed",
+                action=pl.ACTION_OVERLAP_DETECTED,
+                files=new,
+                buffer_files=sorted(buffer_files)[:200],
+                head=handle.head_bead_id,
+                head_run=handle.head_run_id,
+                head_stage=stage,
+                head_red_checks=pl.red_gate_checks(self.engine.store, handle.head_run_id, handle.started_at),
+            )
+        except Exception:
+            log.warning("could not record the overlap with the head", exc_info=True)
+        return new
 
     async def _maybe_sweep(self) -> None:
         now = asyncio.get_running_loop().time()

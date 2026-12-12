@@ -843,6 +843,67 @@ async def test_a_red_gate_sends_the_head_back_and_the_speculative_run_waits_for_
     assert log[0].startswith(f"{bead_b}:") and log[1].startswith(f"{bead_a}:")
 
 
+async def test_a_red_head_touching_a_buffer_file_emits_overlap_detected(
+    beads_project, alloy_home, fake_harnesses, tmp_path, monkeypatch
+):
+    """A's gate goes red and A goes back to implement, where it edits a file
+    B's buffer changed too: the watcher reports the overlap at once
+    (`overlap-detected`), and nothing is aborted -- the transplant rules still
+    decide later."""
+    import alloy.scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "PIPELINE_OVERLAP_SECONDS", 0.0)
+    gate, sentinel = gate_command(tmp_path)
+    marker = tmp_path / "gate_ok.py"
+    marker.write_text(
+        "import pathlib, sys\n"
+        "p = pathlib.Path('mypkg/a.py')\n"
+        "sys.exit(1 if p.exists() and '# gate-ok' not in p.read_text() else 0)\n",
+        encoding="utf-8",
+    )
+    write_recipe(beads_project, gate.replace(" && ", f" && {PY} {marker} && ", 1))
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    shared_b = {"path": "docs/shared.md", "content": "B's notes\n"}
+    fixed_a = {
+        "text": "fixed",
+        "write": [
+            {"path": "mypkg/a.py", "content": "def value():\n    return 1  # gate-ok\n"},
+            {"path": "docs/shared.md", "content": "A's fix\n"},
+        ],
+    }
+    fake_harnesses.configure(
+        two_bead_script(
+            [writes_tests("a"), writes_tests("b", extra_write=[shared_b])],
+            [implement_entry("a"), fixed_a, implement_entry("b")],
+        )
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    await scheduler.watch_head_overlap()
+    assert _pipeline_events(engine, "overlap-detected") == [], "A still in its first gate: nothing to compare"
+
+    sentinel.touch()
+    while not head.done():
+        await scheduler.watch_head_overlap()
+        await asyncio.sleep(0.02)
+    assert await head is True
+
+    [event] = _pipeline_events(engine, "overlap-detected")
+    assert event["bead"] == bead_b and event["run"] == handle.run_id
+    assert event["files"] == ["docs/shared.md"]
+    assert "docs/shared.md" in event["buffer_files"] and "tests/test_b.py" in event["buffer_files"]
+    assert event["head"] == bead_a and event["head_run"] == handle.head_run_id
+    assert event["head_stage"] and event["head_red_checks"] >= 1
+    assert engine.store.get_run(handle.run_id)["status"] == RUN_RUNNING, "detection never aborts"
+    assert scheduler.speculative is handle
+
+
 # -- what holds the transplant ---------------------------------------------------------------
 
 
