@@ -6,6 +6,7 @@ crash recovery of a run in flight) is in test_pipeline_scheduler.py."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -1042,3 +1043,26 @@ def test_a_failed_slot_lock_never_leaks_its_descriptor(root, monkeypatch):
     assert open_descriptors() == before
     with pl._buffer_guard(root, 1):  # the guard is still usable afterwards
         pass
+
+
+def test_call_spend_counts_uncached_input_whatever_the_runner():
+    """Claude's `input_tokens` already leaves the cache out; OpenAI-style
+    counts (codex, freehand) include it, so the cached count is taken off."""
+    usages = [
+        {"input_tokens": 100, "output_tokens": 20, "total_cost_usd": 0.01},  # claude
+        {"input_tokens": 900, "cached_input_tokens": 800, "output_tokens": 90},  # codex
+        {"inputTokens": 50, "outputTokens": 5, "cost_usd": 0.002},  # cursor-style keys
+    ]
+    calls = [
+        *({"duration_s": d, "usage_json": json.dumps(u)} for d, u in zip((10.0, 5.5, 1.0), usages)),
+        {"duration_s": 0.0, "usage_json": "not json"},
+    ]
+
+    assert pl.call_spend(calls) == {
+        "pre_calls": 4,
+        "pre_agent_s": 16.5,
+        "pre_cost_usd": 0.012,
+        "pre_uncached_in": 250,
+        "pre_out": 115,
+    }
+    assert pl.call_spend([])["pre_calls"] == 0

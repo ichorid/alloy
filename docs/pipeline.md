@@ -295,7 +295,36 @@ A root that never pipelined keeps its database byte for byte.
 
 **Every create and remove is logged and emitted.** Each action logs a
 line and emits an attention-feed event `pipeline` with an `action` field:
-`speculate`, `promoted`, `buffer-created`, `buffer-removed`, `recovered`.
+`speculate`, `promoted`, `refused`, `given-back`, `buffer-created`,
+`buffer-removed`, `recovered`.
+
+**Refusals are measured.** A run that gives its bead back emits one more
+`pipeline` event once its work is parked:
+
+- `action: "refused"`: the transplant refused it (rule 2);
+- `action: "given-back"`: it ended before its first check.
+
+Both carry these fields:
+
+| field | meaning |
+| --- | --- |
+| `class` | `refused`: `overlap`, `apply`, `changed-set`, `submodule`, `dirty`, `not-ancestor`, `row-moved`, `aborted` or `error` (`TransplantResult.kind`, never parsed from the reason). `given-back`: the graph's outcome, `waiting-human`, `reroute`, `done`, `failed` or `no-outcome`. |
+| `files` | `overlap` only: the files a commit since the base changed and the bead changed too. Otherwise `[]`. |
+| `buffer_files` | every file the buffer changed (at most 200). |
+| `head`, `head_run` | the head bead and its run. |
+| `head_red_checks` | the head run's landing-gate checks that failed (exit code other than 0, or timed out) since the speculative run started. |
+| `discovered_from_head` | the bead is a bug an Alloy run of the head bead filed (`alloy_discovered_in_run`). |
+| `pre_calls`, `pre_agent_s`, `pre_cost_usd`, `pre_uncached_in`, `pre_out` | the spend thrown away: the run's agent calls, their seconds, notional cost and tokens (uncached input, output). `pre_uncached_in` subtracts the cached count where a runner reports one. |
+| `wait_s` | seconds it waited at its transplant point. |
+| `parked` | the saved patch (`parked/<bead>-pipeline-<hash>.patch`), or null when there was no work. |
+
+Other give-backs (operator cancel, stop, red gate batch, an escalation
+leftover, a wait over `slot_idle_hours`) emit no such event; their run row
+reason says why. Tests:
+`test_a_refused_transplant_emits_a_refused_event_with_class_and_spend`
+(overlap and apply),
+`test_a_speculative_run_that_ends_before_its_first_check_emits_a_given_back_event`
+and `test_a_transplant_names_the_class_of_its_refusal`.
 
 **Crash during speculation.** `Scheduler.recover()` runs `pipeline.recover`
 at every start, whatever the depth. It handles these cases:
@@ -428,13 +457,13 @@ shows only the (empty) pipeline line. To drop them:
 | agent's wrapped suite while the head's check runs | The guard refuses it after 2 s (exit 75) instead of waiting; no deadlock with the wrapper's lane lock. |
 | a second cancel during a buffer release | The release finishes first; the buffer stays owned until then. |
 | scheduler exits while a release runs | The exit waits for it; a restarted scheduler skips the buffer while the old process still holds its lock. |
-| agent changed a submodule | Transplant refused; buffer quarantined, never reset. |
+| agent changed a submodule | Transplant refused (`refused` event, `class: submodule`, `parked: null`); buffer quarantined, never reset. |
 | agent staged an edit, then restored the file in the tree | The staged state is saved in its own `.staged.patch`; the buffer is released, not quarantined. |
 | a quarantined buffer is retried every 10 min | Patches are named by content hash, and a failed save keeps nothing it wrote: no copies pile up. |
 | SIGKILL during the speculative claim | The row already names the buffer; recovery books it cancelled. |
 | bookkeeping error after the commit point | Logged; the run stays promoted and continues in place. |
 | claim of the speculative bead refused (bd race) | Run booked cancelled (`pipeline: could not start`), buffer released. |
-| head lands a change to a file the speculative run touched | Transplant refused; bead given back; work in `parked/`. |
+| head lands a change to a file the speculative run touched | Transplant refused; bead given back; work in `parked/`; a `refused` event (`class: overlap`) records the files and the spend thrown away. |
 | crash between `git apply` and the run-row update | Recovery reverses the patch; bead given back. |
 | crash after the run-row update | The run is in place; adopted like any orphan; buffer released without saving. |
 | reverse patch fails after a crash | `stalled` event (stage `pipeline`); the dirty checkout holds dispatch until a human cleans it. |

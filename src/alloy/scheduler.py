@@ -20,7 +20,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from alloy import beads as bd
 from alloy import gate_batch, lanes
@@ -1499,6 +1499,7 @@ class Scheduler:
             slot=index,
             path=path,
             base=base,
+            discovered_from_head=self._filed_by(bead, head_bead),
         )
         self._spec = handle
         handle.task = asyncio.ensure_future(self._speculate(handle))
@@ -1519,6 +1520,18 @@ class Scheduler:
             head=head_bead,
         )
         return handle
+
+    def _filed_by(self, bead: bd.Bead, head_bead: str) -> bool:
+        """`bead` is a bug an Alloy run of `head_bead` filed (its
+        `alloy_discovered_in_run` names one of that bead's runs)."""
+        run_id = bead.metadata.get(bd.META_DISCOVERED_IN_RUN)
+        if not run_id:
+            return False
+        try:
+            run = self.engine.store.get_run(str(run_id))
+        except Exception:
+            return False
+        return bool(run) and run.get("bead_id") == head_bead
 
     def _speculation_head(self) -> dict | None:
         """The run in the checkout when a speculative run may start beside
@@ -1619,10 +1632,13 @@ class Scheduler:
         finally:
             try:
                 handle.locks.close()
+                patch = None
                 if handle.slot is not None and handle.promoted is None:
                     patch = await self._release_buffer(handle.slot)
                     if patch:
                         log.info("pipeline: %s's speculative work saved to %s", handle.bead_id, patch)
+                if handle.promoted is None and (handle.refusal or handle.given_back):
+                    self._report_give_back(handle, patch)
                 if handle.run_id:
                     record = self.engine.store.get_run(handle.run_id) or {}
                     if record.get("status") in (RUN_DONE, RUN_FAILED, RUN_CANCELLED):
@@ -1632,6 +1648,41 @@ class Scheduler:
             finally:
                 if self._spec is handle:
                     self._spec = None
+
+    def _report_give_back(self, handle: "pl.SpeculativeHandle", parked: str | None) -> None:
+        """The `refused` (transplant) or `given-back` (ended before its first
+        check) event: its class, the files, what the head did meanwhile and
+        the agent spend thrown away. Statistics only: never raises."""
+        try:
+            store = self.engine.store
+            refused = handle.refusal is not None
+            facts = dict(handle.refusal or handle.given_back or {})
+            row = pl.Registry(store).run(handle.run_id) if handle.run_id else None
+            calls = store.agent_calls(handle.run_id) if handle.run_id else []
+            extra = {
+                "class": facts.get("class") or pl.REFUSED_ERROR,
+                "files": list(facts.get("files") or []),
+                "buffer_files": list(facts.get("buffer_files") or [])[:200],
+                "head": handle.head_bead_id,
+                "head_run": handle.head_run_id,
+                "head_red_checks": pl.red_gate_checks(store, handle.head_run_id, handle.started_at),
+                "discovered_from_head": handle.discovered_from_head,
+                **pl.call_spend(calls),
+                "wait_s": round(float((row or {}).get("wait_s") or 0.0), 1),
+                "parked": parked,
+            }
+            action = pl.ACTION_REFUSED if refused else pl.ACTION_GIVEN_BACK
+            what = "transplant refused" if refused else "ended before its first check"
+            store.events.emit(
+                pl.EVENT_PIPELINE,
+                bead=handle.bead_id,
+                run=handle.run_id,
+                reason=f"{what} ({extra['class']}); the bead runs again in place",
+                action=action,
+                **extra,
+            )
+        except Exception:
+            log.warning("pipeline: could not record why %s was given back", handle.bead_id, exc_info=True)
 
     async def _release_buffer(self, slot: int, *, save: bool = True) -> str | None:
         """`Buffers.release` off the event loop (git resets and a `du` of a
@@ -1781,7 +1832,18 @@ class Scheduler:
             return None
         return branch
 
-    async def _transplant_refused(self, handle: "pl.SpeculativeHandle", patch: Path, reason: str) -> None:
+    async def _transplant_refused(
+        self,
+        handle: "pl.SpeculativeHandle",
+        patch: Path,
+        reason: str,
+        *,
+        kind: str = pl.REFUSED_ERROR,
+        files: Iterable[str] = (),
+        buffer_files: Iterable[str] = (),
+    ) -> None:
+        if handle.refusal is None:
+            handle.refusal = {"class": kind, "files": list(files), "buffer_files": list(buffer_files)}
         handle.locks.close()
         pool = self._pool()
         if handle.slot is not None and pool.registry.slot(handle.slot) is not None:
@@ -1813,7 +1875,7 @@ class Scheduler:
         try:
             note = engine.in_place_note()  # before the commit point: nothing after it may fail into a demotion
         except Exception as exc:
-            await self._transplant_refused(handle, patch, f"could not read the checkout: {exc}")
+            await self._transplant_refused(handle, patch, f"could not read the checkout: {exc}", kind=pl.REFUSED_ERROR)
             return False
 
         def mark() -> None:
@@ -1828,7 +1890,9 @@ class Scheduler:
                 # Aborted while the patch was being applied.
                 applied = None
                 self._undo_applied(handle, result, patch)
-                result = pl.TransplantResult(False, handle.abort_reason)
+                result = pl.TransplantResult(
+                    False, handle.abort_reason, kind=pl.REFUSED_ABORTED, buffer_files=result.buffer_files
+                )
             if result.ok:
                 moved = store.update_run(
                     handle.run_id,
@@ -1842,18 +1906,32 @@ class Scheduler:
                 applied = None
                 if not moved:
                     self._undo_applied(handle, result, patch)
-                    result = pl.TransplantResult(False, "its run row moved on (cancelled or taken over)")
+                    result = pl.TransplantResult(
+                        False,
+                        "its run row moved on (cancelled or taken over)",
+                        kind=pl.REFUSED_ROW_MOVED,
+                        buffer_files=result.buffer_files,
+                    )
         except BaseException as exc:
             # Interrupted (a cancelled scheduler) or failed before the commit
             # point: the run never moved; take back what was applied.
             handle.transplanting = False
             if applied is not None:
                 self._undo_applied(handle, applied, patch)
-            await self._transplant_refused(handle, patch, f"moving it into the checkout failed: {exc!r}")
+            await self._transplant_refused(
+                handle, patch, f"moving it into the checkout failed: {exc!r}", kind=pl.REFUSED_ERROR
+            )
             raise
         handle.transplanting = False
         if not result.ok:
-            await self._transplant_refused(handle, patch, result.reason)
+            await self._transplant_refused(
+                handle,
+                patch,
+                result.reason,
+                kind=result.kind or pl.REFUSED_ERROR,
+                files=result.files if result.kind == pl.REFUSED_OVERLAP else (),
+                buffer_files=result.buffer_files,
+            )
             return False
         # Committed: the run belongs to the checkout now.
         handle.promote(Worktree(handle.bead_id, repo, branch, result.base), note)

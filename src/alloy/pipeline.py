@@ -78,7 +78,10 @@ STATE_ABORTED = "aborted"
 
 EVENT_PIPELINE = "pipeline"
 """Informational attention-feed record of a pipeline action (`action`:
-speculate, promoted, aborted, buffer-created, buffer-removed, recovered)."""
+speculate, promoted, refused, given-back, buffer-created, buffer-removed,
+recovered)."""
+ACTION_REFUSED = "refused"
+ACTION_GIVEN_BACK = "given-back"
 
 GIT_TIMEOUT_S = 300
 DU_TIMEOUT_S = 20
@@ -1252,13 +1255,38 @@ def _older(stamp: str | None, now: datetime, age: timedelta) -> bool:
 # -- transplant ------------------------------------------------------------------
 
 
+REFUSED_OVERLAP = "overlap"
+"""A commit since the base changed a file the buffer changed too."""
+REFUSED_APPLY = "apply"
+"""The buffer's patch does not apply to the checkout."""
+REFUSED_CHANGED_SET = "changed-set"
+"""After applying, the checkout's changed set differed from the buffer's (undone)."""
+REFUSED_SUBMODULE = "submodule"
+REFUSED_DIRTY = "dirty"
+"""The primary checkout was not clean."""
+REFUSED_NOT_ANCESTOR = "not-ancestor"
+"""The buffer's base is no longer an ancestor of HEAD."""
+REFUSED_ROW_MOVED = "row-moved"
+"""The run row moved on (cancelled or taken over) before the commit point."""
+REFUSED_ABORTED = "aborted"
+"""An abort (operator cancel, stop) arrived while the patch was being applied."""
+REFUSED_ERROR = "error"
+"""Anything else: git failed, the checkout could not be read, an exception."""
+
+
 @dataclass
 class TransplantResult:
     ok: bool
     reason: str = ""
     base: str = ""
     files: list[str] = field(default_factory=list)
+    """Moved: every file moved into the checkout. Refused as `overlap`: the
+    overlapping files."""
     patch: Path | None = None
+    kind: str = ""
+    """Why it was refused (`REFUSED_*`); empty when it went through."""
+    buffer_files: list[str] = field(default_factory=list)
+    """Every file the buffer changed, as far as it was read."""
 
 
 def transplant(
@@ -1281,64 +1309,80 @@ def transplant(
     caller records the durable 'transplanting' mark there)."""
     repo, buffer = Path(repo), Path(buffer)
     exclude = tuple(exclude)
+    # What the buffer changed, read-only, so a refusal says what it threw away.
+    # Never a reason to fail: a missing buffer is refused below, as before.
+    try:
+        seen = checkout_changes(buffer, exclude=exclude)
+    except (OSError, subprocess.SubprocessError):
+        seen = []
+
+    def refuse(kind: str, why: str, **extra: Any) -> TransplantResult:
+        return TransplantResult(False, why, kind=kind, buffer_files=extra.pop("buffer_files", seen), **extra)
+
     dirty = checkout_changes(repo, exclude=exclude)
     if dirty:
-        return TransplantResult(False, f"the primary checkout is not clean ({', '.join(dirty[:5])})")
+        return refuse(REFUSED_DIRTY, f"the primary checkout is not clean ({', '.join(dirty[:5])})")
     head = _git(["rev-parse", "HEAD"], repo).stdout.strip()
     if base != head and not _is_ancestor(repo, base, head):
-        return TransplantResult(False, f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}")
+        return refuse(REFUSED_NOT_ANCESTOR, f"the buffer's base {base[:12]} is not an ancestor of HEAD {head[:12]}")
     try:
         _changed, submodules = _status_changes(buffer, exclude)
     except BackupFailed as exc:
-        return TransplantResult(False, f"could not read the buffer's changes: {exc}")
+        return refuse(REFUSED_ERROR, f"could not read the buffer's changes: {exc}")
     if submodules:
-        return TransplantResult(
-            False,
+        return refuse(
+            REFUSED_SUBMODULE,
             f"the buffer changed submodule(s) {', '.join(submodules[:5])}; a transplant carries only the "
             "gitlink, never the edits inside",
         )
     snapshot = _snapshot(buffer, base, exclude)
     if isinstance(snapshot, TransplantResult):
+        snapshot.buffer_files = seen
         return snapshot
     tree_id, mine = snapshot
     if not mine:
         return TransplantResult(True, "nothing to transplant", base=head)
+    mine = sorted(mine)
     moved = set(_changed_names([base, head], repo)) if base != head else set()
     overlap = sorted(set(mine) & moved)
     if overlap:
         why = f"commits since its base {base[:12]} changed files this bead also changed: {', '.join(overlap[:10])}"
-        return TransplantResult(False, why, base=head)
+        return refuse(REFUSED_OVERLAP, why, base=head, files=overlap, buffer_files=mine)
     refused = _write_patch(repo, buffer, base, tree_id, patch_path)
     if refused is not None:
-        return TransplantResult(False, refused, base=head)
+        return refuse(refused[0], refused[1], base=head, buffer_files=mine)
     if before_apply is not None:
         before_apply()
     applied = _git(["apply", "--binary", str(patch_path)], repo)
     if applied.returncode != 0:
         # `git apply` is all-or-nothing: a failure left the checkout as it was.
-        return TransplantResult(False, f"applying the buffer's patch failed: {applied.stderr.strip()[:300]}", base=head)
+        why = f"applying the buffer's patch failed: {applied.stderr.strip()[:300]}"
+        return refuse(REFUSED_APPLY, why, base=head, buffer_files=mine)
     now = checkout_changes(repo, exclude=exclude)
     if set(now) != set(mine):
         undo_transplant(repo, patch_path)
         unexpected = sorted(set(now) ^ set(mine))[:10]
-        return TransplantResult(False, f"after the transplant the checkout changed {unexpected} unexpectedly; undone")
-    return TransplantResult(True, base=head, files=sorted(mine), patch=patch_path)
+        why = f"after the transplant the checkout changed {unexpected} unexpectedly; undone"
+        return refuse(REFUSED_CHANGED_SET, why, buffer_files=mine)
+    return TransplantResult(True, base=head, files=mine, patch=patch_path, buffer_files=mine)
 
 
 def _snapshot(buffer: Path, base: str, exclude: tuple[str, ...]) -> tuple[str, list[str]] | TransplantResult:
     """Stage the buffer's work in its own index and write it as a tree (no
     commit, no ref): (tree id, paths changed since `base`)."""
     if _git(["add", "-A", "--", ".", *_own_excludes(exclude)], buffer).returncode != 0:
-        return TransplantResult(False, f"could not stage the buffer's work in {buffer}")
+        return TransplantResult(False, f"could not stage the buffer's work in {buffer}", kind=REFUSED_ERROR)
     tree = _git(["write-tree"], buffer)
     if tree.returncode != 0:
-        return TransplantResult(False, f"could not snapshot the buffer: {tree.stderr.strip()[:200]}")
+        why = f"could not snapshot the buffer: {tree.stderr.strip()[:200]}"
+        return TransplantResult(False, why, kind=REFUSED_ERROR)
     tree_id = tree.stdout.strip()
     return tree_id, _changed_names([base, tree_id], buffer)
 
 
-def _write_patch(repo: Path, buffer: Path, base: str, tree_id: str, patch_path: Path) -> str | None:
-    """Write the buffer's binary patch and check it applies to `repo`; why not, or None."""
+def _write_patch(repo: Path, buffer: Path, base: str, tree_id: str, patch_path: Path) -> tuple[str, str] | None:
+    """Write the buffer's binary patch and check it applies to `repo`; (refusal
+    class, why) when not, or None."""
     diff = subprocess.run(
         ["git", "diff", "--binary", "--full-index", "--no-renames", base, tree_id],
         cwd=str(buffer),
@@ -1346,12 +1390,12 @@ def _write_patch(repo: Path, buffer: Path, base: str, tree_id: str, patch_path: 
         timeout=GIT_TIMEOUT_S,
     )
     if diff.returncode != 0:
-        return f"could not diff the buffer: {diff.stderr.decode(errors='replace')[:200]}"
+        return REFUSED_ERROR, f"could not diff the buffer: {diff.stderr.decode(errors='replace')[:200]}"
     patch_path.parent.mkdir(parents=True, exist_ok=True)
     patch_path.write_bytes(diff.stdout)
     check = _git(["apply", "--check", "--binary", str(patch_path)], repo)
     if check.returncode != 0:
-        return f"the buffer's patch does not apply: {check.stderr.strip()[:300]}"
+        return REFUSED_APPLY, f"the buffer's patch does not apply: {check.stderr.strip()[:300]}"
     return None
 
 
@@ -1565,6 +1609,62 @@ def available_mib(meminfo: Path = Path("/proc/meminfo")) -> int | None:
     return None
 
 
+def _usage(call: dict[str, Any]) -> dict[str, Any]:
+    try:
+        usage = json.loads(call.get("usage_json") or "{}")
+    except ValueError:
+        return {}
+    return usage if isinstance(usage, dict) else {}
+
+
+def _first(usage: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = usage.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def call_spend(calls: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """What `agent_calls` rows cost: `pre_calls`, `pre_agent_s`,
+    `pre_cost_usd` (notional for subscription runners), `pre_uncached_in`
+    and `pre_out` tokens. Uncached input is the input count less the cached
+    count where the runner reports one (OpenAI-style counts include the
+    cached tokens; Claude's `input_tokens` already leaves them out)."""
+    calls = list(calls)
+    cost = uncached = out = 0.0
+    for call in calls:
+        usage = _usage(call)
+        cost += _first(usage, "cost_usd", "total_cost_usd") or 0.0
+        given = _first(usage, "input_tokens", "inputTokens", "prompt_tokens") or 0
+        cached = _first(usage, "cached_input_tokens", "cached_tokens") or 0
+        uncached += max(0, given - cached)
+        out += _first(usage, "output_tokens", "outputTokens", "completion_tokens") or 0
+    return {
+        "pre_calls": len(calls),
+        "pre_agent_s": round(sum(float(c.get("duration_s") or 0) for c in calls), 1),
+        "pre_cost_usd": round(cost, 4),
+        "pre_uncached_in": int(uncached),
+        "pre_out": int(out),
+    }
+
+
+def red_gate_checks(store: Any, run_id: str | None, since: datetime) -> int:
+    """Landing-gate checks of `run_id` started at or after `since` that did
+    not pass (exit code other than 0, or timed out)."""
+    from alloy.check_stats import STAGE_GATE
+
+    if not run_id:
+        return 0
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM check_runs WHERE run_id = ? AND stage = ? AND started_at >= ? "
+            "AND ((exit_code IS NOT NULL AND exit_code != 0) OR timed_out = 1)",
+            (run_id, STAGE_GATE, since.isoformat()),
+        ).fetchone()
+    return int(row[0] if row else 0)
+
+
 # -- the scheduler's handle on one speculative run ----------------------------------------
 
 
@@ -1595,6 +1695,15 @@ class SpeculativeHandle:
     applying the patch): an abort is recorded but waits for it (`abort`)."""
     started_at: datetime = field(default_factory=utcnow)
     locks: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+    discovered_from_head: bool = False
+    """The bead is a bug an Alloy run of the head bead filed
+    (`alloy_discovered_in_run`), for the refusal events."""
+    refusal: dict[str, Any] | None = None
+    """Set when the transplant was refused: `class`, `files`, `buffer_files`
+    (`_speculate` emits the `refused` event once the work is parked)."""
+    given_back: dict[str, Any] | None = None
+    """Set when the run ended before its first check: `class` (the graph's
+    outcome) and `buffer_files` (`given-back` event)."""
 
     def __post_init__(self) -> None:
         self.registry = Registry(self.store)

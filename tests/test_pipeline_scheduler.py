@@ -249,6 +249,126 @@ async def test_a_transplant_conflict_gives_the_bead_back_and_it_runs_again_in_pl
     assert final["worktree"] == str(beads_project) and final["run_id"] != handle.run_id
 
 
+def _pipeline_events(engine: Engine, action: str) -> list[dict]:
+    return [e for e in engine.store.events.read() if e.get("event") == pl.EVENT_PIPELINE and e.get("action") == action]
+
+
+@pytest.mark.parametrize(
+    ("kind", "head_write", "spec_write", "overlap"),
+    [
+        # A commit since the base changed a file the bead changed too.
+        (
+            "overlap",
+            {"path": "README.md", "content": "# project\nA\n"},
+            {"path": "README.md", "content": "# B\n"},
+            ["README.md"],
+        ),
+        # No shared file, but the patch cannot apply: the head made `notes` a
+        # file, the bead adds `notes/b.md`.
+        ("apply", {"path": "notes", "content": "A's notes\n"}, {"path": "notes/b.md", "content": "B\n"}, []),
+    ],
+)
+async def test_a_refused_transplant_emits_a_refused_event_with_class_and_spend(
+    setup, beads_project, fake_harnesses, kind, head_write, spec_write, overlap
+):
+    engine, scheduler, sentinel = setup
+    fake_harnesses.configure(
+        two_bead_script(
+            [writes_tests("a"), writes_tests("b", extra_write=[spec_write]), writes_tests("b")],
+            [implement_entry("a", extra_write=[head_write]), implement_entry("b")],
+        )
+    )
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+
+    [event] = _pipeline_events(engine, "refused")
+    assert event["bead"] == bead_b and event["run"] == handle.run_id
+    assert event["class"] == kind
+    assert event["files"] == overlap
+    assert spec_write["path"] in event["buffer_files"] and "tests/test_b.py" in event["buffer_files"]
+    assert event["head"] == bead_a and event["head_run"] == engine.store.latest_run_for_bead(bead_a)["run_id"]
+    assert event["head_red_checks"] == 0
+    assert event["discovered_from_head"] is False
+    calls = engine.store.agent_calls(handle.run_id)
+    assert calls and event["pre_calls"] == len(calls)
+    assert event["pre_agent_s"] == pytest.approx(sum(c["duration_s"] for c in calls), abs=0.051)
+    assert event["pre_uncached_in"] > 0 and event["pre_out"] > 0
+    assert event["pre_cost_usd"] == pl.call_spend(calls)["pre_cost_usd"]
+    assert event["wait_s"] > 0
+    assert event["parked"] and Path(event["parked"]).is_file()
+    assert spec_write["content"] in Path(event["parked"]).read_text(encoding="utf-8")
+    assert _pipeline_events(engine, "given-back") == []
+
+
+async def test_a_speculative_run_that_ends_before_its_first_check_emits_a_given_back_event(
+    setup, beads_project, fake_harnesses
+):
+    engine, scheduler, sentinel = setup
+    cannot = {"text": "cannot write the tests", "exit": 1, "write": [{"path": "notes/b.md", "content": "draft\n"}]}
+    script = two_bead_script([writes_tests("a"), *[cannot] * 6], [implement_entry("a")])
+    # Every fallback runner of the tests role fails for B as well.
+    script.update({f"tests@{runner}": [cannot] * 6 for runner in ("claude", "codex", "freehand", "pi")})
+    fake_harnesses.configure(script)
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await asyncio.wait_for(asyncio.shield(handle.task), 60)
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+    assert engine.store.get_run(handle.run_id)["outcome_reason"].startswith(pl.REASON_PREFIX)
+    [event] = _pipeline_events(engine, "given-back")
+    assert event["bead"] == bead_b and event["run"] == handle.run_id
+    assert event["class"] == "waiting-human"
+    assert event["files"] == [] and "notes/b.md" in event["buffer_files"]
+    assert event["head"] == bead_a and event["head_red_checks"] == 0
+    assert event["pre_calls"] == len(engine.store.agent_calls(handle.run_id)) > 0
+    assert event["parked"] and "draft" in Path(event["parked"]).read_text(encoding="utf-8")
+    assert _pipeline_events(engine, "refused") == []
+
+
+def test_a_transplant_names_the_class_of_its_refusal(beads_project, alloy_home):
+    """`TransplantResult.kind` says why, so nobody parses the reason text."""
+    engine = Engine.open(beads_project, alloy_home)
+    base = git(beads_project, "rev-parse", "HEAD")
+    pool = pl.Buffers(
+        repo=beads_project, root=engine.paths.root, store=engine.store, settings=pl.PipelineSettings(depth=2)
+    )
+    _index, slot = pool.acquire("t-b", base)
+    (slot / "README.md").write_text("# B\n", encoding="utf-8")
+    patch = engine.paths.root / "transplant-test.patch"
+
+    (beads_project / "stray.txt").write_text("draft\n", encoding="utf-8")
+    dirty = pl.transplant(beads_project, slot, base, patch)
+    assert (dirty.ok, dirty.kind) == (False, pl.REFUSED_DIRTY)
+    (beads_project / "stray.txt").unlink()
+
+    (beads_project / "README.md").write_text("# A\n", encoding="utf-8")
+    git(beads_project, "commit", "-qam", "A")
+    moved = pl.transplant(beads_project, slot, base, patch)
+    assert (moved.ok, moved.kind, moved.files) == (False, pl.REFUSED_OVERLAP, ["README.md"])
+    assert moved.buffer_files == ["README.md"]
+
+    git(beads_project, "reset", "-q", "--hard", base)
+    git(beads_project, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    rewritten = pl.transplant(beads_project, slot, "0" * 40, patch)
+    assert (rewritten.ok, rewritten.kind) == (False, pl.REFUSED_NOT_ANCESTOR)
+
+    missing = pl.transplant(beads_project, slot.parent / "slot-9", base, patch)
+    assert (missing.ok, missing.kind, missing.buffer_files) == (False, pl.REFUSED_ERROR, [])
+
+
 # -- operator actions ----------------------------------------------------------------------
 
 

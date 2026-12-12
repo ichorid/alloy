@@ -891,7 +891,7 @@ class Engine:
             if pipeline is not None and pipeline.promoted is None:
                 # Ended without ever reaching a check (no transplant): nothing
                 # it did may land or wait for a human from a buffer.
-                return self._settle_unpromoted(bead, run_id, final)
+                return self._settle_unpromoted(bead, run_id, final, pipeline)
             try:
                 result = self._settle(ctx, bead, recipe_name, run_id, final)
             except Exception:
@@ -968,7 +968,7 @@ class Engine:
                 raise  # not ours: the scheduler itself is going down
             return RunResult(bead_id, run_id, Outcome.CANCELLED.value, reason=reason, worktree=str(handle.path))
 
-    def _settle_unpromoted(self, bead: Bead, run_id: str, final: dict[str, Any]) -> RunResult:
+    def _settle_unpromoted(self, bead: Bead, run_id: str, final: dict[str, Any], handle: Any = None) -> RunResult:
         """A speculative run whose graph ended before its first check. A
         crash already booked it failed (`_invoke`); every other ending --
         a done verdict, a human gate, a reroute, a failure -- gives the bead
@@ -983,6 +983,13 @@ class Engine:
             + (f": {why}" if why else "")
             + "; the bead runs again in place"
         )
+        if handle is not None and handle.given_back is None:
+            # For the scheduler's `given-back` event (emitted once the work is parked).
+            try:
+                changed = pl.checkout_changes(Path(handle.path)) if handle.path else []
+            except Exception:
+                changed = []
+            handle.given_back = {"class": outcome or "no-outcome", "files": [], "buffer_files": changed}
         pl.book_abort(self, run_id, bead.id, reason, expect=self._owned())
         return RunResult(bead.id, run_id, Outcome.CANCELLED.value, reason=reason)
 
