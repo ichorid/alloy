@@ -484,6 +484,47 @@ def test_the_speculative_pick_skips_what_must_not_run_beside_the_head(beads_proj
     assert picked is not None and picked.id == eligible
 
 
+def test_a_bug_the_head_filed_is_never_chosen_speculatively(beads_project, alloy_home, tmp_path):
+    """The head's own red checks file bugs (`create_bug`, discovered-from the
+    head, `alloy_discovered_in_run` = the head's run). The head often fixes
+    them itself when its gate goes red, so such a bug never starts beside it;
+    a bug another run filed still may."""
+    gate, _sentinel = gate_command(tmp_path)
+    write_recipe(beads_project, gate)
+    engine = Engine.open(beads_project, alloy_home)
+    scheduler = Scheduler(engine=engine, poll_seconds=0.05, pipeline=pl.PipelineSettings(depth=2))
+    head = bd_create(beads_project, "head", priority=0, alloy_recipe="pipe")
+    engine.store.create_run(
+        run_id="head-run",
+        bead_id=head,
+        thread_id="head-run",
+        recipe="pipe",
+        repo=beads_project,
+        worktree=str(beads_project),
+        branch="",
+        log_dir=None,
+    )
+
+    def file_bug(title: str, run_id: str, priority: int) -> str:
+        return engine.beads.create_bug(
+            title=title,
+            description="a check went red",
+            acceptance="the check passes",
+            discovered_from=head,
+            priority=priority,
+            labels=[bd.LABEL_BUG],
+            metadata={bd.META_DISCOVERED_IN_RUN: run_id, bd.META_RECIPE: "pipe"},
+        )
+
+    file_bug("the head's own bug", "head-run", 1)
+    assert scheduler.next_speculative(head, "head-run") is None
+
+    elsewhere = file_bug("a bug an earlier run filed", "earlier-run", 2)
+    picked = scheduler.next_speculative(head, "head-run")
+
+    assert picked is not None and picked.id == elsewhere
+
+
 async def test_no_speculation_unless_the_head_is_in_its_landing_gate(setup, beads_project):
     engine, scheduler, _sentinel = setup
     head = bd_create(beads_project, "head", priority=0, alloy_recipe="pipe")

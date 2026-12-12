@@ -1562,7 +1562,7 @@ class Scheduler:
         head_unit = self._top_level_unit(head_bead)
         changed: list[str] | None = None
         for bead in ready:
-            if not self._may_speculate(bead, head_bead, head_unit, known):
+            if not self._may_speculate(bead, head_bead, head_run, head_unit, known):
                 continue
             if self._dispatch_holder(bead.id, ignore_runs=frozenset({head_run})) is not None:
                 return None  # something besides the head holds dispatch
@@ -1576,11 +1576,15 @@ class Scheduler:
             return bead
         return None
 
-    def _may_speculate(self, bead: bd.Bead, head_bead: str, head_unit: str, known: set[str]) -> bool:
+    def _may_speculate(self, bead: bd.Bead, head_bead: str, head_run: str, head_unit: str, known: set[str]) -> bool:
         """The per-bead half of `next_speculative`'s rules (docs/pipeline.md)."""
         store, repo = self.engine.store, self.engine.repo
         name = bead.recipe or self._default_recipe
         if bead.id == head_bead or bead.manual or bead.issue_type == "epic" or name not in known:
+            return False
+        if head_run and bead.metadata.get(bd.META_DISCOVERED_IN_RUN) == head_run:
+            # A bug the head's own checks filed: the head often fixes it itself
+            # once its gate goes red, so its speculative work would only collide.
             return False
         config = self._recipe(name)
         if config is None or not config.pipeline.speculative or (config.graph or name) == SCRIPT_GRAPH:

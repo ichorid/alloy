@@ -273,6 +273,7 @@ all of these:
 - not the head, not manual, not an epic, has a known recipe;
 - its recipe allows it: `pipeline: {speculative: false}` opts a recipe out, and the script graph never runs speculatively;
 - not a known-red bead (its first step is a check);
+- not a bug the head's own run filed: its `alloy_discovered_in_run` metadata (written by `create_bug` for every Alloy-filed bug) is not the head's run id. The head often fixes such a bug itself once its gate goes red, and the speculative work would then only collide with the head's fix (`test_a_bug_the_head_filed_is_never_chosen_speculatively`). The `discovered-from` dependency is not read: `Bead` does not carry dependencies;
 - no unfinished run to continue, and its latest run was not given back by the pipeline;
 - not in the head's top-level unit (epic children stay strictly sequential);
 - its recipe's dispatch policy and a red gate batch do not skip it;
