@@ -856,6 +856,8 @@ class Store:
         except _Rollback:
             return False
         self._refresh_outcomes(op["bead_id"])
+        if run is not None and run_fields.get("status") in TERMINAL_RUN_STATUSES:
+            self._close_pipeline_record(run["run_id"], run_fields["status"], run_fields.get("outcome_reason") or "")
         return True
 
     def block_landing(self, bead_id: str, assignee: str, op_id: str | None = None) -> None:
@@ -900,12 +902,15 @@ class Store:
         no event: a hand landing announces the bead's one terminal outcome."""
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            return _guarded_update(
+            booked = _guarded_update(
                 conn,
                 run["run_id"],
                 {**fields, "updated_at": utcnow().isoformat()},
                 {"status": run["status"], "pid": run.get("pid")},
             )
+        if booked and fields.get("status") in TERMINAL_RUN_STATUSES:
+            self._close_pipeline_record(run["run_id"], fields["status"], fields.get("outcome_reason") or "")
+        return booked
 
     @property
     def events(self) -> EventLog:
@@ -1003,7 +1008,20 @@ class Store:
         if ok:
             self.set_finished_runs_since_last_review(self.finished_runs_since_last_review() + 1)
             self._refresh_outcomes(bead_id, run_id)
+            self._close_pipeline_record(run_id, status, reason)
         return ok
+
+    def _close_pipeline_record(self, run_id: str, status: str, reason: str) -> None:
+        """A promoted speculative run is an ordinary run in the checkout: it
+        can end through a resume, an orphan adoption or `alloy cancel`, never
+        back in the scheduler's hands. Its `pipeline_runs` row closes here,
+        whoever booked it. Statistics only: never raises."""
+        try:
+            from alloy.pipeline import close_promoted
+
+            close_promoted(self, run_id, outcome=status, reason=reason)
+        except Exception:
+            pass
 
     def _refresh_outcomes(self, bead_id: str | None, run_id: str | None = None) -> None:
         """Statistics only (alloy.call_outcomes): never raises."""

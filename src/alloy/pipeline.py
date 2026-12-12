@@ -895,6 +895,19 @@ class Registry:
         self.update_run(run_id, ended_at=utcnow().isoformat(), outcome=outcome, reason=reason)
 
 
+def close_promoted(store: Any, run_id: str, *, outcome: str, reason: str = "") -> bool:
+    """Close the open `pipeline_runs` row of a promoted run that has just
+    ended (`Store.finish_run`); True when it did. An unpromoted row is left
+    to the pipeline's own booking (`book_abort`, recovery), and a root that
+    never pipelined is not touched."""
+    registry = Registry(store)
+    row = registry.run(run_id)
+    if row is None or row.get("ended_at") or not row.get("promoted_at"):
+        return False
+    registry.finish_run(run_id, outcome=outcome, reason=reason)
+    return True
+
+
 # -- buffers --------------------------------------------------------------------
 
 LOCK_DIR = "pipeline-locks"

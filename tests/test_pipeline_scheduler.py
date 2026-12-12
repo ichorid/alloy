@@ -362,6 +362,71 @@ async def test_a_given_back_run_records_its_parked_patch_and_base(setup, beads_p
     assert event["parked"] == row["parked_patch"]
 
 
+async def test_a_promoted_run_that_lands_closes_its_pipeline_record(setup, beads_project, fake_harnesses):
+    """A promoted run that leaves the scheduler's hands before it ends -- here
+    its implementer fails, so it waits for a human, and `alloy resume` lands
+    it -- still closes its `pipeline_runs` row when it lands."""
+    engine, scheduler, sentinel = setup
+    broken = {"text": "harness outage", "exit": 1}
+    script = two_bead_script([writes_tests("a"), writes_tests("b")], [implement_entry("a"), *[broken] * 6])
+    script.update({f"implement@{runner}": [broken] * 6 for runner in ("claude", "codex", "freehand", "pi")})
+    fake_harnesses.configure(script)
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bead_b = bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await until(lambda: handle.at_boundary, what="B at its transplant point")
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+    assert await asyncio.wait_for(scheduler.tick(), 120) is True
+    assert engine.store.get_run(handle.run_id)["status"] == "waiting-human"
+    record = pl.Registry(engine.store).run(handle.run_id)
+    assert record["promoted_at"] and record["ended_at"] is None, "still open while it waits"
+
+    fake_harnesses.reset_calls()
+    fake_harnesses.configure(two_bead_script([writes_tests("b")], [implement_entry("b")]))
+    result = await asyncio.wait_for(engine.resume(bead_b), 120)
+
+    assert result.run_id == handle.run_id and engine.store.get_run(handle.run_id)["status"] == RUN_DONE
+    record = pl.Registry(engine.store).run(handle.run_id)
+    assert record["ended_at"] and record["outcome"] == RUN_DONE
+
+
+def test_every_terminal_booking_of_a_promoted_run_closes_its_pipeline_record(beads_project, alloy_home):
+    """Whoever books the run (a resumed run, an adopted orphan, `alloy
+    cancel`, a hand landing), its open pipeline record closes with it; an unpromoted one is
+    left to the pipeline's own booking (`book_abort`, outcome `aborted`)."""
+    engine = Engine.open(beads_project, alloy_home)
+    registry = pl.Registry(engine.store)
+    for run_id, promoted in (("promoted", True), ("unpromoted", False), ("hand-landed", True)):
+        engine.store.create_run(
+            run_id=run_id,
+            bead_id=f"t-{run_id}",
+            thread_id=run_id,
+            recipe="tdd-loop",
+            repo=beads_project,
+            worktree=str(beads_project),
+            branch="",
+            log_dir=None,
+        )
+        registry.start_run(run_id, bead_id=f"t-{run_id}", slot=1, head_run_id="h", head_bead_id="t-h", base="x")
+        if promoted:
+            registry.update_run(run_id, promoted_at="2026-12-12T09:00:00+00:00", promoted_base="y")
+        if run_id == "hand-landed":
+            fields = {"status": RUN_DONE, "outcome": "done", "outcome_reason": "hand-landed on abc: fixed"}
+            assert engine.store.book_landed_run(engine.store.get_run(run_id), fields)
+        else:
+            engine.store.finish_run(run_id, status=RUN_CANCELLED, outcome="cancelled", reason="cancelled by operator")
+
+    landed = registry.run("hand-landed")
+    assert landed["ended_at"] and (landed["outcome"], landed["reason"]) == (RUN_DONE, "hand-landed on abc: fixed")
+    promoted = registry.run("promoted")
+    assert promoted["ended_at"] and (promoted["outcome"], promoted["reason"]) == (RUN_CANCELLED, "cancelled by operator")
+    assert registry.run("unpromoted")["ended_at"] is None
+
+
 def test_a_transplant_names_the_class_of_its_refusal(beads_project, alloy_home):
     """`TransplantResult.kind` says why, so nobody parses the reason text."""
     engine = Engine.open(beads_project, alloy_home)

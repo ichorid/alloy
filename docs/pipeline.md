@@ -293,6 +293,18 @@ A root that never pipelined keeps its database byte for byte.
 - `pipeline_slots` holds one row per buffer: slot, path, state (`idle`, `speculative`, `transplanting`), bead, owning run id, base, created/updated/last-used times.
 - `pipeline_runs` holds one row per speculative run: head bead and run, base, wait time, buffer sessions, `promoted_at`/`promoted_base`, `ended_at`, outcome, reason, and `parked_patch`/`parked_base`: where a given-back run's work was saved under `parked/` and the commit that patch applies to (written by the scheduler's release and by recovery; null when there was no work).
 
+A promoted run's row closes when the run ends, whoever books it: the
+scheduler, `alloy resume`, an adopted orphan, `alloy cancel` or a hand
+landing (`Store.finish_run`, `close_landing` and `book_landed_run` call
+`pipeline.close_promoted`). Before, only the scheduler's speculative task
+closed it, and only if the run had already ended when that task did; a
+promoted run that waited for a human (or was cancelled by a stop) and then
+landed through a resume kept `ended_at`/`outcome` NULL until the next
+scheduler start (`test_a_promoted_run_that_lands_closes_its_pipeline_record`,
+`test_every_terminal_booking_of_a_promoted_run_closes_its_pipeline_record`).
+An unpromoted row is still closed by the pipeline itself (`book_abort`,
+outcome `aborted`).
+
 Columns added after the tables first shipped (`parked_patch`,
 `parked_base`) are added in place, `ALTER TABLE ... ADD COLUMN`, on the
 first pipeline write of a newer Alloy; an older database upgrades on the
@@ -474,6 +486,7 @@ shows only the (empty) pipeline line. To drop them:
 | head lands a change to a file the speculative run touched | Transplant refused; bead given back; work in `parked/`; a `refused` event (`class: overlap`) records the files and the spend thrown away. |
 | crash between `git apply` and the run-row update | Recovery reverses the patch; bead given back. |
 | crash after the run-row update | The run is in place; adopted like any orphan; buffer released without saving. |
+| promoted run waits for a human, then is resumed, adopted, cancelled or hand-landed | Its `pipeline_runs` row closes when that run ends, with the run's status as outcome. |
 | reverse patch fails after a crash | `stalled` event (stage `pipeline`); the dirty checkout holds dispatch until a human cleans it. |
 | buffer grows beyond `slot_max_mib` | Removed on release; recreated next time. |
 | speculative run waits more than 12 h | Given back. |
