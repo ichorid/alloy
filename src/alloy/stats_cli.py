@@ -100,6 +100,27 @@ def _render_time(p: dict) -> None:
             f"{pipe['aborted']} given back; lane busy {pipe['lane_busy_h']} h, two runs at once {pipe['overlap_h']} h "
             f"(stage hours count each run's own wall time)"
         )
+        classes = ", ".join(f"{k} {v}" for k, v in pipe.get("refused", {}).items()) or "none"
+        causes = ", ".join(f"{k} {v}" for k, v in pipe.get("given_back", {}).items()) or "none"
+        console.print(
+            f"pipeline refusals: {classes}; given back before the first check: {causes}; wasted "
+            f"{pipe.get('wasted_pre_agent_s', 0)} agent s, ${pipe.get('wasted_pre_cost_usd', 0)} notional; "
+            f"hunk reuse {pipe.get('hunk_reuse')}"
+        )
+        _table(
+            "redos after a give-back",
+            pipe.get("redos", []),
+            [
+                "bead",
+                "class",
+                "run",
+                "pre_check_agent_s",
+                "pre_check_cost_usd",
+                "to_first_check_s",
+                "outcome",
+                "hunk_reuse",
+            ],
+        )
 
 
 def _render_checks(p: dict) -> None:

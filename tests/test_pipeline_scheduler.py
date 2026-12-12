@@ -423,7 +423,8 @@ def test_every_terminal_booking_of_a_promoted_run_closes_its_pipeline_record(bea
     landed = registry.run("hand-landed")
     assert landed["ended_at"] and (landed["outcome"], landed["reason"]) == (RUN_DONE, "hand-landed on abc: fixed")
     promoted = registry.run("promoted")
-    assert promoted["ended_at"] and (promoted["outcome"], promoted["reason"]) == (RUN_CANCELLED, "cancelled by operator")
+    assert promoted["ended_at"]
+    assert (promoted["outcome"], promoted["reason"]) == (RUN_CANCELLED, "cancelled by operator")
     assert registry.run("unpromoted")["ended_at"] is None
 
 
@@ -931,6 +932,121 @@ def test_stats_time_attributes_the_pipeline_wait_and_overlap_once(beads_project,
     assert report["pipeline"]["overlap_h"] == pytest.approx(20 / 60, abs=0.01)
     assert report["pipeline"]["lane_busy_h"] == pytest.approx(90 / 60, abs=0.01)
     assert report["pipeline"]["promoted"] == 1
+
+
+def test_stats_time_measures_refusals_and_the_redo_after_them(beads_project, alloy_home):
+    """One refused speculative run and the bead's next run (the redo): the
+    pipeline block counts the refusal by class, the spend it threw away, the
+    redo's spend and wall time up to its first check, its outcome, and how
+    many of the parked patch's hunks the redo's commit carries."""
+    from datetime import timedelta
+
+    from alloy import stats_command
+    from alloy.models import utcnow
+
+    engine = Engine.open(beads_project, alloy_home)
+    store = engine.store
+    t0 = utcnow() - timedelta(hours=2)
+
+    def at(minutes: float) -> str:
+        return (t0 + timedelta(minutes=minutes)).isoformat()
+
+    # The redo's landed commit: it repeats the parked work on mypkg/b.py, not on README.md.
+    base = git(beads_project, "rev-parse", "HEAD")
+    (beads_project / "mypkg" / "b.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    git(beads_project, "add", "-A")
+    git(beads_project, "commit", "-qm", "t-b: redo")
+    sha = git(beads_project, "rev-parse", "HEAD")
+    git(beads_project, "reset", "-q", "--hard", base)
+    parked = alloy_home / "parked" / "t-b-pipeline-0123456789ab.patch"
+    parked.parent.mkdir(parents=True)
+    parked.write_text(
+        "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # project\n+B was here\n"
+        "diff --git a/mypkg/b.py b/mypkg/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/mypkg/b.py\n"
+        "@@ -0,0 +1,2 @@\n+def value():\n+    return 1\n",
+        encoding="utf-8",
+    )
+
+    runs = (
+        ("spec", 0, 5, "cancelled", "pipeline: could not move into the checkout: commits since ...", None),
+        ("redo", 10, 40, "done", "", sha),
+    )
+    for run_id, start, end, status, reason, committed in runs:
+        store.create_run(
+            run_id=run_id,
+            bead_id="t-b",
+            thread_id=run_id,
+            recipe="tdd-loop",
+            repo=beads_project,
+            worktree=str(beads_project),
+            branch="",
+            log_dir=None,
+        )
+        with store.connect() as conn:
+            conn.execute(
+                "UPDATE runs SET started_at = ?, ended_at = ?, status = ?, outcome_reason = ?, committed_sha = ? "
+                "WHERE run_id = ?",
+                (at(start), at(end), status, reason, committed, run_id),
+            )
+    calls = (
+        ("spec", 1, 60.0, 0.10),
+        ("spec", 3, 30.0, 0.05),
+        ("redo", 11, 100.0, 0.20),
+        ("redo", 12, 50.0, 0.04),
+        ("redo", 20, 200.0, 0.50),  # after its first check: not counted
+    )
+    with store.connect() as conn:
+        for run_id, minute, seconds, cost in calls:
+            conn.execute(
+                "INSERT INTO agent_calls (run_id, bead_id, role, runner, prompt_hash, started_at, ended_at, "
+                "duration_s, exit_code, ok, usage_json) "
+                "VALUES (?, 't-b', 'implement', 'claude', 'h', ?, ?, ?, 0, 1, ?)",
+                (run_id, at(minute), at(minute + seconds / 60), seconds, json.dumps({"total_cost_usd": cost})),
+            )
+        for minute in (15, 30):
+            conn.execute(
+                "INSERT INTO check_runs (run_id, bead_id, stage, command, kind, started_at, outcome) "
+                "VALUES ('redo', 't-b', 'loop', 'pytest', 'test', ?, 'passed')",
+                (at(minute),),
+            )
+    registry = pl.Registry(store)
+    registry.start_run("spec", bead_id="t-b", slot=1, head_run_id="head", head_bead_id="t-a", base=base)
+    registry.record_parked("spec", str(parked), base)
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE pipeline_runs SET started_at = ?, ended_at = ?, outcome = 'aborted' WHERE run_id = 'spec'",
+            (at(0), at(5)),
+        )
+    store.events.emit(
+        pl.EVENT_PIPELINE,
+        bead="t-b",
+        run="spec",
+        reason="transplant refused (overlap)",
+        action="refused",
+        **{"class": "overlap", "pre_agent_s": 90.0, "pre_cost_usd": 0.15, "parked": str(parked)},
+    )
+
+    report = stats_command.build(
+        "time",
+        stats_command.load(store.path, alloy_home / "events.jsonl", since=t0 - timedelta(minutes=1)),
+    )
+
+    pipe = report["pipeline"]
+    assert pipe["refused"] == {"overlap": 1} and pipe["given_back"] == {}
+    assert pipe["wasted_pre_agent_s"] == 90.0 and pipe["wasted_pre_cost_usd"] == pytest.approx(0.15)
+    [redo] = pipe["redos"]
+    assert redo == {
+        "bead": "t-b",
+        "after_run": "spec",
+        "class": "overlap",
+        "run": "redo",
+        "pre_check_agent_s": 150.0,
+        "pre_check_cost_usd": pytest.approx(0.24),
+        "to_first_check_s": 300.0,
+        "outcome": "done",
+        "hunk_reuse": 0.5,
+    }
+    assert pipe["hunk_reuse"] == 0.5
 
 
 def test_status_shows_the_buffers_only_once_a_root_pipelined(beads_project, alloy_home):

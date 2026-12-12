@@ -415,6 +415,12 @@ fits Tentura's 6.3 GB `.dart_tool`) is removed and recreated on next use.
   - Run wall time stays per run, so overlapped clock time is still counted once per run that was active. That is the right base for per-bead cost.
   - The speculative wait is reported as its own stage, `pipeline wait (speculative run at its transplant point)`, and is subtracted from "paused (waiting for a human)". It is not double counted as human time.
   - Once the root has pipelined, a `pipeline` block adds `lane_busy_h` (the union of run intervals: clock time with at least one run active) and `overlap_h` (clock time with two runs active), plus counts of speculative, promoted and given-back runs. Compare `lane_busy_h` with `wall_h` to see the overlap gain.
+  - The same block measures what refusals cost, to decide whether a repair step is worth building (`test_stats_time_measures_refusals_and_the_redo_after_them`):
+    - `refused`: `refused` events by `class`; `given_back`: `given-back` events by `class` (rule 5);
+    - `wasted_pre_agent_s`, `wasted_pre_cost_usd`: the sum of their `pre_agent_s` and `pre_cost_usd`;
+    - `redos`: one row for each run whose reason starts with `pipeline: ` and that has a next run of the same bead (the redo): `bead`, `after_run`, `class` (from the event, null without one), `run`, `pre_check_agent_s` and `pre_check_cost_usd` (the redo's agent calls that started before its first check; all of them when it ran none), `to_first_check_s` (redo start to its first check), `outcome` (`done`, `human` for `waiting-human`, `open` while it runs, else the run status: `cancelled`, `failed`) and `hunk_reuse`;
+    - `hunk_reuse` (per redo and the mean): the share of the parked patch's hunks that the redo's landed commit carries. A hunk counts when every non-blank line it adds is among the lines the commit adds to the same file (whitespace at either end ignored); a hunk that only removes lines counts when the commit removes them all. Null without a parked patch or a landed commit. It estimates how much speculative work a repair step could have kept.
+  - The parked patch is read from `pipeline_runs.parked_patch` (else the event's `parked`), the commit with `git show` in the run's repository; both are read-only, and anything unreadable leaves `hunk_reuse` null.
 - **`scheduler.json`**: `pipeline_depth` is recorded only when it is 2.
 
 ### 8. Memory

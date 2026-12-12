@@ -15,6 +15,7 @@ import json
 import math
 import sqlite3
 import statistics
+import subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -92,6 +93,10 @@ class StatsData:
     pipeline_runs: list[dict] = field(default_factory=list)
     """Speculative runs (alloy.pipeline) started in the window."""
     has_pipeline: bool = False
+    parked_texts: dict[str, str] = field(default_factory=dict)
+    """Parked patch (path -> text) of each given-back run with a redo."""
+    commit_diffs: dict[str, str] = field(default_factory=dict)
+    """`git show` of each redo's landed commit (sha -> diff)."""
 
     @property
     def since_iso(self) -> str:
@@ -159,7 +164,41 @@ def load(db_path: Path, events_path: Path | None, *, since: datetime, bead: str 
             conn.close()
     if events_path is not None and Path(events_path).exists():
         data.events = [e for e in EventLog(Path(events_path)).read(since=since) if _bead_match(e.get("bead"), bead)]
+    if data.has_pipeline:
+        _load_redo_sources(data)
     return data
+
+
+PARKED_READ_CAP = 2 * 1024 * 1024
+COMMIT_READ_CAP = 8 * 1024 * 1024
+
+
+def _load_redo_sources(data: StatsData) -> None:
+    """The parked patch of every given-back run that has a redo, and the
+    redo's landed commit, for `hunk_reuse`. Read-only (files, `git show`);
+    anything unreadable is simply missing."""
+    for given, redo in _redo_pairs(data):
+        path = _parked_path(data, given["run_id"])
+        if path and path not in data.parked_texts:
+            try:
+                with open(path, "rb") as handle:
+                    data.parked_texts[path] = handle.read(PARKED_READ_CAP).decode("utf-8", errors="replace")
+            except OSError:
+                pass
+        sha = redo.get("committed_sha")
+        if sha and sha != "none" and redo.get("repo") and sha not in data.commit_diffs:
+            try:
+                proc = subprocess.run(
+                    ["git", "--no-optional-locks", "show", "--format=", "--no-renames", "--no-color", "--no-ext-diff"]
+                    + [sha],
+                    cwd=str(redo["repo"]),
+                    capture_output=True,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0:
+                data.commit_diffs[sha] = proc.stdout[:COMMIT_READ_CAP].decode("utf-8", errors="replace")
 
 
 # -- small helpers ------------------------------------------------------------
@@ -384,6 +423,9 @@ def _pipeline_time(data: StatsData, now: datetime) -> dict[str, Any]:
             outcomes["aborted"] += 1
         else:
             outcomes["open"] += 1
+    gave_back = [e for e in _give_back_events(data).values()]
+    redos = [_redo_row(data, given, redo) for given, redo in _redo_pairs(data)]
+    reuse = [row["hunk_reuse"] for row in redos if row["hunk_reuse"] is not None]
     return {
         "speculative_runs": len(data.pipeline_runs),
         "promoted": outcomes["promoted"],
@@ -391,7 +433,141 @@ def _pipeline_time(data: StatsData, now: datetime) -> dict[str, Any]:
         "lane_busy_h": _hours(busy),
         "overlap_h": _hours(overlap),
         "wait_h": _hours(sum(float(r.get("wait_s") or 0) for r in data.pipeline_runs)),
+        "refused": _by_class(gave_back, "refused"),
+        "given_back": _by_class(gave_back, "given-back"),
+        "wasted_pre_agent_s": round(sum(float(e.get("pre_agent_s") or 0) for e in gave_back), 1),
+        "wasted_pre_cost_usd": round(sum(float(e.get("pre_cost_usd") or 0) for e in gave_back), 4),
+        "redos": redos,
+        "hunk_reuse": round(sum(reuse) / len(reuse), 2) if reuse else None,
     }
+
+
+_GIVE_BACK_ACTIONS = ("refused", "given-back")
+_PIPELINE_REASON = "pipeline: "  # alloy.pipeline.REASON_PREFIX
+
+
+def _give_back_events(data: StatsData) -> dict[str, dict]:
+    """run id -> its `pipeline` refused / given-back event (alloy.pipeline)."""
+    return {
+        str(e.get("run")): e
+        for e in data.events
+        if e.get("event") == "pipeline" and e.get("action") in _GIVE_BACK_ACTIONS and e.get("run")
+    }
+
+
+def _by_class(events: list[dict], action: str) -> dict[str, int]:
+    return dict(sorted(Counter(str(e.get("class") or "error") for e in events if e.get("action") == action).items()))
+
+
+def _redo_pairs(data: StatsData) -> list[tuple[dict, dict]]:
+    """(a run the pipeline gave back, the bead's next run) for every run in
+    the window whose reason starts with `pipeline: ` and that has a next run."""
+    by_bead: dict[str, list[dict]] = defaultdict(list)
+    for run in data.bead_runs or data.runs:
+        by_bead[run["bead_id"]].append(run)
+    pairs = []
+    for run in data.runs:
+        if not (run.get("outcome_reason") or "").startswith(_PIPELINE_REASON):
+            continue
+        started = run.get("started_at") or ""
+        later = sorted(
+            (r for r in by_bead[run["bead_id"]] if (r.get("started_at") or "") > started),
+            key=lambda r: r.get("started_at") or "",
+        )
+        if later:
+            pairs.append((run, later[0]))
+    return pairs
+
+
+def _parked_path(data: StatsData, run_id: str) -> str | None:
+    row = next((r for r in data.pipeline_runs if r["run_id"] == run_id), None) or {}
+    event = _give_back_events(data).get(run_id) or {}
+    return row.get("parked_patch") or event.get("parked") or None
+
+
+_REDO_OUTCOMES = {"done": "done", "waiting-human": "human", "running": "open", "claiming": "open"}
+
+
+def _redo_row(data: StatsData, given: dict, redo: dict) -> dict[str, Any]:
+    """The redo's spend and wall time up to its first check, its outcome, and
+    the share of the parked hunks its landed commit carries."""
+    from alloy.pipeline import call_spend
+
+    checks = sorted(c["started_at"] for c in data.checks if c["run_id"] == redo["run_id"] and c.get("started_at"))
+    first = _parse(checks[0]) if checks else None
+    calls = [
+        c
+        for c in data.calls
+        if c["run_id"] == redo["run_id"] and (first is None or (_parse(c.get("started_at")) or first) < first)
+    ]
+    spend = call_spend(calls)
+    started = _parse(redo.get("started_at"))
+    event = _give_back_events(data).get(given["run_id"]) or {}
+    parked = data.parked_texts.get(_parked_path(data, given["run_id"]) or "")
+    diff = data.commit_diffs.get(redo.get("committed_sha") or "")
+    return {
+        "bead": redo["bead_id"],
+        "after_run": given["run_id"],
+        "class": event.get("class"),
+        "run": redo["run_id"],
+        "pre_check_agent_s": spend["pre_agent_s"],
+        "pre_check_cost_usd": spend["pre_cost_usd"],
+        "to_first_check_s": round((first - started).total_seconds(), 1) if first and started else None,
+        "outcome": _REDO_OUTCOMES.get(redo.get("status") or "", redo.get("status")),
+        "hunk_reuse": hunk_reuse(parked, diff) if parked is not None and diff is not None else None,
+    }
+
+
+def _diff_hunks(text: str) -> list[tuple[str, list[str], list[str]]]:
+    """(file, removed lines, added lines) per hunk of a unified git diff.
+    Binary hunks carry no lines and are left out."""
+    hunks: list[tuple[str, list[str], list[str]]] = []
+    old = new = ""
+    current: tuple[str, list[str], list[str]] | None = None
+    in_header = False
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            current, in_header, old, new = None, True, "", ""
+        elif in_header and line.startswith("--- "):
+            old = line[4:].strip().removeprefix("a/")
+        elif in_header and line.startswith("+++ "):
+            new = line[4:].strip().removeprefix("b/")
+        elif line.startswith("@@"):
+            in_header = False
+            name = new if new and new != "/dev/null" else old
+            current = (name, [], [])
+            hunks.append(current)
+        elif current is not None and not in_header:
+            if line.startswith("+"):
+                current[2].append(line[1:])
+            elif line.startswith("-"):
+                current[1].append(line[1:])
+    return hunks
+
+
+def hunk_reuse(parked: str, landed: str) -> float | None:
+    """The share of the parked patch's hunks the landed commit carries: a
+    hunk counts when every non-blank line it adds is among the lines the
+    commit adds to the same file (whitespace at either end ignored); a hunk
+    that only removes, when every line it removes is among the commit's
+    removed lines. None when the patch has no hunk. An estimate of how much
+    of the speculative work a repair could have kept."""
+    hunks = [h for h in _diff_hunks(parked) if any(s.strip() for s in h[1] + h[2])]
+    if not hunks:
+        return None
+    added: dict[str, set[str]] = defaultdict(set)
+    removed: dict[str, set[str]] = defaultdict(set)
+    for name, minus, plus in _diff_hunks(landed):
+        added[name].update(line.strip() for line in plus)
+        removed[name].update(line.strip() for line in minus)
+    kept = 0
+    for name, minus, plus in hunks:
+        wanted = [line.strip() for line in plus if line.strip()]
+        pool = added[name]
+        if not wanted:
+            wanted, pool = [line.strip() for line in minus if line.strip()], removed[name]
+        kept += all(line in pool for line in wanted)
+    return round(kept / len(hunks), 2)
 
 
 def _parse_ts(value: Any) -> datetime | None:
