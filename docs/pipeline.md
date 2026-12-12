@@ -291,7 +291,15 @@ open.
 A root that never pipelined keeps its database byte for byte.
 
 - `pipeline_slots` holds one row per buffer: slot, path, state (`idle`, `speculative`, `transplanting`), bead, owning run id, base, created/updated/last-used times.
-- `pipeline_runs` holds one row per speculative run: head bead and run, base, wait time, buffer sessions, `promoted_at`/`promoted_base`, `ended_at`, outcome, reason.
+- `pipeline_runs` holds one row per speculative run: head bead and run, base, wait time, buffer sessions, `promoted_at`/`promoted_base`, `ended_at`, outcome, reason, and `parked_patch`/`parked_base`: where a given-back run's work was saved under `parked/` and the commit that patch applies to (written by the scheduler's release and by recovery; null when there was no work).
+
+Columns added after the tables first shipped (`parked_patch`,
+`parked_base`) are added in place, `ALTER TABLE ... ADD COLUMN`, on the
+first pipeline write of a newer Alloy; an older database upgrades on the
+next restart and keeps every row. Reads never migrate, so `alloy status`
+and `alloy stats` still work on an old database (the new columns read as
+missing). Tests: `test_an_old_pipeline_runs_table_gains_the_parked_columns_in_place`,
+`test_a_given_back_run_records_its_parked_patch_and_base`.
 
 **Every create and remove is logged and emitted.** Each action logs a
 line and emits an attention-feed event `pipeline` with an `action` field:

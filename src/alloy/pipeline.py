@@ -709,10 +709,34 @@ _SCHEMA = (
         promoted_base TEXT,
         ended_at TEXT,
         outcome TEXT,
-        reason TEXT
+        reason TEXT,
+        parked_patch TEXT,
+        parked_base TEXT
     )""",
 )
 _TABLES = ("pipeline_slots", "pipeline_runs")
+_ADDED_COLUMNS = {
+    "pipeline_runs": {
+        "parked_patch": "TEXT",
+        "parked_base": "TEXT",
+    },
+}
+"""Columns added after the tables first shipped: a database created by an
+older Alloy gains them in place on its first pipeline write (`ALTER TABLE ...
+ADD COLUMN`, additive only). Reads never migrate."""
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in _ADDED_COLUMNS.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for column, declaration in columns.items():
+            if column in existing:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise  # another process added it meanwhile: fine; anything else is not
 
 
 @dataclass
@@ -728,6 +752,7 @@ class Registry:
         with self.store.connect() as conn:
             for statement in _SCHEMA:
                 conn.execute(statement)
+            _add_missing_columns(conn)
             yield conn
 
     def exists(self) -> bool:
@@ -855,6 +880,11 @@ class Registry:
             return frozenset(json.loads(row.get("sessions_json") or "[]"))
         except ValueError:
             return frozenset()
+
+    def record_parked(self, run_id: str, patch: str | None, base: str | None) -> None:
+        """Where a given-back run's work was saved, and the commit it applies to."""
+        if patch and self.run(run_id) is not None:
+            self.update_run(run_id, parked_patch=str(patch), parked_base=base or None)
 
     def finish_run(self, run_id: str, *, outcome: str, reason: str = "") -> None:
         row = self.run(run_id)
@@ -1502,6 +1532,11 @@ def _recover_run(engine: Any, buffers: Buffers, run_id: str) -> list[str]:
             log.warning("pipeline: recovery leaves slot-%s for a later sweep: %s", slot["slot"], exc)
         except Exception:
             log.exception("pipeline: could not release slot-%s", slot["slot"])
+    if patch_file:
+        try:
+            registry.record_parked(run_id, patch_file, slot.get("base_commit") if slot else None)
+        except Exception:
+            log.warning("pipeline: could not record where %s's work was parked", run_id, exc_info=True)
     status = (record or {}).get("status")
     if record is None:
         registry.finish_run(run_id, outcome="missing", reason="no run row")

@@ -78,6 +78,73 @@ def test_reading_the_registry_never_creates_its_tables(store: Store):
     assert not {name for name in names if name.startswith("pipeline")}
 
 
+# The tables exactly as Alloy 34a071ca created them: the live lane databases
+# have these, and must upgrade in place on the next restart.
+_OLD_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS pipeline_slots (
+        slot INTEGER PRIMARY KEY,
+        path TEXT NOT NULL,
+        state TEXT NOT NULL,
+        role TEXT,
+        bead_id TEXT,
+        run_id TEXT,
+        base_commit TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_used_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS pipeline_runs (
+        run_id TEXT PRIMARY KEY,
+        bead_id TEXT NOT NULL,
+        slot INTEGER,
+        head_run_id TEXT,
+        head_bead_id TEXT,
+        base_commit TEXT,
+        started_at TEXT NOT NULL,
+        waiting_since TEXT,
+        wait_s REAL NOT NULL DEFAULT 0,
+        sessions_json TEXT NOT NULL DEFAULT '[]',
+        promoted_at TEXT,
+        promoted_base TEXT,
+        ended_at TEXT,
+        outcome TEXT,
+        reason TEXT
+    )""",
+)
+
+
+def test_an_old_pipeline_runs_table_gains_the_parked_columns_in_place(store: Store):
+    with store.connect() as conn:
+        for statement in _OLD_SCHEMA:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO pipeline_runs (run_id, bead_id, slot, base_commit, started_at, wait_s, ended_at, outcome, reason) "
+            "VALUES ('old', 't-1', 1, 'abc', '2026-12-11T10:00:00+00:00', 12.5, '2026-12-11T10:05:00+00:00', "
+            "'aborted', 'pipeline: refused')"
+        )
+    registry = pl.Registry(store)
+    assert "parked_patch" not in registry.run("old"), "a read never migrates"
+
+    registry.update_run("old", parked_patch="/root/parked/t-1-pipeline-0123.patch", parked_base="abc")
+    registry.start_run("new", bead_id="t-2", slot=1, head_run_id="h", head_bead_id="t-0", base="def")
+
+    old = registry.run("old")
+    assert old["parked_patch"] == "/root/parked/t-1-pipeline-0123.patch" and old["parked_base"] == "abc"
+    assert (old["wait_s"], old["outcome"], old["reason"]) == (12.5, "aborted", "pipeline: refused")
+    new = registry.run("new")
+    assert new["parked_patch"] is None and new["parked_base"] is None
+    # A second writer (another process, the same upgrade) finds the columns there.
+    pl.Registry(store).update_run("new", parked_patch="p2", parked_base="def")
+    assert registry.run("new")["parked_patch"] == "p2"
+
+
+def test_a_new_registry_has_the_parked_columns(store: Store):
+    pl.Registry(store).start_run("r", bead_id="t-1", slot=1, head_run_id=None, head_bead_id=None, base="abc")
+    with store.connect() as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(pipeline_runs)")}
+    assert {"parked_patch", "parked_base"} <= columns
+
+
 # -- buffers ---------------------------------------------------------------------
 
 

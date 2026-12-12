@@ -1637,6 +1637,7 @@ class Scheduler:
                     patch = await self._release_buffer(handle.slot)
                     if patch:
                         log.info("pipeline: %s's speculative work saved to %s", handle.bead_id, patch)
+                        self._record_parked(handle, patch)
                 if handle.promoted is None and (handle.refusal or handle.given_back):
                     self._report_give_back(handle, patch)
                 if handle.run_id:
@@ -1648,6 +1649,15 @@ class Scheduler:
             finally:
                 if self._spec is handle:
                     self._spec = None
+
+    def _record_parked(self, handle: "pl.SpeculativeHandle", patch: str) -> None:
+        """Keep the parked patch and its base on the run's record (never fatal)."""
+        if not handle.run_id:
+            return
+        try:
+            pl.Registry(self.engine.store).record_parked(handle.run_id, patch, handle.base)
+        except Exception:
+            log.warning("pipeline: could not record where %s's work was parked", handle.bead_id, exc_info=True)
 
     def _report_give_back(self, handle: "pl.SpeculativeHandle", parked: str | None) -> None:
         """The `refused` (transplant) or `given-back` (ended before its first

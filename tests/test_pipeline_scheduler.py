@@ -338,6 +338,30 @@ async def test_a_speculative_run_that_ends_before_its_first_check_emits_a_given_
     assert _pipeline_events(engine, "refused") == []
 
 
+async def test_a_given_back_run_records_its_parked_patch_and_base(setup, beads_project, fake_harnesses):
+    engine, scheduler, sentinel = setup
+    cannot = {"text": "cannot write the tests", "exit": 1, "write": [{"path": "notes/b.md", "content": "draft\n"}]}
+    script = two_bead_script([writes_tests("a"), *[cannot] * 6], [implement_entry("a")])
+    script.update({f"tests@{runner}": [cannot] * 6 for runner in ("claude", "codex", "freehand", "pi")})
+    fake_harnesses.configure(script)
+    bead_a = bd_create(beads_project, "A", priority=0, alloy_recipe="pipe")
+    bd_create(beads_project, "B", priority=1, alloy_recipe="pipe")
+
+    head = asyncio.create_task(scheduler.tick())
+    await until(lambda: stage_of(engine, bead_a) == "landing-gate", what="A in its gate")
+    handle = await scheduler.maybe_speculate()
+    await asyncio.wait_for(asyncio.shield(handle.task), 60)
+    sentinel.touch()
+    assert await asyncio.wait_for(head, 60) is True
+
+    row = pl.Registry(engine.store).run(handle.run_id)
+    assert row["parked_patch"] and Path(row["parked_patch"]).is_file()
+    assert "draft" in Path(row["parked_patch"]).read_text(encoding="utf-8")
+    assert row["parked_base"] == handle.base
+    [event] = _pipeline_events(engine, "given-back")
+    assert event["parked"] == row["parked_patch"]
+
+
 def test_a_transplant_names_the_class_of_its_refusal(beads_project, alloy_home):
     """`TransplantResult.kind` says why, so nobody parses the reason text."""
     engine = Engine.open(beads_project, alloy_home)
@@ -479,7 +503,10 @@ async def test_a_killed_scheduler_leaks_no_buffer_branch_or_run(setup, beads_pro
     assert bead_b not in recovered
     spec = engine.store.get_run(spec["run_id"])
     assert spec["status"] == RUN_CANCELLED and spec["outcome_reason"].startswith(pl.REASON_PREFIX)
-    assert list((engine.paths.root / "parked").glob(f"{bead_b}-pipeline-*.patch"))
+    parked = list((engine.paths.root / "parked").glob(f"{bead_b}-pipeline-*.patch"))
+    assert parked
+    record = pl.Registry(engine.store).run(spec["run_id"])
+    assert (record["parked_patch"], record["parked_base"]) == (str(parked[0]), spec["base_commit"])
     assert engine.beads.show(bead_a).status == bd.STATUS_DONE, "the head was adopted in place and landed"
     assert engine.beads.show(bead_b).status == bd.STATUS_READY
     assert git(beads_project, "status", "--porcelain") == ""
