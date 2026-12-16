@@ -11,8 +11,8 @@
 #
 # Tunables (environment):
 #   ALLOY_CPU_PCT=80         share of the currently allowed cores Alloy may use
-#   ALLOY_MEM_HIGH_PCT=70    % of RAM where the kernel starts throttling Alloy
-#   ALLOY_MEM_MAX_PCT=80     % of RAM where the OOM killer fires inside Alloy only
+#   ALLOY_MEM_HIGH_PCT=50    % of RAM where the kernel starts throttling Alloy
+#   ALLOY_MEM_MAX_PCT=58     % of RAM where the OOM killer fires inside Alloy only
 #   ALLOY_OOMD_PRESSURE=40%  systemd-oomd kills in alloy.slice first above this
 #                            memory pressure (only if systemd-oomd is active)
 #   ALLOY_TASKS_MAX=4096     max processes/threads in alloy.slice
@@ -28,8 +28,8 @@
 set -euo pipefail
 
 CPU_PCT="${ALLOY_CPU_PCT:-80}"
-MEM_HIGH_PCT="${ALLOY_MEM_HIGH_PCT:-70}"
-MEM_MAX_PCT="${ALLOY_MEM_MAX_PCT:-80}"
+MEM_HIGH_PCT="${ALLOY_MEM_HIGH_PCT:-50}"
+MEM_MAX_PCT="${ALLOY_MEM_MAX_PCT:-58}"
 OOMD_PRESSURE="${ALLOY_OOMD_PRESSURE:-40%}"
 TASKS_MAX="${ALLOY_TASKS_MAX:-4096}"
 SLICE="alloy.slice"
@@ -139,7 +139,10 @@ fi
 unit_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 unit_file="$unit_dir/$SLICE"
 
+# OOMPolicy=continue: a runaway test process killed by the kernel must not make
+# systemd stop the whole scope (and with it the scheduler), as on 2026-12-16 09:07.
 cmd=(systemd-run --user --scope --quiet --collect --slice="$SLICE"
+     --property=OOMPolicy=continue
      --unit="alloy-$(date +%Y%m%d-%H%M%S)-$$"
      "${prio[@]}" "$alloy_bin" "$@")
 
