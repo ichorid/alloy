@@ -16,6 +16,12 @@ adapts it to headless use by Alloy:
 - It adds `call_usage` to the `result` event: this call's tokens. Freehand's own
   `usage` counts the whole session, and a resumed or forked session starts with
   its parent's counters.
+- It passes every bash command through `rtk rewrite`, the engine behind rtk's
+  Claude Code and Codex hooks, so `git status` runs as `rtk git status` and its
+  output reaches the model condensed. Freehand's own `pre_bash` hook can only
+  block a command, not change it. Commands rtk does not rewrite run unchanged,
+  and so does every command on any rtk failure. Test runners stay raw: rtk
+  would cut their output to a summary. ALLOY_FREEHAND_RTK=0 turns this off.
 
 Standard library and Freehand only: it must not import Alloy, which is not
 installed in Freehand's environment.
@@ -25,11 +31,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 CODEX_BASE = "https://chatgpt.com/backend-api/codex"
 CODEX_AUTH_ENV = "ALLOY_FREEHAND_CODEX_AUTH"
+RTK_ENV = "ALLOY_FREEHAND_RTK"
+RTK_TIMEOUT_S = 2.0
+# A rewrite that sends a test runner through rtk is dropped: rtk filters test
+# output down to a summary, and gates and the model need the failure detail.
+RTK_KEEP_RAW = re.compile(
+    r"\brtk\s+(?:pytest|jest|vitest|playwright|rspec|phpunit|pest|paratest|ctest|phpt|test|err|make"
+    r"|\S+(?:\s+run)?\s+(?:test|nextest))(?=[\s;&|)]|$)"
+)
 COUNTERS = (
     "model_calls",
     "tool_calls",
@@ -88,6 +105,50 @@ def fork_in_argv(argv: list[str], find, fork) -> list[str]:
     return out
 
 
+def find_rtk() -> str | None:
+    found = shutil.which("rtk")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "rtk"
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else None
+
+
+def rtk_rewrite(command: str, rtk: str, run=None) -> str:
+    """`command` as rtk's hooks would run it; unchanged if rtk declines, fails
+    or is slow, or if the rewrite would filter a test runner."""
+    if not command.strip():
+        return command
+    try:
+        done = (run or subprocess.run)(
+            [rtk, "rewrite", command],
+            capture_output=True,
+            text=True,
+            timeout=RTK_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return command
+    # 0 and 3 both print a rewrite; 3 only defers approval, which Freehand never asks.
+    rewritten = (done.stdout or "").rstrip("\n")
+    if done.returncode not in (0, 3) or not rewritten.strip() or RTK_KEEP_RAW.search(rewritten):
+        return command
+    return rewritten
+
+
+def route_bash_through_rtk(agent_class, rtk: str) -> None:
+    tool_bash = agent_class.tool_bash
+
+    def tool_bash_via_rtk(self, args, k):
+        command = str(args.get("command") or "")
+        rewritten = rtk_rewrite(command, rtk)
+        if rewritten != command:
+            self.journal("alloy_rtk_rewrite", command=command, rewritten=rewritten)
+            args = {**args, "command": rewritten}
+        return tool_bash(self, args, k)
+
+    agent_class.tool_bash = tool_bash_via_rtk
+
+
 def install(cwd: Path) -> None:
     from freehand import session, ui
     from freehand.runtime import providers
@@ -115,6 +176,19 @@ def install(cwd: Path) -> None:
         emit(self, obj)
 
     ui.JsonEvents.emit = emit_with_call_usage
+
+    rtk = find_rtk() if os.environ.get(RTK_ENV) != "0" else None
+    if not rtk:
+        return
+    try:
+        from freehand.runtime.agent import Agent
+    except ImportError:  # a Freehand without this module: commands run as they come
+        return
+    # The rewritten command calls `rtk` by name in Freehand's shell.
+    rtk_dir = str(Path(rtk).parent)
+    if rtk_dir not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = rtk_dir + os.pathsep + os.environ.get("PATH", "")
+    route_bash_through_rtk(Agent, rtk)
 
 
 def main() -> int:

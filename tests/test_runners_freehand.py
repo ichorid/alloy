@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import types
@@ -181,17 +182,38 @@ def fake_freehand(monkeypatch):
     runtime = types.ModuleType("freehand.runtime")
     runtime.__path__ = []
     providers = types.SimpleNamespace(_post=post)
+    ran: list[str] = []
+    journal: list[dict] = []
+
+    class Agent:
+        def tool_bash(self, args, k):
+            ran.append(args["command"])
+            return "[exit 0, 0.0s]"
+
+        def journal(self, kind, **fields):
+            journal.append({"kind": kind, **fields})
+
+    agent = types.SimpleNamespace(Agent=Agent)
     package.session, package.ui, package.runtime, runtime.providers = session, ui, runtime, providers
+    runtime.agent = agent
     for name, module in {
         "freehand": package,
         "freehand.session": session,
         "freehand.ui": ui,
         "freehand.runtime": runtime,
         "freehand.runtime.providers": providers,
+        "freehand.runtime.agent": agent,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     return types.SimpleNamespace(
-        trusted=trusted, posted=posted, emitted=emitted, JsonEvents=JsonEvents, providers=providers
+        trusted=trusted,
+        posted=posted,
+        emitted=emitted,
+        JsonEvents=JsonEvents,
+        providers=providers,
+        Agent=Agent,
+        ran=ran,
+        journal=journal,
     )
 
 
@@ -270,3 +292,67 @@ def test_fork_makes_a_copy_and_resumes_it(tmp_path):
     assert shim.fork_in_argv(["-p", "-", "--resume", "x"], None, None) == ["-p", "-", "--resume", "x"]
     unknown = ["-p", "-", "--resume", "nope", "--fork"]
     assert shim.fork_in_argv(unknown, lambda prefix: None, fork) == unknown
+
+
+def fake_rtk(rewrites: dict[str, tuple[int, str]]):
+    def run(argv, **kwargs):
+        assert argv[1] == "rewrite" and kwargs["timeout"] == shim.RTK_TIMEOUT_S
+        code, out = rewrites.get(argv[2], (1, ""))
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "out", "expected"),
+    [
+        ("git status", 3, "rtk git status\n", "rtk git status"),
+        ("cd x && git log -5", 0, "cd x && rtk git log -5\n", "cd x && rtk git log -5"),
+        ("sh -c 'exit 3'", 1, "", "sh -c 'exit 3'"),  # rtk declines
+        ("rm -rf x", 2, "", "rm -rf x"),  # a deny is Freehand's business, not rtk's
+        ("pytest -q", 3, "rtk pytest -q\n", "pytest -q"),  # test runners stay raw
+        ("uv run pytest", 3, "uv run rtk pytest\n", "uv run pytest"),
+        ("go test ./...", 3, "rtk go test ./...\n", "go test ./..."),
+        ("npm run test", 3, "rtk npm run test\n", "npm run test"),
+        ("make check", 3, "rtk make check\n", "make check"),
+        ("cat test/a.py", 3, "rtk read test/a.py\n", "rtk read test/a.py"),
+    ],
+)
+def test_rtk_rewrite_follows_rtk_but_keeps_test_runners_raw(command, code, out, expected):
+    assert shim.rtk_rewrite(command, "rtk", run=fake_rtk({command: (code, out)})) == expected
+
+
+def test_rtk_rewrite_fails_open():
+    def slow(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(argv[0])
+
+    assert shim.rtk_rewrite("git status", "rtk", run=slow) == "git status"
+    assert shim.rtk_rewrite("git status", "/no/rtk", run=missing) == "git status"
+
+
+def test_shim_runs_bash_through_rtk_and_journals_it(fake_freehand, tmp_path, monkeypatch):
+    monkeypatch.delenv(shim.RTK_ENV, raising=False)
+    monkeypatch.setattr(shim, "find_rtk", lambda: "/opt/rtk/bin/rtk")
+    monkeypatch.setattr(shim.subprocess, "run", fake_rtk({"git status": (3, "rtk git status\n")}))
+    monkeypatch.setenv("PATH", "/usr/bin")
+    shim.install(tmp_path)
+    args = {"command": "git status"}
+    fake_freehand.Agent().tool_bash(args, 0)
+    fake_freehand.Agent().tool_bash({"command": "flutter test"}, 1)
+    assert fake_freehand.ran == ["rtk git status", "flutter test"]
+    assert args == {"command": "git status"}  # the model's own call is not edited
+    assert fake_freehand.journal == [
+        {"kind": "alloy_rtk_rewrite", "command": "git status", "rewritten": "rtk git status"}
+    ]
+    assert os.environ["PATH"].split(os.pathsep)[0] == "/opt/rtk/bin"
+
+
+def test_alloy_freehand_rtk_0_leaves_bash_alone(fake_freehand, tmp_path, monkeypatch):
+    monkeypatch.setenv(shim.RTK_ENV, "0")
+    monkeypatch.setattr(shim, "find_rtk", lambda: "/opt/rtk/bin/rtk")
+    shim.install(tmp_path)
+    fake_freehand.Agent().tool_bash({"command": "git status"}, 0)
+    assert fake_freehand.ran == ["git status"]
