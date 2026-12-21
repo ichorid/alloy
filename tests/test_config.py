@@ -123,7 +123,7 @@ def test_builtin_recipe_complex_tier_chain(recipe_name):
     fb1 = complex_.fallback
     assert fb1 is not None
     assert fb1.runner == "claude-write"
-    assert fb1.model == "claude-sonnet-5-5"
+    assert fb1.model == "claude-sonnet-5-6"
     assert fb1.effort is None
 
     fb2 = fb1.fallback

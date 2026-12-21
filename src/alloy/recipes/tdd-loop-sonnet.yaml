@@ -1,7 +1,7 @@
 name: tdd-loop-sonnet
 
 # Same as tdd-loop, except the medium tier implements with Claude Sonnet first
-# and falls back to Codex (gpt-6.1-sol). The complex tier goes Opus 5.5, Codex gpt-6.1-sol (max), then GLM.
+# and falls back to Codex (gpt-6.1-sol). The complex tier goes Opus 5.6, Codex gpt-6.1-sol (max), then GLM.
 # The tests role is tiered too, and tests_review adds an independent read-only
 # check of the tests before implementation. The verifier stays on cursor.
 
@@ -22,7 +22,7 @@ complexity:
       - {runner: freehand, model: gpt-6.1-sol, effort: high}
       - {runner: codex, model: gpt-6.1-sol, effort: high}
     complex:
-      - {runner: claude-write, model: claude-sonnet-5-5}
+      - {runner: claude-write, model: claude-sonnet-5-6}
       - {runner: freehand, model: gpt-6.1-sol, effort: max}
       - {runner: codex, model: gpt-6.1-sol, effort: max}
       - {runner: cursor, model: glm-5.2-high}

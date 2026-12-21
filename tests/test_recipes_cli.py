@@ -39,7 +39,7 @@ EXPECTED_PROBE_KEYS = {
     ("codex", "gpt-6.1-sol", "high"),
     ("claude-write", "sonnet", "high"),
     ("cursor", "glm-5.2-high", None),
-    ("claude-write", "claude-sonnet-5-5", None),
+    ("claude-write", "claude-sonnet-5-6", None),
     ("freehand", "gpt-6.1-sol", None),
     ("codex", "gpt-6.1-sol", None),
 }

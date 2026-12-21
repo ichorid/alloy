@@ -19,7 +19,7 @@ complexity:
       - {runner: claude-write, model: sonnet, effort: high}
     complex:
       - {runner: cursor, model: glm-5.2-high}
-      - {runner: claude-write, model: claude-sonnet-5-5}
+      - {runner: claude-write, model: claude-sonnet-5-6}
       - {runner: freehand, model: gpt-6.1-sol}
       - {runner: codex, model: gpt-6.1-sol}
 

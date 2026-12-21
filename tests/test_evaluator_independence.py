@@ -12,7 +12,7 @@ from alloy.recipe_commands import evaluator_warnings, model_family
 
 def test_model_family_reads_the_model_then_the_runner():
     assert model_family(RoleSpec(runner="cursor", model="composer-2.5")) == "cursor"
-    assert model_family(RoleSpec(runner="cursor", model="claude-sonnet-5-5")) == "anthropic"
+    assert model_family(RoleSpec(runner="cursor", model="claude-sonnet-5-6")) == "anthropic"
     assert model_family(RoleSpec(runner="claude", model="haiku")) == "anthropic"
     assert model_family(RoleSpec(runner="codex", model=None)) == "openai"
     assert model_family(RoleSpec(runner="jev", model="jev-latest")) is None
