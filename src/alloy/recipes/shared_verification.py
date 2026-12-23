@@ -44,6 +44,7 @@ from alloy.recipes.role_prompts import (
 )
 from alloy.recipes.state import TddState
 from alloy.runtime import LIMIT_REFUSED_KEY, RunContext
+from alloy.step_schema import SessionStep
 from alloy.verify import (
     checks_label,
     detect_commands,
@@ -192,9 +193,9 @@ async def _ask_verifier(
     tests writer's session (the agent that wrote the tests chooses how to
     verify them, without seeing the implementer's turns); otherwise it
     continues the tests session itself, as before."""
-    prompt = verifier_prompt(*prompt_args, **prompt_kwargs)
+    prompt = verifier_prompt(*prompt_args, **prompt_kwargs, handover=ctx.handover())
     resumed_prompt = verifier_prompt(*prompt_args, **prompt_kwargs, resumed=True)
-    schema = VerifierAction.schema_for_agents()
+    schema = SessionStep("verifier", VerifierAction.schema_for_agents())
     exposed = lesson_keys(state, "verifier")
     if can_branch_tests_session(ctx, spec, tests_session, read_only=True) or state.get("verifier_session"):
         try:

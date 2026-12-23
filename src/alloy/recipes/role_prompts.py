@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from alloy.diffs import clip_diff_per_file
+from alloy.handover import HANDOVER_CONTENT, clip_handover
 from alloy.models import (
     CONTRADICTION_KEY_PREFIX,
     MEMORY_RENDER_HEADER,
@@ -213,6 +214,15 @@ JOBS_RULE = """Start any command that may run longer than 5 minutes (a test suit
 Static text: the wait's length comes from `limits.job_wait_minutes` via the
 environment, so the rule stays byte-identical across beads, runs and recipes."""
 
+
+def _handover_section(note: str) -> str:
+    return (
+        "## Handover from the previous agent on this task\n"
+        "Pointers from an agent whose session you do not have. They may be out of date: trust the "
+        "repository where they differ.\n\n" + clip_handover(note)
+    )
+
+
 TESTS_STATIC = f"""Write failing tests for this task. Do not implement the behavior itself.
 
 Requirements:
@@ -241,8 +251,18 @@ Requirements:
   and do not run the whole test suite -- run only the tests you wrote.
 - {JOBS_RULE}
 
+Before you answer, check your tests the way their reviewer will. Split every acceptance
+criterion into its separate requirements (each case, state, side, error path and "never"
+it names is one). For each part, write down the test that covers it and a plausible wrong
+implementation that this test would fail. A part with no test, or whose test would still
+pass for the wrong implementation, is a gap: add or tighten the test. A part that cannot
+honestly be tested goes into `summary`. Also check that no test rejects a correct
+solution (an invented requirement, a pinned implementation detail) and that each one
+fails now because the behaviour is missing, not because the test is broken.
+
 When you are done, answer with the structured output: `summary` (one paragraph naming which
-test files you added or changed and what each asserts) and `baseline_checks`, the exact
+test files you added or changed and what each asserts), `handover` ({HANDOVER_CONTENT})
+and `baseline_checks`, the exact
 shell commands, each with its purpose, that Alloy will run to demonstrate the requested
 behaviour is not implemented yet. Every command must target only the tests you wrote,
 never the whole suite, and must be red right now. Use as few commands as the test runner
@@ -267,6 +287,7 @@ def tests_prompt(
     *,
     memory: str = "",
     resumed: bool = False,
+    handover: str = "",
 ) -> str:
     """`resumed` is the continuation variant sent into the tests writer's own
     session: the brief and repository context are already in its window, so
@@ -275,6 +296,8 @@ def tests_prompt(
     volatile: list[str] = []
     if resumed:
         volatile.append(TESTS_RESUMED)
+    if handover and not resumed:
+        volatile.append(_handover_section(handover))
     if instructions:
         volatile.append(f"## Required changes this iteration\n{instructions}")
     return assemble(
@@ -294,23 +317,26 @@ You are read-only: do not modify any file, run only read-only commands.
 
 You did not write these tests and you have not seen the author's reasoning. First read the
 task and the acceptance criteria and decide, in your own words, what the behaviour must be.
-Only then read the tests and compare. Look for:
-- a criterion no test would fail without (missing coverage), or a test that would pass for
-  a wrong implementation (too weak, asserts nothing that matters -- e.g. it would still pass
-  if every function under test returned nothing);
-- a test that encodes a different reading of the task than the acceptance criteria state,
-  or invents requirements the task does not ask for;
-- a test that pins incidental implementation details and would reject a correct solution;
-- edge cases, error paths and regressions the criteria imply but the tests skip;
-- tests that fail for the wrong reason (import error, typo, missing fixture) instead of
-  the missing behaviour;
-- a test or group name that only makes sense with this task's report in hand (encodes the
-  task's id, iteration count, or the reporter's own narrative) instead of naming the behaviour
-  it guarantees -- flag this as an issue, it is not a style nit.
+Only then read the tests and compare.
 
-Answer "sound" when the tests are a faithful, sufficient specification; small style points
-are not a reason to revise. Answer "revise" only with concrete, actionable `issues`, each
-naming the criterion or test it concerns. Do not write the tests yourself."""
+Put a finding in `issues` only when it is serious; each one sends the tests back to their
+author. Serious means one of:
+- missing coverage: a requirement the criteria state, or an error path they imply, that no
+  test would fail without -- including a test that would still pass for a wrong
+  implementation of it (e.g. if every function under test returned nothing);
+- a broken test: it fails for the wrong reason (import error, typo, missing fixture)
+  instead of the missing behaviour, or it could not pass once the behaviour exists;
+- a test that would reject a correct solution: it encodes a different reading of the task,
+  invents a requirement, or pins an incidental implementation detail.
+
+Everything else goes into `notes`, which are passed on to the implementer and send nothing
+back: extra edge cases beyond the criteria, a stronger assertion for a requirement already
+covered, brittleness that rejects no correct solution, style, and test or group names that
+encode the task's id, iteration or report instead of the behaviour.
+
+Answer "revise" exactly when `issues` is not empty, otherwise "sound". Make each issue and
+note concrete and actionable, naming the criterion or test it concerns. Do not report what
+you merely could not check as an issue. Do not write the tests yourself."""
 
 
 def tests_review_prompt(
@@ -374,7 +400,7 @@ test suite -- run the tests relevant to your change; Alloy runs the full suite w
 - {JOBS_RULE}
 
 Finish with one paragraph inside <summary> and </summary> tags describing what you changed and why, including \
-'tests edited: <paths or none>'.
+'tests edited: <paths or none>'. Then, inside <handover> and </handover> tags, note {HANDOVER_CONTENT}.
 
 {BUG_PROTOCOL}"""
 
@@ -400,6 +426,8 @@ def implement_prompt(
     memory: str = "",
     resumed: bool = False,
     not_ours: str = "",
+    review_notes: Sequence[str] = (),
+    handover: str = "",
 ) -> str:
     """`resumed` is the variant sent into a session that already holds the task:
     a branch of the tests writer's session, or the implementer's own session on
@@ -408,6 +436,8 @@ def implement_prompt(
     if baseline_checks:
         task.append("## Checks that must go green\n" + _render_checks(baseline_checks))
     volatile: list[str] = [IMPLEMENT_RESUMED] if resumed else []
+    if handover and not resumed:
+        volatile.append(_handover_section(handover))
     if failed_check:
         # A repair iteration: a required check went red and the run came
         # straight back here without a judge call.
@@ -422,6 +452,12 @@ def implement_prompt(
         volatile.append("## Previous attempts\n" + _render_history(history))
     if not_ours:
         volatile.append(not_ours)
+    if review_notes:
+        volatile.append(
+            "## Reviewer notes on the tests (not blocking)\nMinor points from the test review. Act on one only "
+            "where it is clearly right -- you may rename a test or add an assertion for it, never weaken or "
+            "delete one.\n" + "\n".join(f"- {note}" for note in review_notes)
+        )
     if instructions:
         volatile.append(f"## Required changes this iteration\n{instructions}")
     return assemble(
@@ -466,6 +502,7 @@ Answer with the structured output:
   "done").
 - reason / next_instructions / confidence: your reasoning, what you did or will do next, and
   how confident you are.
+- handover: {HANDOVER_CONTENT}.
 
 {BUG_PROTOCOL}"""
 
@@ -480,11 +517,14 @@ def fast_track_prompt(
     diff: str = "",
     memory: str = "",
     not_ours: str = "",
+    handover: str = "",
 ) -> str:
     """`not_ours` is `known_red.excused_note`: failing tests Alloy found are
     pre-existing or flaky, which this task must leave alone."""
     task = [_task_layer(brief, acceptance)]
     volatile: list[str] = []
+    if handover:
+        volatile.append(_handover_section(handover))
     if last_checks:
         volatile.append("## Last checks\n" + _render_results(last_checks))
     if diff:
@@ -873,6 +913,7 @@ def verifier_prompt(
     pinned_checks: list[str] | None = None,
     not_ours: str = "",
     gate_only: str = "",
+    handover: str = "",
 ) -> str:
     """`not_ours` is `known_red.excused_note` for the verifier: failing tests
     Alloy already excused, which no check should chase.
@@ -943,6 +984,8 @@ def verifier_prompt(
 ## Budget
 iteration {iteration}; {checks_left_iteration} more check(s) allowed this iteration, \
 {checks_left_run} more in this run"""
+    if handover and not resumed:
+        volatile = f"{_handover_section(handover)}\n\n{volatile}"
     if not_ours:
         volatile = f"{volatile}\n\n{not_ours}"
     if gate_only:

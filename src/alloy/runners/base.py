@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
-from alloy.models import TIMED_OUT_KEY, AgentResult, RunnerUnavailable, clip, prompt_hash, utcnow
+from alloy.models import BAD_STEP_ANSWER_KEY, TIMED_OUT_KEY, AgentResult, RunnerUnavailable, clip, prompt_hash, utcnow
 from alloy.procs import terminate_process_tree
 from alloy.sandbox import wrap_command
 
@@ -425,8 +425,11 @@ class CLIRunner:
 
         text, structured, usage, session_id, failed = self._normalise_parsed(self.parse(stdout, stderr, exit_code))
         ok = exit_code == 0 and not failed
-        if ok and structured_schema and structured is None:
-            structured = extract_json_object(text)
+        problem = None
+        if ok:
+            text, structured, problem = self._checked_answer(structured_schema, text, structured)
+        ok = ok and problem is None
+        usage = {**usage, BAD_STEP_ANSWER_KEY: True} if problem else usage
         return AgentResult(
             runner=self.name,
             model=model,
@@ -441,9 +444,25 @@ class CLIRunner:
             log_path=log_path,
             prompt_hash=digest,
             prefix_hash=prefix,
-            error=None if ok else _failure_message(text, stderr, exit_code),
+            error=None if ok else problem or _failure_message(text, stderr, exit_code),
             session_id=session_id,
         )
+
+    def _checked_answer(
+        self, structured_schema: dict | None, text: str, structured: dict | None
+    ) -> tuple[str, dict | None, str | None]:
+        """`step_answer`, after digging the JSON out of a harness that only
+        answers in text."""
+        if structured_schema and structured is None:
+            structured = extract_json_object(text)
+        return self.step_answer(structured_schema, text, structured)
+
+    def step_answer(
+        self, structured_schema: dict | None, text: str, structured: dict | None
+    ) -> tuple[str, dict | None, str | None]:
+        """`(text, structured, problem)` of a successful call: what the harness
+        answered for the step it was asked, or why that is no valid answer."""
+        return text, structured, None
 
     @staticmethod
     def _normalise_parsed(

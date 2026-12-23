@@ -176,10 +176,12 @@ TestsReviewLabel = Literal["sound", "revise"]
 
 class TestsReview(BaseModel):
     """The tests_review role's verdict: do the tests written for a task really
-    encode its acceptance criteria? `issues` are what the tests role must fix."""
+    encode its acceptance criteria? `issues` are serious defects the tests role must
+    fix; `notes` are smaller points passed on to the implementer."""
 
     verdict: TestsReviewLabel
     issues: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
     reason: str = ""
     confidence: float = 0.0
 
@@ -190,10 +192,11 @@ class TestsReview(BaseModel):
             "properties": {
                 "verdict": {"type": "string", "enum": list(TESTS_REVIEW_VERDICTS)},
                 "issues": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string"},
                 "confidence": {"type": "number"},
             },
-            "required": ["verdict", "issues", "reason", "confidence"],
+            "required": ["verdict", "issues", "notes", "reason", "confidence"],
             "additionalProperties": False,
         }
 
@@ -350,6 +353,11 @@ UNAVAILABLE_KEY = "unavailable"
 
 TIMED_OUT_KEY = "timed_out"
 """usage_json flag on a call Alloy stopped at the role's time limit (see `timed_out`)."""
+
+
+BAD_STEP_ANSWER_KEY = "bad_step_answer"
+"""`AgentResult.usage` flag: the harness finished but did not answer the step
+of the shared StructuredOutput tool it was asked for (`alloy.step_schema`)."""
 
 
 def timed_out(result: "AgentResult") -> bool:
@@ -585,6 +593,7 @@ class TestsOutput(BaseModel):
 
     summary: str = ""
     baseline_checks: list[CheckRequest] = Field(default_factory=list)
+    handover: str = ""
 
     @field_validator("baseline_checks", mode="after")
     @classmethod
@@ -597,6 +606,7 @@ class TestsOutput(BaseModel):
             "type": "object",
             "properties": {
                 "summary": {"type": "string"},
+                "handover": {"type": "string"},
                 "baseline_checks": {
                     "type": "array",
                     "items": {
@@ -683,6 +693,7 @@ class FastTrackVerdict(BaseModel):
     reason: str = ""
     next_instructions: str = ""
     confidence: float = 0.0
+    handover: str = ""
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
@@ -690,6 +701,7 @@ class FastTrackVerdict(BaseModel):
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": list(FAST_TRACK_ACTIONS)},
+                "handover": {"type": "string"},
                 "checks": {
                     "type": "array",
                     "items": {

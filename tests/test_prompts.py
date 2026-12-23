@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from alloy.handover import HANDOVER_CONTENT
 from alloy.prompts import LAYER_SEPARATOR, assemble
 from alloy.recipes.tdd_loop import (
     BUG_PROTOCOL,
@@ -232,8 +233,18 @@ Requirements:
   wait; each return keeps your session's cache warm. (`$ALLOY_BIN` is `alloy` if it is not on PATH.) This is
   for commands you run yourself: a check you hand to Alloy is run to the end by Alloy, so give it the plain command.
 
+Before you answer, check your tests the way their reviewer will. Split every acceptance
+criterion into its separate requirements (each case, state, side, error path and "never"
+it names is one). For each part, write down the test that covers it and a plausible wrong
+implementation that this test would fail. A part with no test, or whose test would still
+pass for the wrong implementation, is a gap: add or tighten the test. A part that cannot
+honestly be tested goes into `summary`. Also check that no test rejects a correct
+solution (an invented requirement, a pinned implementation detail) and that each one
+fails now because the behaviour is missing, not because the test is broken.
+
 When you are done, answer with the structured output: `summary` (one paragraph naming which
-test files you added or changed and what each asserts) and `baseline_checks`, the exact
+test files you added or changed and what each asserts), `handover` ({HANDOVER_CONTENT})
+and `baseline_checks`, the exact
 shell commands, each with its purpose, that Alloy will run to demonstrate the requested
 behaviour is not implemented yet. Every command must target only the tests you wrote,
 never the whole suite, and must be red right now. Use as few commands as the test runner
@@ -288,7 +299,7 @@ test suite -- run the tests relevant to your change; Alloy runs the full suite w
   for commands you run yourself: a check you hand to Alloy is run to the end by Alloy, so give it the plain command.
 
 Finish with one paragraph inside <summary> and </summary> tags describing what you changed and why, including \
-'tests edited: <paths or none>'.
+'tests edited: <paths or none>'. Then, inside <handover> and </handover> tags, note {HANDOVER_CONTENT}.
 
 {BUG_PROTOCOL}"""
 

@@ -32,7 +32,7 @@ Rules:
   wait; each return keeps your session's cache warm. (`$ALLOY_BIN` is `alloy` if it is not on PATH.) This is
   for commands you run yourself: a check you hand to Alloy is run to the end by Alloy, so give it the plain command.
 
-Finish with one paragraph inside <summary> and </summary> tags describing what you changed and why, including 'tests edited: <paths or none>'.
+Finish with one paragraph inside <summary> and </summary> tags describing what you changed and why, including 'tests edited: <paths or none>'. Then, inside <handover> and </handover> tags, note what the next agent on this task needs so it does not have to search again: the relevant files and symbols, test fixtures and helpers, the commands that work here, and traps you hit. Facts only, no narrative, at most 1200 characters. It may not see your session.
 
 If you discover a defect in existing code outside this task's scope (not the failing tests you were asked to make pass, and not your own change), do not fix it or silently work around it.
 If the defect blocks your task, stop and report it.

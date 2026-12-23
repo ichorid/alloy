@@ -549,6 +549,19 @@ chain, cold. Harnesses that cannot fork (cursor) keep the old behaviour, and
 live complexity routing keeps choosing the implementer by tier. Off:
 `sessions: {branch_from_tests: false}`.
 
+The Claude CLI puts `--json-schema` into a tool definition at the start of the
+request, so a fork under another schema misses the whole prompt cache. The
+tests, implement and verifier steps therefore share one StructuredOutput tool
+with a key per step (`alloy.step_schema`); Alloy checks the answer against
+that step's own schema and asks once more in the same session if it is wrong.
+
+**Handover note.** The tests writer, the implementer and fast-track may leave a
+short note (files, symbols, fixtures, commands, traps; at most 1500
+characters) for the next agent on the bead. Only a full prompt carries it: an
+agent that resumes or forks a session is not sent it, while one that starts
+cold (another harness, a fallback, a reroute or escalation, a harness that
+cannot fork) is. Reviewers and judges never get it.
+
 A call stopped at its role's time limit continues its own session once
 (`limits.timeout_resumes: 1`; 0 falls back at once) before the chain moves to
 the fallback: the session's prompt cache is still warm. Only a time-limit stop

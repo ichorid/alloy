@@ -9,6 +9,7 @@ from langgraph.types import Send, interrupt
 
 from alloy.beads import LABEL_BUG, LABEL_HUMAN, LABEL_NEEDS_SPEC, META_DISCOVERED_IN_RUN, META_REFINED
 from alloy.config import RoleSpec
+from alloy.handover import extract_handover
 from alloy.lanes import with_lane
 from alloy.memory_lock import MemoryLockUnavailable, memory_write_lock
 from alloy.memory_meta import make_lesson_meta, update_lesson_meta
@@ -93,6 +94,7 @@ from alloy.recipes.shared_verification import (
     with_session_keys,
 )
 from alloy.recipes.state import CriticInput, TddState
+from alloy.step_schema import SessionStep
 from alloy.worktree import is_test_path, tree_fingerprint
 
 BUDGET_LIMITS: tuple[str, ...] = (
@@ -451,7 +453,7 @@ def _make_node_write_tests(ctx, _capture_bugs):
             state.get("context", {}),
             state.get("instructions", ""),
         )
-        prompt_kwargs = dict(memory=state.get("memory_block", ""))
+        prompt_kwargs = dict(memory=state.get("memory_block", ""), handover=ctx.handover())
         result = await call_in_session(
             ctx,
             "tests",
@@ -459,7 +461,7 @@ def _make_node_write_tests(ctx, _capture_bugs):
             tests_prompt(*prompt_args, **prompt_kwargs),
             tests_prompt(*prompt_args, **prompt_kwargs, resumed=True),
             session_id=session_id,
-            schema=TestsOutput.schema_for_agents(),
+            schema=SessionStep("tests", TestsOutput.schema_for_agents()),
             iteration=0,
             retrieved_keys=lesson_keys(state, "tests"),
         )
@@ -483,6 +485,7 @@ def _make_node_write_tests(ctx, _capture_bugs):
                 ).model_dump(),
             }
         output = _tests_output_from(result)
+        ctx.leave_handover("tests", output.handover)
         update: dict[str, Any] = {
             "stage": "tests",
             "instructions": "",
@@ -681,7 +684,6 @@ def _make_node_review_tests(ctx, _first_available):
             if not answers and role_spec.fallback is not None:
                 spec = _first_available(role_spec.fallback)
                 answers = [r for r in [await review_with(spec) if spec else None] if r]
-            issues = list(dict.fromkeys(i for r in answers if r.verdict != "sound" for i in r.issues))
         else:
             spec = (
                 _first_available(role_spec)
@@ -691,7 +693,12 @@ def _make_node_review_tests(ctx, _first_available):
             if spec is None:
                 return update
             review = await review_with(spec)
-            issues = review.issues if review and review.verdict != "sound" else []
+            answers = [review] if review else []
+        issues = list(dict.fromkeys(i for r in answers if r.verdict != "sound" for i in r.issues))
+        # A "sound" verdict sends nothing back: whatever it listed is a note.
+        notes = list(dict.fromkeys(n for r in answers for n in [*(r.issues if r.verdict == "sound" else []), *r.notes]))
+        # Kept for the implementer; a later review replaces an earlier one's.
+        update["review_notes"] = notes
         if not issues:
             return update
         update["instructions"] = (
@@ -700,6 +707,11 @@ def _make_node_review_tests(ctx, _first_available):
             "it is right), then answer with the corrected baseline_checks:\n"
             + "\n".join(f"- {issue}" for issue in issues)
         )
+        if notes:
+            update["instructions"] += (
+                "\n\nSmaller points, optional -- take one only where it is clearly right:\n"
+                + "\n".join(f"- {note}" for note in notes)
+            )
         return update
 
     return review_tests
@@ -752,6 +764,8 @@ def _make_node_implement(ctx, _capture_bugs):
             previous_instructions=state.get("last_instructions", "") if repairing else "",
             memory=state.get("memory_block", ""),
             not_ours=excused_note(state.get("known_red") or {}, ctx.worktree.base_commit),
+            review_notes=state.get("review_notes") or [],
+            handover=ctx.handover(),
         )
         # The tests writer implements, in its own branch of its session.
         result, implement_session = await call_on_branch(
@@ -765,6 +779,7 @@ def _make_node_implement(ctx, _capture_bugs):
             # choice wins over branching the tests writer's session.
             tests_session=None if live_tiered else state.get("tests_session"),
             read_only=False,
+            schema=SessionStep("implement"),
             iteration=iteration,
             retrieved_keys=lesson_keys(state, "implement"),
         )
@@ -790,7 +805,11 @@ def _make_node_implement(ctx, _capture_bugs):
                 "implement_unavailable": True,
                 "decision": _unavailable_decision("implement", result).model_dump(),
             }
+        if result.ok:
+            ctx.leave_handover("implement", extract_handover(result.text))
         return {
+            # Delivered once: later iterations work from checks and the judge.
+            "review_notes": [] if result.ok else state.get("review_notes") or [],
             "implement_session": implement_session,
             "implement_unavailable": False,
             "limit_breach": None,

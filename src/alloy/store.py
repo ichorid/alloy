@@ -159,6 +159,14 @@ CREATE INDEX IF NOT EXISTS landing_operations_bead_idx ON landing_operations(bea
 
 -- memory.retrieval (alloy-cgf.11): the run's lesson selection, written once
 -- before any agent is dispatched; see alloy.memory_retrieval.
+CREATE TABLE IF NOT EXISTS handovers (
+    bead_id     TEXT PRIMARY KEY,
+    note        TEXT NOT NULL,
+    run_id      TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS memory_retrievals (
     run_id        TEXT PRIMARY KEY,
     snapshot_json TEXT NOT NULL,
@@ -1522,6 +1530,19 @@ class Store:
                     f"UPDATE runs SET {column} = {column} + 1 WHERE run_id = ?",
                     (run_id,),
                 )
+
+    def set_handover(self, bead_id: str, *, note: str, run_id: str, role: str) -> None:
+        """The latest note a writer left on `bead_id` for whoever works on it next."""
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO handovers (bead_id, note, run_id, role, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (bead_id, note, run_id, role, utcnow().isoformat()),
+            )
+
+    def handover(self, bead_id: str) -> str:
+        with self.connect() as conn:
+            row = conn.execute("SELECT note FROM handovers WHERE bead_id = ?", (bead_id,)).fetchone()
+        return str(row["note"]) if row else ""
 
     def agent_calls(self, run_id: str) -> list[dict[str, Any]]:
         with self.connect() as conn:

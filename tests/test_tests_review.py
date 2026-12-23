@@ -15,11 +15,12 @@ from support import load_config, make_bead, make_harness
 from alloy.config import RoleSpec
 
 
-def review_entry(verdict: str, *issues: str) -> dict:
+def review_entry(verdict: str, *issues: str, notes: tuple[str, ...] = ()) -> dict:
     return {
         "structured": {
             "verdict": verdict,
             "issues": list(issues),
+            "notes": list(notes),
             "reason": f"scripted {verdict}",
             "confidence": 0.9,
         }
@@ -83,6 +84,44 @@ async def test_revise_sends_tests_back_then_a_sound_review_lets_implement_start(
     assert len(rows(harness, "tests")) == 2
     assert len(rows(harness, "tests_review")) == 2
     assert rows(harness, "tests_review")[0]["runner"] == "codex-readonly"
+
+
+def prompts(fake_harnesses, role: str) -> list[str]:
+    return [c["prompt"] for c in fake_harnesses.calls if c["role"] == role]
+
+
+async def test_notes_alone_reach_the_implementer_without_sending_tests_back(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(script(tests_review=review_entry("sound", notes=("rename the second group",))))
+    harness, final = await run(project, alloy_home, config_with_review())
+
+    assert final["outcome"] == "done"
+    assert len(rows(harness, "tests")) == 1
+    assert "rename the second group" in prompts(fake_harnesses, "implement")[0]
+
+
+async def test_issues_listed_with_a_sound_verdict_become_notes(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(script(tests_review=review_entry("sound", "a small style point")))
+    harness, final = await run(project, alloy_home, config_with_review())
+
+    assert len(rows(harness, "tests")) == 1
+    assert "a small style point" in prompts(fake_harnesses, "implement")[0]
+
+
+async def test_a_revision_carries_the_smaller_points_as_optional(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(
+        script(
+            tests_review=[
+                review_entry("revise", "empty input is untested", notes=("prefer a table test",)),
+                review_entry("sound"),
+            ]
+        )
+    )
+    await run(project, alloy_home, config_with_review())
+
+    second = prompts(fake_harnesses, "tests")[1]
+    assert second.index("empty input is untested") < second.index("optional") < second.index("prefer a table test")
+    # The later review replaced the notes, and it had none.
+    assert "prefer a table test" not in prompts(fake_harnesses, "implement")[0]
 
 
 async def test_review_rounds_are_bounded_by_max_test_reviews(project, alloy_home, fake_harnesses):

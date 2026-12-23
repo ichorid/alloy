@@ -172,7 +172,7 @@ def _make_node_fast_implement(ctx: RunContext, _capture_bugs):
             ctx,
             "implement",
             spec,
-            fast_track_prompt(*prompt_args, **prompt_kwargs),
+            fast_track_prompt(*prompt_args, **prompt_kwargs, handover=ctx.handover()),
             fast_track_prompt(*prompt_args, **prompt_kwargs),
             session_id=session_id,
             schema=FastTrackVerdict.schema_for_agents(),
@@ -198,6 +198,7 @@ def _make_node_fast_implement(ctx: RunContext, _capture_bugs):
             }
         default = FastTrackVerdict(action="retry", reason="malformed or failed answer")
         verdict = answer_of("implement", result, model_cls=FastTrackVerdict, default=default)
+        ctx.leave_handover("implement", verdict.handover)
         ran_checks_this_iteration = bool(_checks_of(state, previous_iteration))
         if verdict.action == "done" and not ran_checks_this_iteration:
             # Alloy enforces "minimal, not zero, verification": a done claim

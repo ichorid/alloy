@@ -9,6 +9,7 @@ tests readable without coupling them to argv order.
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -45,6 +46,9 @@ def find_prompt(argv: list[str]) -> tuple[str, str]:
     """The prompt is whichever argument carries a role marker; a schema argument
     sits alongside it and must not be mistaken for it."""
     candidates = [sys.stdin.read()] if "-" in argv else argv
+    for arg in candidates:
+        if arg.startswith("Your answer was rejected"):
+            return re.findall(r"exactly one key, `(\w+)`", arg)[-1], arg
     for arg in candidates:
         for role, marker in ROLE_MARKERS:
             if marker in arg:
@@ -83,6 +87,21 @@ def find_fork(argv: list[str]) -> str | None:
             if arg == "--resume":
                 return argv[index + 1]
     return None
+
+
+def shared_tool_answer(argv: list[str], prompt: str, structured, text: str, entry: dict):
+    """Like the real model, answer the shared StructuredOutput tool under the
+    step's key; scripts keep giving the step's own answer. A `raw_structured`
+    entry is sent as it is."""
+    if "raw_structured" in entry:
+        return entry["raw_structured"]
+    asked = re.findall(r"exactly one key, `(\w+)`", prompt)
+    if not asked or "--json-schema" not in argv:
+        return structured
+    step = asked[-1]
+    if step == "implement":
+        return {step: {"report": text}}
+    return None if structured is None else {step: structured}
 
 
 def take(config: dict, role: str, runner: str, counters: Path) -> dict:
@@ -205,6 +224,7 @@ def main() -> int:
     envelope_is_error = _is_error(entry, exit_code)
 
     if runner.startswith("claude"):
+        structured = shared_tool_answer(argv, prompt, structured, text, entry)
         envelope = {
             "type": "result",
             "subtype": "success",

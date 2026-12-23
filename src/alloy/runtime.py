@@ -22,9 +22,11 @@ from alloy import check_stats, jobs
 from alloy import pipeline as pl
 from alloy.beads import META_COMPLEXITY_ESTIMATED, META_STAGE, Bead, BeadsClient
 from alloy.config import Limits, RecipeConfig, RoleSpec, resolve_max_agent_calls, resolve_max_cheap_agent_calls
+from alloy.handover import clip_handover
 from alloy.limits import breaker, harness_for_runner, parse_retry_at
 from alloy.limits.retry import parse_limit
 from alloy.models import (
+    BAD_STEP_ANSWER_KEY,
     CHECK_ORIGINS,
     UNAVAILABLE_KEY,
     AgentResult,
@@ -117,6 +119,16 @@ class RunContext:
         separate bead branch for anything to be compared against."""
         brief = self.bead.task_brief()
         return f"{brief}\n\n## Checkout\n{self.checkout_note}" if self.checkout_note else brief
+
+    def leave_handover(self, role: str, note: str) -> None:
+        """Keep `note` for the next agent on this bead, in this run or a later
+        one (a reroute, an escalation). An empty note keeps the previous one."""
+        note = clip_handover(note)
+        if note:
+            self.store.set_handover(self.bead.id, note=note, run_id=self.run_id, role=role)
+
+    def handover(self) -> str:
+        return self.store.handover(self.bead.id)
 
     # -- agent invocation -------------------------------------------------
 
@@ -277,6 +289,21 @@ class RunContext:
             chain_free=chain_free,
             exposure=exposure,
         )
+        if (result.usage or {}).get(BAD_STEP_ANSWER_KEY) and result.session_id and self._can_resume(spec):
+            # The shared tool cannot require the step's key, so the harness's
+            # own schema retries do not cover it: ask once more, in the session.
+            if self._refuse_call(role, spec) is None:
+                result = await self._call_one(
+                    role,
+                    spec,
+                    f"Your answer was rejected ({result.error}). Call StructuredOutput again with the same "
+                    "content, corrected. Do no other work.",
+                    schema=schema,
+                    iteration=iteration,
+                    resume_session=result.session_id,
+                    chain_free=True,
+                    exposure=exposure,
+                )
         limits = getattr(self.recipe, "limits", None)
         allowed = getattr(limits, "timeout_resumes", 0) if limits is not None else 0
         resumes = 0

@@ -11,6 +11,7 @@ import uuid
 from typing import Any
 
 from alloy.runners.base import CLIRunner
+from alloy.step_schema import SHARED_SCHEMA, SessionStep, step_instruction, violations
 
 
 class ClaudeRunner(CLIRunner):
@@ -60,7 +61,9 @@ class ClaudeRunner(CLIRunner):
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
-        if structured_schema:
+        if isinstance(structured_schema, SessionStep):
+            args += ["--json-schema", json.dumps(SHARED_SCHEMA)]
+        elif structured_schema:
             args += ["--json-schema", json.dumps(structured_schema)]
         args += self.extra_args
         return args
@@ -87,6 +90,32 @@ class ClaudeRunner(CLIRunner):
         )
         del args[args.index("-p") + 1]
         return args
+
+    def build_prompt(self, prompt, structured_schema):
+        if isinstance(structured_schema, SessionStep):
+            return prompt + step_instruction(structured_schema.step)
+        return super().build_prompt(prompt, structured_schema)
+
+    def step_answer(self, structured_schema, text, structured):
+        if not isinstance(structured_schema, SessionStep):
+            return text, structured, None
+        step = structured_schema.step
+        answer = (structured or {}).get(step)
+        if step == "implement":
+            # The work is in the tree: a report that went astray costs only
+            # its summary, never a second implementer.
+            report = answer.get("report") if isinstance(answer, dict) else None
+            return (report if isinstance(report, str) else text), None, None
+        if structured is None:
+            # No structured answer at all: the recipe's own handling, as for
+            # any schema. Only an answer under the wrong shape is asked again.
+            return text, None, None
+        if answer is None:
+            return text, None, f"the structured answer has no `{step}` key"
+        errors = violations(answer, structured_schema, step)
+        if errors:
+            return text, None, "invalid structured answer: " + "; ".join(errors[:5])
+        return json.dumps(answer, ensure_ascii=False), answer, None
 
     def parse(self, stdout, stderr, exit_code):
         try:

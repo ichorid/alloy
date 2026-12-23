@@ -539,6 +539,7 @@ def _tdd_initial_state(ctx: RunContext, memory: ProjectMemory | None, prompt: Pr
         baseline=None,
         baseline_repairs=0,
         tests_reviews=0,
+        review_notes=[],
         tests_session=None,
         test_fingerprints={},
         implementer="",
