@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from pathlib import Path
 from typing import Any
 
 from alloy.runners.base import CLIRunner
+
+FORK_LAUNCHER = str(Path(__file__).with_name("codex_fork.py"))
 
 
 class CodexRunner(CLIRunner):
@@ -50,6 +54,13 @@ class CodexRunner(CLIRunner):
         super().__init__(binary, **kwargs)
         self.network_access = bool(network_access)
         self.writable_roots = [os.path.expanduser(str(root)) for root in (writable_roots or [])]
+
+    def full_argv(self, binary_path: str, command: list[str]) -> list[str]:
+        """A fork goes through `codex_fork.py`: Codex's own `exec fork` loses
+        the parent's prompt cache."""
+        if command[:2] == ["exec", "fork"]:
+            return [sys.executable, FORK_LAUNCHER, binary_path, *command]
+        return super().full_argv(binary_path, command)
 
     def _sandbox_args(self) -> list[str]:
         """`-c` overrides for the workspace-write sandbox (none for read-only)."""

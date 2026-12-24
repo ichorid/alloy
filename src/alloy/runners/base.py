@@ -269,6 +269,11 @@ class CLIRunner:
         """Whether this harness can branch a new session off an earlier one."""
         return _accepts_kwarg(self.build_command, "fork_session")
 
+    def full_argv(self, binary_path: str, command: list[str]) -> list[str]:
+        """The process to start for `command`; adapters may put a launcher in
+        front of the harness."""
+        return [binary_path, *command]
+
     def _partial_session_id(self, stdout: str, stderr: str) -> str | None:
         """The session id in the output of a call that was stopped midway."""
         try:
@@ -343,7 +348,7 @@ class CLIRunner:
         effective_prompt, command, stdin_prompt = self._build_invocation(
             prompt, model, structured_schema, effort, resume_session, assigned_session, fork_session
         )
-        argv = [binary_path, *command]
+        argv = self.full_argv(binary_path, command)
         digest = prompt_hash(effective_prompt)
         prefix = getattr(prompt, "prefix_hash", "")  # set by alloy.prompts.assemble
         started = utcnow()

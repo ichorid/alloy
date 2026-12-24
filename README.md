@@ -320,6 +320,15 @@ its input from the cache, a resume 93%; only a brand-new session's first
 request is uncached. `usage_json.cached_input_tokens` in `agent_calls` shows it
 per call.
 
+Codex CLI's own `exec fork` does not do this: it gives the fork a new session
+id, which the backend uses to find the cache, so a fork reads only Codex's
+built-in prefix from it. Alloy therefore starts Codex forks through
+`alloy/runners/codex_fork.py`, which forks without a prompt, stores the
+parent's session id in the new thread's rollout file and resumes that thread
+with the prompt. The branch keeps its own id, history and sandbox. If a Codex
+version stores threads differently, the launcher says so on stderr (`alloy:
+...` in the call log) and the fork runs uncached, as before.
+
 Freehand has no sandbox and no read-only mode: use it for writing roles
 (`tests`, `implement`) and keep read-only roles on `codex-readonly` or
 `cursor-plan`. A read-only role that branches off a Freehand tests session

@@ -63,6 +63,17 @@ def find_prompt(argv: list[str]) -> tuple[str, str]:
     return "unknown", max(candidates, key=len) if candidates else ""
 
 
+def has_positional(options: list[str]) -> bool:
+    """Whether anything but options follows `codex exec fork ID`."""
+    rest = iter(options)
+    for arg in rest:
+        if arg in ("-c", "--model"):
+            next(rest, None)
+        elif arg == "-" or not arg.startswith("-"):
+            return True
+    return False
+
+
 def find_resume(argv: list[str]) -> str | None:
     """The session id passed to `--resume <id>` (claude, cursor) or
     `exec resume <id>` (codex), if any -- not a fork."""
@@ -186,6 +197,11 @@ def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0].endswith("freehand_shim.py"):
         runner = "freehand"  # run as Freehand's interpreter, with the shim first
+    if runner.startswith("codex") and argv[:2] == ["exec", "fork"] and not has_positional(argv[3:]):
+        # Like a Codex without prompt-free forks: alloy.runners.codex_fork then
+        # makes a plain fork (its other path: test_codex_fork.py).
+        sys.stderr.write("a prompt is required\n")
+        return 1
     role, prompt = find_prompt(argv)
     resume = find_resume(argv)
 
