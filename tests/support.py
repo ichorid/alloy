@@ -23,7 +23,7 @@ BASE_RECIPE = Path(__file__).parents[1] / "src" / "alloy" / "recipes" / "tdd-loo
 
 
 def scope_config(**overrides: Any) -> RecipeConfig:
-    """Recipe config with a scope role (jev primary, cursor fallback)."""
+    """Recipe config with a scope role (claude primary, cursor fallback)."""
     config = load_config()
     roles = dict(config.roles)
     fallback = overrides.pop(
@@ -31,8 +31,8 @@ def scope_config(**overrides: Any) -> RecipeConfig:
         RoleSpec(runner="cursor", model="composer-2.5", timeout_minutes=5),
     )
     roles["scope"] = RoleSpec(
-        runner=overrides.pop("runner", "jev"),
-        model=overrides.pop("model", "jev-latest"),
+        runner=overrides.pop("runner", "claude"),
+        model=overrides.pop("model", "claude-sonnet-5-6"),
         timeout_minutes=5,
         fallback=fallback,
     )
@@ -44,24 +44,12 @@ def load_config(**overrides: Any) -> RecipeConfig:
     config = RecipeConfig.parse(raw, source=BASE_RECIPE)
     roles = dict(config.roles)
     if "estimate" in roles:
-        # No jev fake on PATH; exercise estimate through the claude harness.
         est = roles["estimate"]
-        roles["estimate"] = replace(
-            est,
-            runner="claude",
-            model=est.model,
-            fallback=None,
-        )
+        roles["estimate"] = replace(est, fallback=None)
         config = replace(config, roles=roles)
     if "acceptance" in roles:
-        # No jev fake on PATH; exercise acceptance through the claude harness.
         acceptance = roles["acceptance"]
-        roles["acceptance"] = replace(
-            acceptance,
-            runner="claude",
-            model=acceptance.model,
-            fallback=None,
-        )
+        roles["acceptance"] = replace(acceptance, fallback=None)
         config = replace(config, roles=roles)
     return replace(config, **overrides) if overrides else config
 

@@ -48,7 +48,6 @@ def test_hardening_journal_18_fallback_tests_pin_shadow_routing():
 def test_hardening_journal_18_fallback_tests_pass():
     """The journal-18 fallback regressions in test_hardening.py must stay green."""
     env = os.environ.copy()
-    env["TYPESAFE_API_KEY"] = "ambient-host-key"
     nodeids = [f"tests/test_hardening.py::{name}" for name in _JOURNAL_18_FALLBACK_TESTS]
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-n", "0", "-q", *nodeids],

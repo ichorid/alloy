@@ -98,7 +98,7 @@ def _recipe_entries(found, paths, repo_path, probe):
         entry["graph_name"] = config.graph or name
         entry["graph"] = entry["graph_name"] in recipes.REGISTRY
         # The recipe's own `runners:` block (api keys, binaries) decides what
-        # is available -- a bare registry would call Jev "missing" forever.
+        # is available -- a bare registry would miss runners it defines.
         registry = RunnerRegistry(config.runners, log_dir=paths.logs / "probes" / name)
 
         def describe(spec: "RoleSpec") -> dict[str, Any]:

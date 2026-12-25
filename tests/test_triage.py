@@ -1,4 +1,4 @@
-"""Bug triage node (alloy-0uc.7): route untriaged <bug> reports through Jev before verify."""
+"""Bug triage node (alloy-0uc.7): route untriaged <bug> reports through triage before verify."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def script(**overrides):
 
 
 def triage_config(**overrides) -> object:
-    """Recipe config with a triage role (jev primary, cursor fallback)."""
+    """Recipe config with a triage role (claude primary, cursor fallback)."""
     config = load_config()
     roles = dict(config.roles)
     fallback = overrides.pop(
@@ -44,8 +44,8 @@ def triage_config(**overrides) -> object:
         RoleSpec(runner="cursor", model="composer-2.5", timeout_minutes=5),
     )
     roles["triage"] = RoleSpec(
-        runner=overrides.pop("runner", "jev"),
-        model=overrides.pop("model", "jev-latest"),
+        runner=overrides.pop("runner", "claude"),
+        model=overrides.pop("model", "claude-sonnet-5-6"),
         timeout_minutes=5,
         fallback=fallback,
     )

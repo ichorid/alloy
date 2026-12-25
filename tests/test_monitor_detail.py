@@ -40,7 +40,7 @@ def _run(
     return {
         "bead_id": "alloy-a1b2",
         "run_id": "run-1",
-        "recipe": "tdd-loop-jev",
+        "recipe": "tdd-loop-sonnet",
         "status": "running",
         "stage": "implement",
         "iteration": 2,

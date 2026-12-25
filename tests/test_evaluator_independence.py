@@ -15,7 +15,7 @@ def test_model_family_reads_the_model_then_the_runner():
     assert model_family(RoleSpec(runner="cursor", model="claude-sonnet-5-6")) == "anthropic"
     assert model_family(RoleSpec(runner="claude", model="haiku")) == "anthropic"
     assert model_family(RoleSpec(runner="codex", model=None)) == "openai"
-    assert model_family(RoleSpec(runner="jev", model="jev-latest")) is None
+    assert model_family(RoleSpec(runner="nope", model="nope-1")) is None
 
 
 def _with(config, **roles):

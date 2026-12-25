@@ -184,7 +184,7 @@ async def test_scope_merge_gate_rejects_non_merge_verdict(project, alloy_home, f
     assert detail in reason
 
 
-def test_scope_verdict_schema_puts_verdict_first_for_jev():
+def test_scope_verdict_schema_puts_verdict_first():
     from alloy.models import ScopeVerdict
 
     schema = ScopeVerdict.schema_for_agents()

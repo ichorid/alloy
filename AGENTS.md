@@ -364,7 +364,7 @@ Agents running inside a recipe may hit a defect in existing code that is not
 their task. They do not fix it: they append a `<bug>` block (title, where,
 evidence, `blocks_task: yes|no`) to their output, and stop only if it blocks
 them. Before verification, Alloy hands each untriaged report to the `triage`
-role (Jev, falling back to Claude), which reads the task brief, acceptance
+role (Claude Sonnet, falling back to Cursor), which reads the task brief, acceptance
 criteria, test results, the bugs already filed and the remediations already
 performed in this run, plus the project brief in `.alloy/project.md` when one
 exists, and returns one of five labels:
@@ -397,7 +397,7 @@ both beads naming the run; a remediation that could not land leaves the parent
 branch clean at its WIP commit and the bug bead `failed` with the reason.
 
 Remediation is bounded twice, never by a counter. Before a child's fix merges,
-the `scope` role (Jev) reads the child's diff against the bug bead and the
+the `scope` role reads the child's diff against the bug bead and the
 project context and returns a scope verdict; only `merge` lands the fix, while
 `too-broad`, `off-target` or a merge conflict fails the child and parks the
 parent at the human gate with the reason. Each run's own budget is the

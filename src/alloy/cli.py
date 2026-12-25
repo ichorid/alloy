@@ -137,7 +137,6 @@ def _setup_logging(verbose: bool = True) -> None:
         stream=sys.stderr,
         force=True,
     )
-    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 # --------------------------------------------------------------------------

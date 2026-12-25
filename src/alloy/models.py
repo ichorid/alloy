@@ -157,7 +157,6 @@ class BugTriage(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `severity` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -220,7 +219,6 @@ class ScopeVerdict(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `verdict` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -285,7 +283,6 @@ class AcceptanceVerdict(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `decision` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -317,7 +314,6 @@ class CodeReviewVerdict(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `decision` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -548,7 +544,6 @@ class VerifierAction(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `action` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -1175,7 +1170,6 @@ class ReviewVerdicts(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `action` first inside each item: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {
@@ -1695,7 +1689,6 @@ class HarvestAnswer(BaseModel):
 
     @classmethod
     def schema_for_agents(cls) -> dict[str, Any]:
-        # `scope` first: Jev classifies on the first enum-valued property.
         return {
             "type": "object",
             "properties": {

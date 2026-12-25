@@ -112,7 +112,7 @@ def _run(
     *,
     bead_id="alloy-a1b2",
     run_id="run-1",
-    recipe="tdd-loop-jev",
+    recipe="tdd-loop-sonnet",
     status="running",
     stage="implement",
     iteration=2,
@@ -201,7 +201,7 @@ def test_row_identifies_bead_status_and_stage():
         runs=[
             _run(
                 bead_id="alloy-a1b2",
-                recipe="tdd-loop-jev",
+                recipe="tdd-loop-sonnet",
                 status="running",
                 stage="implement",
             )

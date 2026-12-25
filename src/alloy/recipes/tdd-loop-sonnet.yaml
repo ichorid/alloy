@@ -39,8 +39,9 @@ roles:
     timeout_minutes: 10
 
   estimate:
-    runner: jev
-    model: jev-latest
+    runner: claude
+    model: claude-sonnet-5-6
+    effort: low
     timeout_minutes: 5
     fallback:
       runner: cursor
@@ -49,8 +50,9 @@ roles:
 
   triage:
     # Labels a <bug> report an agent filed mid-run (see AGENTS.md, "Bugs an agent finds").
-    runner: jev
-    model: jev-latest
+    runner: claude
+    model: claude-sonnet-5-6
+    effort: low
     timeout_minutes: 5
     fallback:
       runner: cursor
@@ -60,8 +62,9 @@ roles:
   scope:
     # Decides whether a remediation child's fix may merge into its parent
     # (merge / too-broad / subverts-task), judged from the project context packet.
-    runner: jev
-    model: jev-latest
+    runner: claude
+    model: claude-sonnet-5-6
+    effort: low
     timeout_minutes: 5
     fallback:
       runner: cursor
@@ -133,12 +136,13 @@ roles:
     # Decides, after the verifier stops, whether the evidence is enough to call
     # the task complete (accept / verify_more / repair / escalate); only
     # escalate, low confidence or a failed call reaches the judge.
-    runner: jev
-    model: jev-latest
+    runner: claude
+    model: claude-sonnet-5-6
+    effort: low
     timeout_minutes: 5
     fallback:
-      runner: claude
-      model: sonnet
+      runner: cursor
+      model: composer-2.5
       timeout_minutes: 5
 
   judge:
@@ -180,8 +184,3 @@ limits:
     simple: 20
     medium: 24
     complex: 32
-
-
-runners:
-  jev:
-    api_key_file: ~/MY_SRC/jev.key   # never commit the raw key; TYPESAFE_API_KEY env var also works

@@ -959,7 +959,7 @@ def test_recipe_filter_overrides_memory_default(beads_project, alloy_home):
         recipe_filter="tdd-loop",
     )
     bd_create(beads_project, "needs a recipe")
-    scheduler.engine.beads.remember(DEFAULT_RECIPE_KEY, "tdd-loop-jev")
+    scheduler.engine.beads.remember(DEFAULT_RECIPE_KEY, "tdd-loop-sonnet")
 
     scheduler.next_task()
 
@@ -973,13 +973,13 @@ def test_recipe_filter_still_yields_to_a_beads_own_recipe(beads_project, alloy_h
         once=True,
         recipe_filter="tdd-loop",
     )
-    bead_id = bd_create(beads_project, "already assigned", alloy_recipe="tdd-loop-jev")
+    bead_id = bd_create(beads_project, "already assigned", alloy_recipe="tdd-loop-sonnet")
 
     picked = scheduler.next_task()
 
     assert picked is not None
     assert picked.id == bead_id
-    assert picked.recipe == "tdd-loop-jev"
+    assert picked.recipe == "tdd-loop-sonnet"
 
 
 async def test_tick_runs_unassigned_bead_when_default_recipe_memory_set(

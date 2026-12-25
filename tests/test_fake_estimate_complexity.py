@@ -1,8 +1,7 @@
 """Fake estimate harness output must validate as ComplexityEstimate.
 
 Scheduler and engine tests script agents without an explicit ``estimate`` entry
-in ``ALLOY_FAKE_CONFIG``. The estimate role still runs (jev defers to the
-cursor fallback under fake harness), but the fake CLI emits no structured
+in ``ALLOY_FAKE_CONFIG``. The estimate role still runs, but the fake CLI emits no structured
 output today. ``classify`` then falls back to medium with a bead note like
 ``estimate failed: ... input_value=None``.
 """
@@ -134,7 +133,7 @@ async def test_engine_run_with_builtin_recipe_without_estimate_script_records_va
     alloy_home,
     fake_harnesses,
 ):
-    """Engine runs the builtin recipe (jev estimate + cursor fallback), not support.load_config."""
+    """Engine runs the builtin recipe, not support.load_config."""
     fake_harnesses.configure(workflow_script())
     bead_id = bd_create(beads_project, "add slugify", alloy_recipe="tdd-loop")
     engine = Engine.open(beads_project, alloy_home)

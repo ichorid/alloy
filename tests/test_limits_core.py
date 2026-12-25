@@ -38,7 +38,6 @@ def test_harness_for_runner_mapping():
     assert harness_for_runner("cursor") == "cursor"
     assert harness_for_runner("cursor-plan") == "cursor"
     assert harness_for_runner("pi") is None
-    assert harness_for_runner("jev") is None
     assert harness_for_runner("nope") is None
 
 

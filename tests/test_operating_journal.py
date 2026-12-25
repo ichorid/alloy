@@ -155,7 +155,7 @@ def test_assign_recipe_candidates_skip_epics_manual_and_same_recipe(engine, bead
     engine.beads.set_metadata(epic, {bd.META_RECIPE: "tdd-loop"})
 
     assert [b.id for b in recipe_candidates(engine, "tdd-loop-sonnet")] == [pinned]
-    assert recipe_candidates(engine, "tdd-loop-sonnet", from_recipe="tdd-loop-jev") == []
+    assert recipe_candidates(engine, "tdd-loop-sonnet", from_recipe="fast-track") == []
 
 
 # -- 13: reconcile finds and fixes drift between bd, metadata and runs -------

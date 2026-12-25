@@ -846,7 +846,7 @@ def _make_node__first_available(ctx):
     def _first_available(spec: RoleSpec) -> RoleSpec | None:
         """The first entry of the fallback chain whose runner is installed.
 
-        Checked up front so a missing primary (Jev without a key) does not
+        Checked up front so a missing primary does not
         leave a failed ledger row per report; `ctx.call` still falls back
         on timeouts and non-zero exits."""
         chain: RoleSpec | None = spec

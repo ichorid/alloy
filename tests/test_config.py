@@ -39,18 +39,18 @@ def test_next_level_complex_stays_complex():
 
 
 # ---------------------------------------------------------------------------
-# Built-in recipes: tdd-loop and tdd-loop-jev
+# Built-in recipes: tdd-loop
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_complexity_defaults(recipe_name):
     config = load_recipe(recipe_name)
     assert config.complexity.routing == "live"
     assert config.complexity.escalate_after_retries == 2
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_simple_tier_chain(recipe_name):
     config = load_recipe(recipe_name)
     simple = config.complexity.tiers["simple"]
@@ -72,7 +72,7 @@ def test_builtin_recipe_simple_tier_chain(recipe_name):
     assert fb2.fallback is None
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_medium_tier_chain(recipe_name):
     config = load_recipe(recipe_name)
     medium = config.complexity.tiers["medium"]
@@ -101,18 +101,28 @@ def test_builtin_recipe_medium_tier_chain(recipe_name):
     assert fb3.fallback is None
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
-def test_builtin_recipe_estimate_role_uses_jev_with_cursor_fallback(recipe_name):
-    config = load_recipe(recipe_name)
-    estimate = config.roles["estimate"]
-    assert estimate.runner == "jev"
-    assert estimate.model == "jev-latest"
-    assert estimate.fallback is not None
-    assert estimate.fallback.runner == "cursor"
-    assert estimate.fallback.model == "composer-2.5"
+@pytest.mark.parametrize("role", ["estimate", "triage", "scope", "acceptance"])
+@pytest.mark.parametrize(
+    "recipe_name",
+    [
+        "tdd-loop",
+        "tdd-loop-sonnet",
+        "tdd-loop-sonnet-no-context",
+        "tdd-loop-sol-no-context",
+        "tdd-loop-medium-no-context",
+        "tdd-loop-complex-no-context",
+    ],
+)
+def test_builtin_recipe_classifier_roles_use_cheap_sonnet_with_composer_fallback(recipe_name, role):
+    spec = load_recipe(recipe_name).roles[role]
+    assert (spec.runner, spec.model, spec.effort) == ("claude", "claude-sonnet-5-6", "low")
+    assert spec.timeout_minutes == 5
+    assert spec.fallback is not None
+    assert (spec.fallback.runner, spec.fallback.model) == ("cursor", "composer-2.5")
+    assert spec.fallback.fallback is None
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_complex_tier_chain(recipe_name):
     config = load_recipe(recipe_name)
     complex_ = config.complexity.tiers["complex"]
@@ -134,7 +144,7 @@ def test_builtin_recipe_complex_tier_chain(recipe_name):
     assert fb2.fallback is None
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_implement_role_is_tiered_and_unchanged(recipe_name):
     config = load_recipe(recipe_name)
     implement = config.roles["implement"]
@@ -144,7 +154,7 @@ def test_builtin_recipe_implement_role_is_tiered_and_unchanged(recipe_name):
     assert implement.fallback.runner == "claude-write"
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_tests_role_is_pinned_not_tiered(recipe_name):
     config = load_recipe(recipe_name)
     tests_role = config.roles["tests"]
@@ -156,18 +166,7 @@ def test_builtin_recipe_tests_role_is_pinned_not_tiered(recipe_name):
     assert tests_role.fallback.model == "sonnet"
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
-def test_builtin_recipe_scope_role_uses_jev_with_cursor_fallback(recipe_name):
-    config = load_recipe(recipe_name)
-    scope = config.roles["scope"]
-    assert scope.runner == "jev"
-    assert scope.model == "jev-latest"
-    assert scope.fallback is not None
-    assert scope.fallback.runner == "cursor"
-    assert scope.fallback.model == "composer-2.5"
-
-
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_context_and_judge_unchanged(recipe_name):
     config = load_recipe(recipe_name)
     context = config.roles["context"]
@@ -175,15 +174,8 @@ def test_builtin_recipe_context_and_judge_unchanged(recipe_name):
     assert context.timeout_minutes == 10
 
     judge = config.roles["judge"]
-    if recipe_name == "tdd-loop":
-        assert judge.runner == "claude"
-        assert judge.model == "sonnet"
-    else:
-        assert judge.runner == "jev"
-        assert judge.model == "jev-latest"
-        assert judge.fallback is not None
-        assert judge.fallback.runner == "claude"
-        assert judge.fallback.model == "sonnet"
+    assert judge.runner == "claude"
+    assert judge.model == "sonnet"
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +380,7 @@ def test_parse_legacy_verify_command_emits_deprecated_warning(caplog):
     assert any("deprecated" in record.message.lower() for record in caplog.records)
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_verification_defaults(recipe_name):
     from alloy.config import VerificationSpec
 
@@ -438,7 +430,7 @@ def test_parse_rejects_unknown_memory_key():
         RecipeConfig.parse(_base_raw_recipe(memory={"bogus": 1}))
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_memory_defaults(recipe_name):
     from alloy.config import MemorySpec
 
@@ -554,7 +546,7 @@ def test_every_builtin_recipe_parses_with_memory_lifecycle_defaults(recipe_name)
     assert load_recipe(recipe_name).memory == MemorySpec()
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_harvest_role(recipe_name):
     config = load_recipe(recipe_name)
     harvest = config.role("harvest")
@@ -562,7 +554,7 @@ def test_builtin_recipe_harvest_role(recipe_name):
     assert harvest.model == "sonnet"
 
 
-@pytest.mark.parametrize("recipe_name", ["tdd-loop", "tdd-loop-jev"])
+@pytest.mark.parametrize("recipe_name", ["tdd-loop"])
 def test_builtin_recipe_memory_reviewer_role(recipe_name):
     config = load_recipe(recipe_name)
     reviewer = config.role("memory_reviewer")
