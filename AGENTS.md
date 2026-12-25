@@ -132,6 +132,13 @@ when a limit is spent. At a budget limit an acceptance `repair` with
 a P3 `alloy-bug` follow-up. A gated recipe skips the final broader pass: a done
 verdict goes straight to the gate.
 
+A gate check that timed out or exited 75/124/137/143 without naming a failing
+test runs once more; twice parks the run (`infrastructure: ...`), so fix the
+machine and resume. `handoff: {max_repairs, checks: [...]}` (tdd-loop family)
+runs quick checks right after implement and sends a red one back to the same
+implementer session without a new iteration. `verification: {queue_wait:
+<regex>}` keeps test-queue time out of check time limits (README).
+
 `verification: {rerun_tests: "<cmd with {files}>", base_setup: <cmd>}` lets
 the check loop excuse failures that are not the bead's: a failing test
 outside the changed files that is green on one isolated rerun (flaky) or red

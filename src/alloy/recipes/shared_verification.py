@@ -390,6 +390,13 @@ def with_session_keys(session: dict[str, Any], keys: Sequence[str] | None) -> di
     return session if keys is None else {**session, SESSION_KEYS: list(keys)}
 
 
+def session_record(result: AgentResult) -> dict[str, Any] | None:
+    """{runner, model, session_id} to continue `result`'s session with, else None."""
+    if not result.ok or not result.session_id:
+        return None
+    return {"runner": result.runner, "model": result.model, "session_id": result.session_id}
+
+
 _OWN_SESSION: Any = object()
 """`call_in_session`'s default `held_keys`: the session is the role's own."""
 

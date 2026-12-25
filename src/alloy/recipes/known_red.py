@@ -273,7 +273,7 @@ async def _timed_check(ctx, request: CheckRequest, cwd: Path, **kwargs) -> Check
             cwd = Path(ctx.worktree.path)
     started_at = utcnow()
     async with pl.holding_suite_lock(getattr(ctx, "suite_lock", None)):
-        result = await verify.run_check(request, cwd, **kwargs)
+        result = await verify.run_check(request, cwd, queue_wait=ctx.recipe.verification.queue_wait, **kwargs)
     record = getattr(ctx, "record_direct_check", None)
     if callable(record):
         try:

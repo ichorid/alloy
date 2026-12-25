@@ -375,6 +375,31 @@ script or a night at the human gate does not spend it. A string entry is
 shorthand for `{cmd: ...}`. A script recipe has no `landing_gate:` (it is
 refused); its `checks:` are the gate.
 
+### `handoff:` -- quick checks right after implement
+
+Rule checks that take seconds (tags, registries, lints, the tests next to a
+change) are wasted at the landing gate: by then a verifier round and the long
+suites have run, and a one-line fix costs a new iteration. In the tdd-loop
+family a recipe can run them right after every implement call:
+
+```yaml
+handoff:
+  max_repairs: 2        # per iteration
+  checks:               # entries as in landing_gate:, rerun_on_base included
+    - paths: ["packages/client/**"]
+      checks: [{cmd: "./scripts/run_tests.sh client-gates", purpose: "lints", timeout_minutes: 15}]
+```
+
+All selected checks run, and everything red goes back in one message to the
+implementer's own session (a fresh implement call when that session cannot be
+resumed). That repair counts as an agent call but not as an iteration, and the
+checks spend none of `max_total_checks`. The step never parks or fails a run:
+a check that could not run, a repair that changed nothing and what is still
+red after `max_repairs` all go on to the verifier, and the landing gate
+decides. A pass also answers the same command at the landing gate while the
+tree is unchanged. fast-track has no such step; its worker goes straight from
+done to the landing gate, so order the quick checks first there.
+
 ### `landing_gate:` -- checks the final tree must pass, by changed path
 
 A verifier may skip the suite of a package the diff touched, or a gate may
@@ -402,6 +427,17 @@ the failing output as its instructions (a new iteration; fast-track's worker
 sees it as a failed check); when a limit is already spent -- a budget-landed
 stop included -- the run parks at the human gate instead. Without
 `landing_gate` the graph is unchanged.
+
+A gate check that was stopped before it finished -- its time limit, or exit
+75 (no lock or scratch space), 124, 137 or 143 -- and printed no failing test
+says nothing about the diff. It runs once more on the same tree, without an
+implement round; stopped again, the run parks with a reason that starts with
+`infrastructure:`.
+
+`verification: {queue_wait: "<regex>"}` keeps time in a project's test queue
+out of every check's time limit. The regex matches the line the project's
+launcher prints while it waits, and its one group is the seconds waited so
+far, e.g. `queued behind another test run on .*; waited (\d+)s`.
 
 A gate check can tell a pre-existing failure from the bead's own:
 

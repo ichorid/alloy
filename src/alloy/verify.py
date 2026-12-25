@@ -245,8 +245,62 @@ def _partial_tail(partial: Path | None) -> bytes:
     return data[-_TIMEOUT_OUTPUT_TAIL:]
 
 
+class QueueWait:
+    """Seconds a check spent waiting in its project's test queue, read from
+    the lines the launcher prints while it waits (`verification.queue_wait`).
 
-async def _read_streaming(process: asyncio.subprocess.Process, partial: Path | None) -> bytes:
+    Each line gives the seconds waited so far; a number lower than the one
+    before starts a new wait (a check that queues several times). The wait
+    after a launcher's last line is not seen, so the total is never too high.
+    """
+
+    def __init__(self, pattern: re.Pattern[str] | None) -> None:
+        self._pattern = pattern
+        self._rest = b""
+        self._past = 0
+        self._current = 0
+
+    @property
+    def seconds(self) -> int:
+        return self._past + self._current
+
+    def feed(self, chunk: bytes) -> None:
+        if self._pattern is None:
+            return
+        *lines, self._rest = (self._rest + chunk).split(b"\n")
+        for line in lines:
+            match = self._pattern.search(line.decode("utf-8", "replace"))
+            if match is None:
+                continue
+            waited = int(match.group(1))
+            if waited < self._current:
+                self._past += self._current
+            self._current = waited
+
+
+async def _read_within(
+    process: asyncio.subprocess.Process, partial: Path | None, timeout_s: float, queue: QueueWait
+) -> bytes:
+    """`_read_streaming`, or TimeoutError once the check has run for
+    `timeout_s` not counting the time it waited in the queue."""
+    started = time.monotonic()
+    reader = asyncio.ensure_future(_read_streaming(process, partial, queue))
+    try:
+        while True:
+            left = timeout_s + queue.seconds - (time.monotonic() - started)
+            if left <= 0:
+                raise asyncio.TimeoutError
+            done, _ = await asyncio.wait({reader}, timeout=left)
+            if done:
+                return reader.result()
+    finally:
+        if not reader.done():
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+
+
+async def _read_streaming(process: asyncio.subprocess.Process, partial: Path | None, queue: QueueWait) -> bytes:
     """Read the command's combined output to EOF, appending each chunk to
     `partial` as it arrives (a log write failure never fails the check), then
     reap the process. Same result as `process.communicate()`."""
@@ -263,6 +317,7 @@ async def _read_streaming(process: asyncio.subprocess.Process, partial: Path | N
             if not chunk:
                 break
             chunks.append(chunk)
+            queue.feed(chunk)
             if sink is not None:
                 try:
                     sink.write(chunk)
@@ -291,8 +346,12 @@ async def run_check(
     index: int = 0,
     env: Mapping[str, str] | None = None,
     unset_env: Iterable[str] = (),
+    queue_wait: re.Pattern[str] | None = None,
 ) -> CheckResult:
-    """Run one shell command, capture what happened, persist the evidence."""
+    """Run one shell command, capture what happened, persist the evidence.
+
+    `queue_wait` (`verification.queue_wait`) keeps the time the command waits
+    in the project's test queue out of `timeout_s`."""
     command, refused = unwrap_job(request.command)
     refused = refused or noop_reason(command)
     if refused:
@@ -344,7 +403,7 @@ async def run_check(
     log_ms = int(time.time() * 1000)
     partial = log_dir / f"check-{index}-{request.kind}-{log_ms}.log.partial" if log_dir is not None else None
     try:
-        raw = await asyncio.wait_for(_read_streaming(process, partial), timeout=timeout_s)
+        raw = await _read_within(process, partial, timeout_s, QueueWait(queue_wait))
     except asyncio.TimeoutError:
         timed_out = True
         await terminate_process_tree(process)

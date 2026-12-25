@@ -823,6 +823,7 @@ class RunContext:
                     ),
                     log_dir=self.log_dir,
                     index=index,
+                    queue_wait=self.recipe.verification.queue_wait,
                 )
         except BaseException:
             # Cancelled (operator stop/cancel) or crashed mid-check: the time

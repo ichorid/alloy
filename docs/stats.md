@@ -51,7 +51,7 @@ reruns. Landing-gate commands are recorded one row each.
 | `id` | row id |
 | `run_id`, `bead_id` | the run and bead |
 | `iteration` | the run's iteration when the check ran |
-| `stage` | `loop` (implement loop: fast-track, script recipes), `verifier` (a check the verifier proposed), `landing-gate`, `baseline` (prove-red), `known-red` (isolated or base-commit rerun of failing tests) |
+| `stage` | `loop` (implement loop: fast-track, script recipes), `verifier` (a check the verifier proposed), `landing-gate`, `baseline` (prove-red), `handoff` (a quick check between implement and the verifier), `known-red` (isolated or base-commit rerun of failing tests) |
 | `run_stage` | the run's raw stage (`runs.stage`) at the time, e.g. `verify`, `implement`, `landing-gate` |
 | `origin` | `CheckResult.origin`: `loop`, `gate` or `unknown` |
 | `command` | the exact command as requested |

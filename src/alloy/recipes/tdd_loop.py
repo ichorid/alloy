@@ -9,6 +9,9 @@
                                          |          needs-human -> human gate)
                                          +----- synthesize <- critics (parallel)
 
+    With `handoff:` checks, implement goes through them first, and a red one back
+    to its own session without a new iteration (alloy.recipes.handoff).
+
     guard: done, no final pass yet -> start_final_pass -> verifier_step (once more, broadest check) -> ... -> guard
     guard: done, final pass already ran green -> finish
 
@@ -94,6 +97,7 @@ from alloy.recipes.bug_triage import scope_gate as scope_gate
 from alloy.recipes.bug_triage import scope_merge_gate as scope_merge_gate
 from alloy.recipes.bug_triage import triage_reports as triage_reports
 from alloy.recipes.bug_triage import untriaged as untriaged
+from alloy.recipes.handoff import add_handoff_nodes
 from alloy.recipes.landing_gate import _make_node_landing_gate as _make_node_landing_gate
 from alloy.recipes.landing_gate import route_after_landing_gate as route_after_landing_gate
 from alloy.recipes.role_prompts import _TREE_SKIP_DIRS as _TREE_SKIP_DIRS
@@ -377,7 +381,7 @@ def build_graph(ctx: RunContext, *, skip_context: bool = False):
     route_after_prove_red = _make_node_route_after_prove_red(ctx)
     route_after_review = _make_node_route_after_review()
     implement = _make_node_implement(ctx, _capture_bugs)
-    route_after_implement = _make_node_route_after_implement()
+    route_after_implement = _make_node_route_after_implement(handoff=bool(ctx.recipe.handoff.checks))
     _first_available = _make_node__first_available(ctx)
     _park = _make_node__park()
     _file_bug = _make_node__file_bug(ctx)
@@ -441,7 +445,12 @@ def build_graph(ctx: RunContext, *, skip_context: bool = False):
         ["tests", "tests_review", "implement", "human_gate"],
     )
     graph.add_conditional_edges("tests_review", route_after_review, ["tests", "implement"])
-    graph.add_conditional_edges("implement", route_after_implement, ["triage", "verifier_step", "human_gate", "guard"])
+    graph.add_conditional_edges(
+        "implement",
+        route_after_implement,
+        ["handoff_check", "triage", "verifier_step", "human_gate", "guard"],
+    )
+    add_handoff_nodes(graph, ctx, _capture_bugs)
     graph.add_conditional_edges(
         "triage",
         route_after_triage,

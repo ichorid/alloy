@@ -30,6 +30,11 @@ them) are left out of the base rerun. The base result is kept per command for
 the rest of the run; a later red reruns on the base only the test files that
 result does not cover yet.
 
+A check that was stopped before it finished (a timeout, no test lock, a killed
+runner) and names no failing test says nothing about the change: it runs once
+more on the same tree, and if it is stopped again the run parks at the human
+gate, because an implementer cannot fix the machine.
+
 All green: the run finishes. A red check sends the run back to `implement`
 with the failure as its instructions -- a new iteration -- or, when a run
 limit is already spent (a budget-landed stop included), parks it at the human
@@ -108,8 +113,45 @@ def gate_checks(entries: Iterable[LandingGateEntry], changed_paths: Iterable[str
     return list(selected.values())
 
 
+async def run_gate_check(ctx, spec: CommandSpec, *, origin: str) -> CheckResult:
+    """One operator-declared check on the current tree."""
+    request = CheckRequest(command=spec.cmd, purpose=spec.purpose or LANDING_GATE_PURPOSE, kind="regression")
+    timeout_s = spec.timeout_minutes * 60 if spec.timeout_minutes is not None else None
+    return await ctx.run_check(request, timeout_s=timeout_s, origin=origin)
+
+
+def incomplete(ctx, result: CheckResult) -> bool:
+    """The check was stopped before it could say anything: an infrastructure
+    exit or a timeout, and no failing test in what it printed until then."""
+    return result.infrastructure and not failing_tests(read_log(result), roots=(ctx.worktree.path,))
+
+
+async def excuse_known_red(
+    ctx,
+    spec: CommandSpec,
+    result: CheckResult,
+    memo: dict[str, Any],
+    known_red: dict[str, str],
+    *,
+    where: str = LANDING_GATE_PURPOSE,
+) -> str | None:
+    """Why this red check does not hold the bead (every failure is
+    pre-existing or flaky), after noting it on the bead and filing the flaky
+    tests; None when the failure stands. Updates `memo` and `known_red`."""
+    known, flaky = await _known_red(ctx, spec, result, memo, known_red, where=where)
+    if known is None:
+        return None
+    log.warning("%s: %s", ctx.bead.id, known)
+    if ctx.beads is not None:
+        ctx.beads.note(ctx.bead.id, f"Alloy: the {known}.")
+    fresh = {key: kind for key, kind in flaky.items() if key not in known_red}
+    known_red.update(flaky)
+    file_outside_bugs(ctx, fresh, result)
+    return known
+
+
 async def _known_red(
-    ctx, spec: CommandSpec, result: CheckResult, memo: dict[str, Any], known: dict[str, str]
+    ctx, spec: CommandSpec, result: CheckResult, memo: dict[str, Any], known: dict[str, str], *, where: str
 ) -> tuple[str | None, dict[str, str]]:
     """A journal line when every failing test of this red gate check either
     fails the same way on the run's base commit or, in a file the bead did not
@@ -159,8 +201,7 @@ async def _known_red(
     if flaky:
         parts.append(f"pass when run again (flaky): {clip(', '.join(sorted(flaky)), 600)}")
     return (
-        f"landing gate check {_label(spec)} failed only on tests that {'; or that '.join(parts)}; "
-        "not this bead's failure"
+        f"{where} check {_label(spec)} failed only on tests that {'; or that '.join(parts)}; not this bead's failure"
     ), flaky
 
 
@@ -241,26 +282,27 @@ def _make_node_landing_gate(ctx):
             selected, order_line = _ordered(ctx, selected, changed, iteration)
             journal.append(f"iteration {iteration}: {order_line}")
         for spec in selected:
-            request = CheckRequest(command=spec.cmd, purpose=spec.purpose or LANDING_GATE_PURPOSE, kind="regression")
-            timeout_s = spec.timeout_minutes * 60 if spec.timeout_minutes is not None else None
-            result = await ctx.run_check(request, timeout_s=timeout_s, origin="gate")
+            result = await run_gate_check(ctx, spec, origin="gate")
             result.iteration = iteration
             records.append(result.model_dump(mode="json"))
+            if incomplete(ctx, result) and not ctx.wall_time_breach():
+                _record_disposition(ctx, iteration, spec, "rerun", result.headline())
+                again = f"landing gate check {_label(spec)} did not finish ({result.headline()}); running it again"
+                log.warning("%s: %s", ctx.bead.id, again)
+                journal.append(f"iteration {iteration}: the {again}")
+                result = await run_gate_check(ctx, spec, origin="gate")
+                result.iteration = iteration
+                records.append(result.model_dump(mode="json"))
             if result.ok:
                 continue
-            known, flaky = await _known_red(ctx, spec, result, memo, known_red)
+            known = await excuse_known_red(ctx, spec, result, memo, known_red)
             if known is not None:
                 _record_disposition(ctx, iteration, spec, "excused", known)
-                log.warning("%s: %s", ctx.bead.id, known)
                 journal.append(f"iteration {iteration}: the {known}")
-                if ctx.beads is not None:
-                    ctx.beads.note(ctx.bead.id, f"Alloy: the {known}.")
-                fresh = {key: kind for key, kind in flaky.items() if key not in known_red}
-                known_red.update(flaky)
-                file_outside_bugs(ctx, fresh, result)
                 continue
             failed = _gate_failed(ctx, state, spec, result)
-            _record_disposition(ctx, iteration, spec, "timeout" if result.timed_out else "returned", result.headline())
+            stopped = result.timed_out or incomplete(ctx, result)
+            _record_disposition(ctx, iteration, spec, "timeout" if stopped else "returned", result.headline())
             failed["journal"] = journal + failed["journal"]
             return {"checks": records, "landing_gate_base_failures": memo, "known_red": known_red, **failed}
         if records:
@@ -406,6 +448,22 @@ def _gate_failed(ctx, state: dict[str, Any], spec: CommandSpec, result: CheckRes
     breach = ctx.check_limits(state, include_iterations=True)
     if breach is None and state.get("budget_landed"):
         breach = state.get("limit_hit") or "a run budget"
+    if breach is None and incomplete(ctx, result):
+        log.warning("%s: %s twice on the same tree -- parking", ctx.bead.id, summary)
+        return {
+            **update,
+            "landing_gate_route": "human_gate",
+            "resume_to": "implement",
+            "decision": JudgeDecision(
+                decision="human",
+                reason=f"infrastructure: the {summary}, twice on the same tree; it names no failing test",
+                next_instructions=(
+                    "The check never finished, so nothing is known to be wrong with the diff. Fix what stopped it "
+                    "(test queue, machine load, services), then resume; the implementer runs again and the landing "
+                    "gate after it."
+                ),
+            ).model_dump(),
+        }
     if breach:
         log.warning("%s: %s; %s -- parking", ctx.bead.id, summary, breach)
         return {

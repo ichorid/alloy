@@ -280,6 +280,11 @@ class VerificationSpec:
     """Run in the base-commit worktree before `rerun_tests` there."""
     gate_only: tuple[re.Pattern[str], ...] = ()
     """Regexes for commands reserved for the landing gate."""
+    queue_wait: re.Pattern[str] | None = None
+    """Matches the line a project's test launcher prints while it waits for
+    other runs; group 1 is the seconds waited so far. That time is added to
+    the check's timeout, so a check is stopped for its own work only (see
+    `verify.QueueWait`)."""
 
     @classmethod
     def parse(cls, raw: dict[str, Any] | None, *, legacy: dict[str, Any] | None = None) -> "VerificationSpec":
@@ -298,6 +303,14 @@ class VerificationSpec:
             gate_only = tuple(re.compile(pattern) for pattern in patterns)
         except re.error as exc:
             raise ConfigError(f"invalid verification.gate_only regex: {exc}") from exc
+        queue_wait = raw.get("queue_wait")
+        if queue_wait is not None:
+            try:
+                queue_wait = re.compile(queue_wait)
+            except (re.error, TypeError) as exc:
+                raise ConfigError(f"invalid verification.queue_wait regex: {exc}") from exc
+            if queue_wait.groups != 1:
+                raise ConfigError("verification.queue_wait needs exactly one group: the seconds waited so far")
         return cls(
             max_checks_per_iteration=int(raw.get("max_checks_per_iteration", defaults.max_checks_per_iteration)),
             max_total_checks=int(raw.get("max_total_checks", defaults.max_total_checks)),
@@ -308,6 +321,7 @@ class VerificationSpec:
             rerun_tests=_rerun_template(raw),
             base_setup=str(raw["base_setup"]) if raw.get("base_setup") else None,
             gate_only=gate_only,
+            queue_wait=queue_wait,
         )
 
 
@@ -488,17 +502,17 @@ class LandingGateEntry:
     checks: tuple[CommandSpec, ...]
 
     @classmethod
-    def parse(cls, raw: Any) -> "LandingGateEntry":
+    def parse(cls, raw: Any, *, where: str = "landing_gate") -> "LandingGateEntry":
         if not isinstance(raw, dict):
-            raise ConfigError(f"landing_gate entries must be mappings with 'paths' and 'checks': {raw!r}")
+            raise ConfigError(f"{where} entries must be mappings with 'paths' and 'checks': {raw!r}")
         paths = raw.get("paths")
         if isinstance(paths, str):
             paths = [paths]
         if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
-            raise ConfigError(f"landing_gate entry needs a non-empty 'paths' list of globs: {raw!r}")
-        checks = _parse_commands(raw.get("checks"), where="landing_gate checks")
+            raise ConfigError(f"{where} entry needs a non-empty 'paths' list of globs: {raw!r}")
+        checks = _parse_commands(raw.get("checks"), where=f"{where} checks")
         if not checks:
-            raise ConfigError(f"landing_gate entry needs at least one entry in 'checks': {raw!r}")
+            raise ConfigError(f"{where} entry needs at least one entry in 'checks': {raw!r}")
         return cls(paths=tuple(p.strip() for p in paths), checks=checks)
 
 
@@ -527,6 +541,32 @@ class GateOrderSpec:
         if max_age <= 0:
             raise ConfigError(f"landing_gate_order.max_age_days must be positive: {raw!r}")
         return cls(ranking=raw["ranking"].strip(), max_age_days=max_age)
+
+
+@dataclass(frozen=True)
+class HandoffSpec:
+    """`handoff:` -- quick checks Alloy runs right after every implement call
+    of a tdd-loop recipe, before the verifier (alloy.recipes.handoff). A red
+    one goes back to the implementer's own session inside the same iteration."""
+
+    checks: tuple[LandingGateEntry, ...] = ()
+    """`{paths, checks}` entries, selected by the diff as in `landing_gate:`."""
+    max_repairs: int = 2
+    """Repair calls per iteration; what is still red then goes to the verifier."""
+
+    @classmethod
+    def parse(cls, raw: Any) -> "HandoffSpec":
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict) or not isinstance(raw.get("checks"), list):
+            raise ConfigError(f"recipe 'handoff' needs a 'checks' list of {{paths, checks}} entries, got {raw!r}")
+        unknown = raw.keys() - {"checks", "max_repairs"}
+        if unknown:
+            raise ConfigError(f"unknown handoff keys: {', '.join(sorted(map(repr, unknown)))}")
+        return cls(
+            checks=tuple(LandingGateEntry.parse(item, where="handoff") for item in raw["checks"]),
+            max_repairs=_bounded_int(raw.get("max_repairs", cls.max_repairs), "handoff.max_repairs", 1, 5),
+        )
 
 
 def _parse_landing_gate(raw: Any) -> tuple[LandingGateEntry, ...]:
@@ -890,6 +930,9 @@ class RecipeConfig:
     """Checks a bead must pass on its final tree before it finishes done,
     selected by the paths its diff touches (alloy.recipes.landing_gate).
     Empty: no gate, the run finishes as before."""
+    handoff: HandoffSpec = field(default_factory=HandoffSpec)
+    """Quick checks between implement and the verifier (see HandoffSpec).
+    Empty: implement hands over directly, as before."""
     landing_gate_order: GateOrderSpec | None = None
     """How the selected landing-gate checks are ordered (None: recipe order)."""
     escalate: EscalateSpec | None = None
@@ -958,6 +1001,7 @@ class RecipeConfig:
             prepare=prepare,
             checks=checks,
             landing_gate=landing_gate,
+            handoff=HandoffSpec.parse(raw.get("handoff")),
             landing_gate_order=GateOrderSpec.parse(raw.get("landing_gate_order")),
             gate_batching=GateBatchSpec.parse(raw.get("gate_batching")),
             pipeline=PipelineSpec.parse(raw.get("pipeline")),

@@ -91,6 +91,7 @@ from alloy.recipes.shared_verification import (
     limit_refused,
     limit_stop,
     resumable_session,
+    session_record,
     with_session_keys,
 )
 from alloy.recipes.state import CriticInput, TddState
@@ -811,6 +812,8 @@ def _make_node_implement(ctx, _capture_bugs):
             # Delivered once: later iterations work from checks and the judge.
             "review_notes": [] if result.ok else state.get("review_notes") or [],
             "implement_session": implement_session,
+            "implement_call": session_record(result),
+            "handoff_repairs": 0,
             "implement_unavailable": False,
             "limit_breach": None,
             "reported_bugs": reported_bugs,
@@ -831,12 +834,17 @@ def _make_node_implement(ctx, _capture_bugs):
     return implement
 
 
-def _make_node_route_after_implement():
+def _make_node_route_after_implement(*, handoff: bool = False):
+    """`handoff`: the recipe has `handoff:` checks, which run before the
+    verifier (alloy.recipes.handoff) unless the implementer stopped on a bug."""
+
     def route_after_implement(state: TddState) -> str:
         if state.get("implement_unavailable"):
             return "human_gate"
         if state.get("limit_breach"):
             return "guard"
+        if handoff and not state.get("implementer_stopped"):
+            return "handoff_check"
         return "triage" if untriaged(state) else "verifier_step"
 
     return route_after_implement

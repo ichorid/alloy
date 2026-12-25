@@ -33,9 +33,11 @@ STAGE_VERIFIER = "verifier"
 """A check the verifier proposed (tdd-loop verify stage)."""
 STAGE_GATE = "landing-gate"
 STAGE_BASELINE = "baseline"
+STAGE_HANDOFF = "handoff"
+"""A quick check between implement and the verifier (alloy.recipes.handoff)."""
 STAGE_KNOWN_RED = "known-red"
 """A rerun of failing tests (isolated, or on the base commit) to excuse them."""
-STAGES = (STAGE_LOOP, STAGE_VERIFIER, STAGE_GATE, STAGE_BASELINE, STAGE_KNOWN_RED)
+STAGES = (STAGE_LOOP, STAGE_VERIFIER, STAGE_GATE, STAGE_BASELINE, STAGE_HANDOFF, STAGE_KNOWN_RED)
 
 
 def check_stage(origin: str, run_stage: str | None) -> str:
@@ -43,6 +45,8 @@ def check_stage(origin: str, run_stage: str | None) -> str:
     was in `run_stage` (RunContext._stage)."""
     if origin == "gate":
         return STAGE_GATE
+    if origin == "handoff":
+        return STAGE_HANDOFF
     if run_stage == "baseline":
         return STAGE_BASELINE
     if run_stage == "verify":

@@ -87,7 +87,8 @@ class StatsData:
     gate_landings: list[dict] = field(default_factory=list)
     gate_runs: list[dict] = field(default_factory=list)
     dispositions: list[dict] = field(default_factory=list)
-    """What the landing gate did with each red check (gate_dispositions): excused, returned, timeout."""
+    """What the landing gate did with each red check (gate_dispositions): excused, returned, rerun
+    (stopped before it finished, run again) or timeout (stopped again)."""
     has_check_runs: bool = False
     has_lifecycle: bool = False
     pipeline_runs: list[dict] = field(default_factory=list)

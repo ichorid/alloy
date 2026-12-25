@@ -1199,7 +1199,14 @@ async def _run(
 
     async with holding_suite_lock(getattr(engine, "suite_lock", None)):
         result = await run_check(
-            request, tree, timeout_s=timeout_s, log_dir=log_dir, index=index, env=env, unset_env=_GIT_CHECKOUT_ENV
+            request,
+            tree,
+            timeout_s=timeout_s,
+            log_dir=log_dir,
+            index=index,
+            env=env,
+            unset_env=_GIT_CHECKOUT_ENV,
+            queue_wait=config.verification.queue_wait,
         )
     _require_test_tree(tree, head, tree_hash, stamp)
     if result.ok and not _executed_checks(result, runner):

@@ -10,6 +10,7 @@ import pytest
 from conftest import IMPLEMENTATION, implement_entry, verifier_run_entry, verifier_stop_entry
 from support import load_config, make_bead, make_harness
 from test_fast_track import done_entry, run_check_entry
+from test_landing_gate_known_red import _dispositions
 from workflow_support import FULL_SUITE, TARGETED_SLUGIFY, verification_script
 
 from alloy.config import ConfigError, Limits, RecipeConfig, load_recipe
@@ -416,3 +417,67 @@ async def test_without_a_ranking_file_the_gate_keeps_recipe_order(project, alloy
     assert any("(recipe order: ranking file no/such.json not found)" in line for line in final["journal"]), final[
         "journal"
     ]
+
+
+# -- checks that never finished ------------------------------------------------
+
+
+def _flaky_machine(project, exits):
+    """A gate command that exits with each of `exits` in turn."""
+    script = project.parent / "gate.sh"
+    counter = project.parent / "gate-count"
+    script.write_text(
+        f"n=$(cat {counter} 2>/dev/null || echo 0); echo $((n+1)) > {counter}\n"
+        f'set -- {" ".join(map(str, exits))}; shift $n; exit "$1"\n'
+    )
+    return f"sh {script}"
+
+
+async def test_a_gate_check_stopped_by_infrastructure_runs_again_without_implement(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(verification_script())
+    config = load_config(landing_gate=gate(["mypkg/**"], cmd=_flaky_machine(project, [75, 0])))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done"
+    assert final["iteration"] == 1 and len(fake_harnesses.calls_for("implement")) == 1
+    assert [c["exit_code"] for c in final["checks"] if c["origin"] == "gate"] == [75, 0]
+    assert any("did not finish" in line and "running it again" in line for line in final["journal"])
+
+
+async def test_a_gate_check_that_timed_out_runs_again(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(verification_script())
+    once = project.parent / "ran-once"
+    entry = {"cmd": f"test -f {once} || {{ touch {once}; sleep 30; }}", "timeout_minutes": 0.02}
+    landing = RecipeConfig.parse({"name": "x", "landing_gate": [{"paths": ["mypkg/**"], "checks": [entry]}]})
+    config = load_config(landing_gate=landing.landing_gate)
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done"
+    assert final["iteration"] == 1
+    assert [c["timed_out"] for c in final["checks"] if c["origin"] == "gate"] == [True, False]
+
+
+async def test_infrastructure_twice_parks_instead_of_going_to_implement(project, alloy_home, fake_harnesses):
+    fake_harnesses.configure(verification_script())
+    config = load_config(landing_gate=gate(["mypkg/**"], cmd=_flaky_machine(project, [75, 75, 0])))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert "__interrupt__" in final
+    assert final["__interrupt__"][0].value["reason"].startswith("infrastructure: the landing gate check")
+    assert _dispositions(alloy_home) == ["rerun", "timeout"], "exit 75 is not counted as returned to implement"
+    assert len(fake_harnesses.calls_for("implement")) == 1
+
+
+async def test_a_stopped_check_that_names_a_failing_test_is_the_beads_failure(project, alloy_home, fake_harnesses):
+    """run_tests.sh exits 124 when one chunk timed out, also when another chunk had a real failure."""
+    red = "sh -c 'test -f mypkg/gate.txt || { echo \"00:01 +0 -1: test/a_test.dart: broken [E]\"; exit 124; }'"
+    fixed = {
+        "text": "fixed",
+        "write": [{"path": "mypkg/__init__.py", "content": IMPLEMENTATION}, {"path": GATE_FILE, "content": "ok"}],
+    }
+    fake_harnesses.configure(verification_script(implement=[implement_entry(succeed=True), fixed]))
+    config = load_config(landing_gate=gate(["mypkg/**"], cmd=red))
+    final = await harness_for(project, alloy_home, config, "tdd-loop").start()
+
+    assert final["outcome"] == "done" and final["iteration"] == 2
+    assert [c["exit_code"] for c in final["checks"] if c["origin"] == "gate"] == [124, 0]

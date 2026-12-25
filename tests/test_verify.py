@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 
@@ -264,3 +265,39 @@ async def test_run_check_keeps_output_printed_before_a_timeout(project, tmp_path
 
     assert result.timed_out
     assert "stalled-test-name" in Path(result.log_path).read_text()
+
+
+QUEUED = r"queued behind another test run on .*; waited (\d+)s"
+
+
+async def test_time_in_the_test_queue_does_not_count_against_the_timeout(project, tmp_path):
+    """Six of eight gate timeouts in two weeks were 13-14 of 15 minutes spent
+    waiting for another run (tentura-g1sp1.14, uwhjt, rtzok, ...)."""
+    waiting = "[test-cleanup] queued behind another test run on cpu lock (pid 1); waited {}s"
+    script = f"echo '{waiting.format(0)}'; echo '{waiting.format(60)}'; sleep 2; echo ran"
+    request = CheckRequest(command=script, kind="regression")
+
+    stopped = await run_check(request, project, timeout_s=1.0, log_dir=tmp_path)
+    assert stopped.timed_out
+    finished = await run_check(request, project, timeout_s=1.0, log_dir=tmp_path, queue_wait=re.compile(QUEUED))
+    assert finished.ok
+
+
+async def test_a_check_is_still_stopped_once_its_own_time_is_spent(project, tmp_path):
+    waiting = "queued behind another test run on cpu lock (pid 1); waited 1s"
+    request = CheckRequest(command=f"echo '{waiting}'; sleep 30", kind="regression")
+    result = await run_check(request, project, timeout_s=1.0, log_dir=tmp_path, queue_wait=re.compile(QUEUED))
+    assert result.timed_out and result.duration_s < 10
+
+
+def test_queue_wait_adds_up_separate_waits_and_split_lines():
+    from alloy.verify import QueueWait
+
+    queue = QueueWait(re.compile(QUEUED))
+    line = b"queued behind another test run on cpu lock (x); waited %ds\n"
+    queue.feed(line % 0 + line % 60 + (line % 120)[:-9])
+    assert queue.seconds == 60
+    queue.feed((line % 120)[-9:])
+    assert queue.seconds == 120
+    queue.feed(b"01:00 +1: a test\n" + line % 0 + line % 60)
+    assert queue.seconds == 180

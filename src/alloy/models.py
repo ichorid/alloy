@@ -421,8 +421,14 @@ class CheckRequest(BaseModel):
         return value if value in CHECK_KINDS else "custom"
 
 
-CHECK_ORIGINS: tuple[str, ...] = ("loop", "gate", "unknown")
+CHECK_ORIGINS: tuple[str, ...] = ("loop", "gate", "handoff", "unknown")
 """Where a check was executed (`CheckResult.origin`)."""
+
+
+INFRASTRUCTURE_EXITS = frozenset({75, 124, 137, 143})
+"""Exit codes that mean a run did not complete, not that it failed: EX_TEMPFAIL
+(a launcher that could not get its lock or scratch space), `timeout`'s 124,
+SIGKILL (the out-of-memory killer) and SIGTERM."""
 
 
 class CheckResult(BaseModel):
@@ -461,7 +467,8 @@ class CheckResult(BaseModel):
     """Every failure is in `excused`: the check does not count as red."""
     origin: str = "unknown"
     """Where the command was executed: `loop` (the verification loop, a
-    baseline or a script recipe's checks), `gate` (the landing gate) or
+    baseline or a script recipe's checks), `gate` (the landing gate),
+    `handoff` (the quick checks after implement) or
     `unknown` (a record written before this field existed). Set by the caller
     of `verify.run_check`; a result served from the check cache keeps the
     origin of the execution it reuses. Only `loop` results become learned
@@ -483,6 +490,12 @@ class CheckResult(BaseModel):
     @property
     def runnable(self) -> bool:
         return not self.timed_out and self.exit_code != 127 and not self.refused
+
+    @property
+    def infrastructure(self) -> bool:
+        """The check was stopped or never got to run, so its result says
+        nothing about the change (see `INFRASTRUCTURE_EXITS`)."""
+        return self.timed_out or self.exit_code in INFRASTRUCTURE_EXITS
 
     def headline(self) -> str:
         if self.refused:

@@ -77,6 +77,12 @@ class TddState(TypedDict, total=False):
     instruction -- the bead is self-contained and may take several such
     cycles, since anything a later check finds is a direct result of its own
     diff."""
+    # The quick checks between implement and the verifier (alloy.recipes.handoff):
+    implement_call: dict[str, Any] | None  # {runner, model, session_id} of the last implement call
+    handoff_route: str | None  # "handoff_fix", or "next" (triage or the verifier)
+    handoff_red: list[dict[str, Any]]  # CheckResult dicts the next repair call gets
+    handoff_repairs: int  # repair calls made this iteration
+    handoff_waived: list[str]  # commands left red at an earlier hand-off; the landing gate decides on them
     landing_gate_route: str | None  # where the landing gate sent the run (alloy.recipes.landing_gate)
     review_passed: bool
     review_follow_ups: list[str]
